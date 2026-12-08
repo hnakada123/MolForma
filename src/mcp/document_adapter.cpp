@@ -92,14 +92,19 @@ QJsonObject McpServer::summary() const {
 void McpServer::edit(const QString &name, const std::function<void(Document &)> &operation, bool preview) {
     const auto checked = [&](Document &d) {
         // MCP's input size limit, in both frontends: no edit makes a document of more than MaxAtoms atoms. A
-        // larger one opened in the GUI can be edited, so long as no atom is added to it.
-        QSet<AtomId> before;
-        if (d.atomCount() > MaxAtoms)
+        // larger one opened in the GUI can be edited, so long as no atom is added to it. Comparing external
+        // IDs (which include the document namespaceSeed) ensures replacing with a newly created/imported
+        // >MaxAtoms document cannot bypass the limit by reusing sequential internal AtomId numbers.
+        QSet<QString> before;
+        if (d.atomCount() > MaxAtoms) {
+            before.reserve(d.atomCount());
             for (const auto &a : d.atoms())
-                before.insert(a.id);
+                before.insert(d.externalId(a.id));
+        }
         operation(d);
-        if (d.atomCount() > MaxAtoms && std::any_of(d.atoms().begin(), d.atoms().end(),
-                                                    [&](const Atom &a) { return !before.contains(a.id); }))
+        if (d.atomCount() > MaxAtoms && std::any_of(d.atoms().begin(), d.atoms().end(), [&](const Atom &a) {
+                return !before.contains(d.externalId(a.id));
+            }))
             fail(QString(
                      "MCP edits cannot make documents of more than %1 atoms. A larger document opened in the "
                      "GUI can be edited without adding atoms, and cut_out_site with path reads a site of a "

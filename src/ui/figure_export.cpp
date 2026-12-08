@@ -11,6 +11,7 @@
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QDoubleSpinBox>
+#include <QEventLoop>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
@@ -21,13 +22,18 @@
 #include <QProcess>
 #include <QProgressDialog>
 #include <QPushButton>
+#include <QScopeGuard>
 #include <QSpinBox>
 #include <QStandardItemModel>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QTimer>
+#include <QUuid>
 #include <QVBoxLayout>
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdio>
 #ifdef MOLFORMA_HAS_QTSVG
 #include <QSvgGenerator>
 #endif
@@ -55,24 +61,48 @@ QComboBox *backgroundChoice(ImageBackground chosen) {
 }
 // The largest side of a picture, which VTK and most image viewers handle.
 constexpr int LargestSide = 16384;
-QSpinBox *scaleChoice(const QSize &view, int chosen, int most) {
+QSize deviceViewSize(const QSize &view, qreal pixelRatio) {
+    const qreal dpr = std::isfinite(pixelRatio) && pixelRatio > 0 ? pixelRatio : 1.0;
+    return {std::max(1, qRound(view.width() * dpr)), std::max(1, qRound(view.height() * dpr))};
+}
+QSpinBox *scaleChoice(const QSize &pixelView, int chosen, int most) {
     auto *spin = new QSpinBox;
     spin->setObjectName("figureScale");
-    const int fits = std::max(1, LargestSide / std::max({1, view.width(), view.height()}));
+    const int fits = std::max(1, LargestSide / std::max({1, pixelView.width(), pixelView.height()}));
     spin->setRange(1, std::min(most, fits));
     spin->setValue(std::clamp(chosen, 1, spin->maximum()));
     spin->setSuffix(" ×");
     return spin;
 }
+bool saveImageFile(const QImage &image, const QString &path) {
+    QSaveFile save(path);
+    if (!save.open(QIODevice::WriteOnly))
+        return false;
+    if (!image.save(&save, "PNG")) {
+        save.cancelWriting();
+        return false;
+    }
+    return save.commit();
+}
+bool replaceFileAtomically(const QString &source, const QString &target) {
+#ifdef Q_OS_WIN
+    QFile::remove(target);
+    return QFile::rename(source, target);
+#else
+    return std::rename(QFile::encodeName(source).constData(), QFile::encodeName(target).constData()) == 0;
+#endif
+}
 } // namespace
-bool imageOptionsDialog(QWidget *parent, UiServices &services, const QSize &view, ImageOptions &options) {
+bool imageOptionsDialog(QWidget *parent, UiServices &services, const QSize &view, ImageOptions &options,
+                        qreal pixelRatio) {
+    const QSize pixelView = deviceViewSize(view, pixelRatio);
     QDialog dialog(parent);
     dialog.setObjectName("imageOptionsDialog");
     dialog.setWindowTitle(tr("3D画面の画像"));
     auto *layout = new QVBoxLayout(&dialog);
     auto *form = new QFormLayout;
     layout->addLayout(form);
-    auto *scale = scaleChoice(view, services.preference(Preference::imageScale, 2).toInt(), 8);
+    auto *scale = scaleChoice(pixelView, services.preference(Preference::imageScale, 2).toInt(), 8);
     form->addRow(tr("倍率（画面の大きさに対して）"), scale);
     auto *background =
         backgroundChoice(backgroundOf(services.preference(Preference::imageBackground).toString()));
@@ -81,8 +111,9 @@ bool imageOptionsDialog(QWidget *parent, UiServices &services, const QSize &view
     size->setObjectName("figureSize");
     form->addRow(tr("画像の大きさ"), size);
     const auto showSize = [&] {
-        size->setText(
-            tr("%1 × %2 ピクセル").arg(view.width() * scale->value()).arg(view.height() * scale->value()));
+        size->setText(tr("%1 × %2 ピクセル")
+                          .arg(pixelView.width() * scale->value())
+                          .arg(pixelView.height() * scale->value()));
     };
     QObject::connect(scale, &QSpinBox::valueChanged, &dialog, showSize);
     showSize();
@@ -108,7 +139,8 @@ QString ffmpegExecutable() {
     return QStandardPaths::findExecutable("ffmpeg");
 }
 bool animationOptionsDialog(QWidget *parent, UiServices &services, const QSize &view,
-                            AnimationOptions &options, double fps, bool bounce) {
+                            AnimationOptions &options, double fps, bool bounce, qreal pixelRatio) {
+    const QSize pixelView = deviceViewSize(view, pixelRatio);
     QDialog dialog(parent);
     dialog.setObjectName("animationOptionsDialog");
     dialog.setWindowTitle(tr("動画・連番画像"));
@@ -128,7 +160,7 @@ bool animationOptionsDialog(QWidget *parent, UiServices &services, const QSize &
     if (!ffmpeg && format->currentData() == "mp4")
         format->setCurrentIndex(0);
     form->addRow(tr("形式"), format);
-    auto *scale = scaleChoice(view, services.preference(Preference::animationScale, 1).toInt(), 4);
+    auto *scale = scaleChoice(pixelView, services.preference(Preference::animationScale, 1).toInt(), 4);
     form->addRow(tr("倍率（画面の大きさに対して）"), scale);
     auto *background =
         backgroundChoice(backgroundOf(services.preference(Preference::animationBackground).toString()));
@@ -185,6 +217,8 @@ bool writeAnimation(QWidget *parent, const QString &target, const QString &prefi
                     const AnimationOptions &options, int count, const std::function<QImage(int)> &frame) {
     if (count < 1)
         fail(tr("書き出す構造がありません。"));
+    if (!std::isfinite(options.fps) || options.fps <= 0)
+        fail(tr("書き出しの速さが不正です。"));
     QVector<int> order;
     for (int i = 0; i < count; ++i)
         order << i;
@@ -213,7 +247,7 @@ bool writeAnimation(QWidget *parent, const QString &target, const QString &prefi
                 return false;
             const auto file =
                 QDir(target).filePath(QString("%1_%2.png").arg(prefix).arg(k + 1, 4, 10, QChar('0')));
-            if (!picture(k).save(file))
+            if (!saveImageFile(picture(k), file))
                 fail(tr("画像を保存できません: %1").arg(file));
         }
     } else if (options.format == "gif") {
@@ -223,12 +257,13 @@ bool writeAnimation(QWidget *parent, const QString &target, const QString &prefi
         for (int k = 0; k < order.size(); ++k) {
             progress.setValue(k);
             if (progress.wasCanceled()) {
-                gif.close();
-                QFile::remove(target);
+                gif.cancel();
                 return false;
             }
-            if (!gif.add(picture(k)))
+            if (!gif.add(picture(k))) {
+                gif.cancel();
                 fail(tr("ファイルを保存できません: %1").arg(target));
+            }
         }
         if (!gif.close())
             fail(tr("ファイルを保存できません: %1").arg(target));
@@ -247,27 +282,78 @@ bool writeAnimation(QWidget *parent, const QString &target, const QString &prefi
                 fail(tr("画像を保存できません: %1").arg(frames.path()));
         }
         progress.setLabelText(tr("ffmpegで動画を作成しています…"));
+        const QString tempTarget = QFileInfo(target).dir().filePath(
+            QString(".molforma_%1.mp4").arg(QUuid::createUuid().toString(QUuid::Id128)));
+        auto cleanupTemp = qScopeGuard([&] { QFile::remove(tempTarget); });
         QProcess process;
         process.setProgram(ffmpeg);
         // Even sizes for yuv420p; the frames as they are, at the chosen rate.
         process.setArguments({"-y", "-loglevel", "error", "-framerate", QString::number(options.fps), "-i",
                               frames.filePath("frame_%05d.png"), "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
-                              "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", target});
+                              "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                              tempTarget});
+        constexpr qsizetype MaxStderrTail = 8192;
+        QByteArray stderrTail;
+        const auto drain = [&] {
+            (void)process.readAllStandardOutput();
+            const auto chunk = process.readAllStandardError();
+            if (!chunk.isEmpty()) {
+                stderrTail.append(chunk);
+                if (stderrTail.size() > MaxStderrTail)
+                    stderrTail = stderrTail.right(MaxStderrTail);
+            }
+        };
+        QEventLoop loop;
+        bool canceled = false;
+        const auto cancelRun = [&] {
+            if (canceled)
+                return;
+            canceled = true;
+            if (process.state() != QProcess::NotRunning)
+                process.kill();
+            loop.quit();
+        };
+        QObject::connect(&process, &QProcess::readyReadStandardError, &loop, drain);
+        QObject::connect(&process, &QProcess::readyReadStandardOutput, &loop, drain);
+        QObject::connect(&process, &QProcess::finished, &loop, [&] {
+            drain();
+            loop.quit();
+        });
+        QObject::connect(&process, &QProcess::errorOccurred, &loop, [&](QProcess::ProcessError) {
+            drain();
+            if (process.state() == QProcess::NotRunning)
+                loop.quit();
+        });
+        QObject::connect(&progress, &QProgressDialog::canceled, &loop, cancelRun);
+        QTimer cancelPoll;
+        cancelPoll.setInterval(50);
+        QObject::connect(&cancelPoll, &QTimer::timeout, &loop, [&] {
+            drain();
+            if (progress.wasCanceled())
+                cancelRun();
+        });
         process.start();
         if (!process.waitForStarted())
             fail(tr("ffmpegを起動できません: %1").arg(process.errorString()));
-        while (!process.waitForFinished(100)) {
-            QApplication::processEvents();
-            if (progress.wasCanceled()) {
+        if (process.state() != QProcess::NotRunning) {
+            cancelPoll.start();
+            loop.exec();
+            cancelPoll.stop();
+        }
+        drain();
+        if (canceled || progress.wasCanceled()) {
+            if (process.state() != QProcess::NotRunning) {
                 process.kill();
                 process.waitForFinished(2000);
-                QFile::remove(target);
-                return false;
             }
+            return false;
         }
         if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0)
             fail(tr("ffmpegで動画を作れません: %1")
-                     .arg(QString::fromLocal8Bit(process.readAllStandardError()).trimmed().right(600)));
+                     .arg(QString::fromLocal8Bit(stderrTail).trimmed().right(600)));
+        if (!replaceFileAtomically(tempTarget, target))
+            fail(tr("ファイルを保存できません: %1").arg(target));
+        cleanupTemp.dismiss();
     } else
         fail(tr("書き出しの形式が不正です。"));
     progress.setValue(progress.maximum());
@@ -381,8 +467,8 @@ Indexed indexed(const QImage &source) {
     }
     return result;
 }
-// GIF's LZW for 8-bit indices, codes packed from the lowest bit up.
-QByteArray lzw(const QByteArray &pixels) {
+// GIF's LZW for 8-bit indices, codes packed from the lowest bit up; reuses `tree` across frames.
+QByteArray lzw(const QByteArray &pixels, std::vector<quint16> &tree) {
     constexpr int minimum = 8, clear = 1 << minimum;
     QByteArray bytes;
     quint32 buffer = 0;
@@ -396,7 +482,10 @@ QByteArray lzw(const QByteArray &pixels) {
             bits -= 8;
         }
     };
-    std::vector<quint16> tree(4096 * 256, 0); // The code of (code, next index), 0 for none.
+    if (tree.size() != 4096 * 256)
+        tree.assign(4096 * 256, 0);
+    else
+        std::fill(tree.begin(), tree.end(), 0);
     write(clear, size);
     int current = -1;
     for (const char c : pixels) {
@@ -434,7 +523,7 @@ bool GifWriter::open(const QString &path, int frameDelay, bool repeat) {
     size = {};
     delay = frameDelay;
     loop = repeat;
-    return file.open(QIODevice::WriteOnly | QIODevice::Truncate);
+    return file.open(QIODevice::WriteOnly);
 }
 bool GifWriter::add(const QImage &frame) {
     if (!file.isOpen() || frame.isNull())
@@ -474,10 +563,10 @@ bool GifWriter::add(const QImage &frame) {
     for (const auto color : colors.palette)
         out.append(char(qRed(color))).append(char(qGreen(color))).append(char(qBlue(color)));
     out.append(char(8));
-    const auto data = lzw(colors.pixels);
+    const auto data = lzw(colors.pixels, lzwTable);
     for (qsizetype i = 0; i < data.size(); i += 255) {
-        const auto block = data.mid(i, 255);
-        out.append(char(block.size())).append(block);
+        const qsizetype n = std::min<qsizetype>(255, data.size() - i);
+        out.append(char(n)).append(data.constData() + i, n);
     }
     out.append(char(0));
     return file.write(out) == out.size();
@@ -485,9 +574,16 @@ bool GifWriter::add(const QImage &frame) {
 bool GifWriter::close() {
     if (!file.isOpen())
         return false;
-    const bool written = file.write(";", 1) == 1;
-    file.close();
-    return written && !size.isEmpty();
+    const bool written = file.write(";", 1) == 1 && !size.isEmpty();
+    if (!written) {
+        file.cancelWriting();
+        return false;
+    }
+    return file.commit();
+}
+void GifWriter::cancel() {
+    if (file.isOpen())
+        file.cancelWriting();
 }
 QString figureFilter() {
 #ifdef MOLFORMA_HAS_QTSVG
@@ -496,11 +592,41 @@ QString figureFilter() {
     return "PNG (*.png);;PDF (*.pdf)";
 #endif
 }
+QString ensureFigureSuffix(QString path, const QString &chosenFilter) {
+    if (path.isEmpty())
+        return path;
+    const auto suffix = QFileInfo(path).suffix().toLower();
+    const bool known = suffix == "png" || suffix == "pdf"
+#ifdef MOLFORMA_HAS_QTSVG
+                       || suffix == "svg"
+#endif
+        ;
+    if (!known)
+        path += chosenFilter.startsWith("PDF") ? ".pdf" : chosenFilter.startsWith("SVG") ? ".svg" : ".png";
+    return path;
+}
 QString askFigurePath(QWidget *parent, const QString &title, const QString &name) {
     QString chosen;
     auto path = QFileDialog::getSaveFileName(parent, title, name, figureFilter(), &chosen);
-    if (!path.isEmpty() && QFileInfo(path).suffix().isEmpty())
-        path += chosen.startsWith("PDF") ? ".pdf" : chosen.startsWith("SVG") ? ".svg" : ".png";
+    return ensureFigureSuffix(std::move(path), chosen);
+}
+void savePngImage(const QImage &image, const QString &path) {
+    if (!saveImageFile(image, path))
+        fail(tr("画像を保存できません: %1").arg(path));
+}
+QString exportViewImage(QWidget *parent, UiServices &services, const QSize &viewSize, qreal pixelRatio,
+                        const QString &title, const QString &defaultPath,
+                        const std::function<QImage(int, ImageBackground)> &render) {
+    ImageOptions options;
+    if (!imageOptionsDialog(parent, services, viewSize, options, pixelRatio))
+        return {};
+    auto path = QFileDialog::getSaveFileName(parent, title, defaultPath, "PNG (*.png)");
+    if (path.isEmpty())
+        return {};
+    if (!path.endsWith(".png", Qt::CaseInsensitive))
+        path += ".png";
+    services.checkMcpPath(path);
+    savePngImage(render(options.scale, options.background), path);
     return path;
 }
 void saveFigure(QWidget *figure, const QString &path) {
@@ -508,35 +634,49 @@ void saveFigure(QWidget *figure, const QString &path) {
     // Units of the widget's own pixels, so that text keeps its size beside the lines.
     const int dpi = std::max(1, figure->logicalDpiX());
     if (suffix == "pdf") {
-        QPdfWriter writer(path);
-        writer.setResolution(dpi);
-        writer.setPageSize(
-            QPageSize(QSizeF(figure->width() * 72. / dpi, figure->height() * 72. / dpi), QPageSize::Point));
-        writer.setPageMargins(QMarginsF(0, 0, 0, 0));
-        writer.setCreator("MolForma");
-        QPainter painter;
-        if (!painter.begin(&writer))
+        QSaveFile save(path);
+        if (!save.open(QIODevice::WriteOnly))
             fail(tr("図を保存できません: %1").arg(path));
-        figure->render(&painter);
-        painter.end();
-        if (!QFileInfo(path).isFile())
+        {
+            QPdfWriter writer(&save);
+            writer.setResolution(dpi);
+            writer.setPageSize(QPageSize(QSizeF(figure->width() * 72. / dpi, figure->height() * 72. / dpi),
+                                         QPageSize::Point));
+            writer.setPageMargins(QMarginsF(0, 0, 0, 0));
+            writer.setCreator("MolForma");
+            QPainter painter;
+            if (!painter.begin(&writer)) {
+                save.cancelWriting();
+                fail(tr("図を保存できません: %1").arg(path));
+            }
+            figure->render(&painter);
+            painter.end();
+        }
+        if (!save.commit())
             fail(tr("図を保存できません: %1").arg(path));
         return;
     }
 #ifdef MOLFORMA_HAS_QTSVG
     if (suffix == "svg") {
-        QSvgGenerator generator;
-        generator.setFileName(path);
-        generator.setSize(figure->size());
-        generator.setViewBox(QRect(QPoint(), figure->size()));
-        generator.setResolution(dpi);
-        generator.setTitle("MolForma");
-        QPainter painter;
-        if (!painter.begin(&generator))
+        QSaveFile save(path);
+        if (!save.open(QIODevice::WriteOnly))
             fail(tr("図を保存できません: %1").arg(path));
-        figure->render(&painter);
-        painter.end();
-        if (!QFileInfo(path).isFile())
+        {
+            QSvgGenerator generator;
+            generator.setOutputDevice(&save);
+            generator.setSize(figure->size());
+            generator.setViewBox(QRect(QPoint(), figure->size()));
+            generator.setResolution(dpi);
+            generator.setTitle("MolForma");
+            QPainter painter;
+            if (!painter.begin(&generator)) {
+                save.cancelWriting();
+                fail(tr("図を保存できません: %1").arg(path));
+            }
+            figure->render(&painter);
+            painter.end();
+        }
+        if (!save.commit())
             fail(tr("図を保存できません: %1").arg(path));
         return;
     }
@@ -548,7 +688,7 @@ void saveFigure(QWidget *figure, const QString &path) {
     image.setDevicePixelRatio(2);
     image.fill(Qt::transparent);
     figure->render(&image);
-    if (!image.save(path))
+    if (!saveImageFile(image, path))
         fail(tr("図を保存できません: %1").arg(path));
 }
 } // namespace mf

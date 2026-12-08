@@ -6,6 +6,7 @@ class QTableWidget;
 class QWidget;
 namespace mf {
 class ChartView;
+class ScanMap;
 class UiServices;
 } // namespace mf
 
@@ -29,6 +30,7 @@ QWidget *summaryTile(const QString &title, const QString &value, const QString &
                      bool button);
 // The style rules of those cards (chromeRules tokens): of the summary and of the convergence criteria.
 extern const char *const TileRules;
-// A chart of the viewer saves itself as a figure from its context menu; `parent` is the dialog's.
+// A chart or scan map of the viewer saves itself as a figure from its context menu; `parent` is the dialog's.
 void setFigureExport(ChartView *chart, UiServices &ui, QWidget *parent);
+void setFigureExport(ScanMap *map, UiServices &ui, QWidget *parent);
 } // namespace mf::result_detail

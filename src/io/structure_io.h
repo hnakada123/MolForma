@@ -21,6 +21,8 @@ struct StructureImportOptions {
     // The PDBx/mmCIF entry as read for the choice, which the reading takes instead of the file: reading
     // a virus capsid of millions of atoms takes seconds.
     std::shared_ptr<const MmcifEntry> mmcif;
+    // Optional upper bound on raw and decompressed bytes (0 uses the default limit).
+    qint64 maxBytes = 0;
 };
 Document importStructure(const QString &path, const StructureImportOptions &options);
 // The same reading with what the file holds beside the structure that was not imported: for an NWChem

@@ -3,6 +3,8 @@
 #include "model/document.h"
 #include "model/setting_target.h"
 #include "nwchem/run_session.h"
+#include <QDir>
+#include <QFileInfo>
 #include <QVariant>
 #include <functional>
 class QWidget;
@@ -40,6 +42,14 @@ class EditorContext {
                            int count = 10) = 0;
     virtual bool replaceUnsavedDocument(const Document &document) = 0;
     virtual QString projectPath() const = 0;
+    // Convenience helpers shared across panels.
+    bool editable() const {
+        return !hasCandidate() && !chemistryRunning();
+    }
+    QString baseDirectory() const {
+        const auto path = projectPath();
+        return path.isEmpty() ? QDir::currentPath() : QFileInfo(path).absolutePath();
+    }
 };
 class UiServices {
   public:

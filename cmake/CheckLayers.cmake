@@ -46,7 +46,7 @@ foreach(layer IN LISTS layers)
             # The parts of a panel (its views, pages, palette and dialogs) see neither the panel that
             # composes them nor another: what they ask of it is a signal of theirs.
             if(layer STREQUAL "ui"
-               AND filename MATCHES "^(result_[a-z_]+|cube_combine_dialog|part_palette|property_page|[a-z]+_page|molecule_dialogs|selection_controls)$"
+               AND filename MATCHES "^(result_[a-z_]+|calculation_(presets|basis_dialog|neb_controller|details_view)|history_(model|files_view|detail_view)|run_dock|queue_dialog|chain_dialog|coordinate_(model|atom_dialog)|input_editor|view_camera|molecule_(scene|painter|dialogs)|project_controller|workspace_header|mcp_ui_[a-z_]+|mcp_command_queue|cube_combine_dialog|part_palette|property_page|[a-z]+_page|selection_controls)$"
                AND include MATCHES "ui/[a-z_]+_panel\\.h")
                 message(FATAL_ERROR "A part of a panel must not include a panel: ${source}: ${include}")
             endif()

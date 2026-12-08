@@ -9,6 +9,7 @@
 #include "ui/line_icons.h"
 #include "ui/periodic_table.h"
 #include "ui/template_delegate.h"
+#include "ui/theme.h"
 #include <QDrag>
 #include <QJsonDocument>
 #include <QMimeData>
@@ -505,6 +506,7 @@ void PartPalette::savePart() {
                                              tr("部品 (*.molforma-part.json)"));
     if (p.isEmpty())
         return;
+    uiContext.checkMcpPath(p);
     writeFile(p, QJsonDocument(t.toJson()).toJson());
     customParts.append(std::move(t));
     savePreferences();
@@ -519,6 +521,8 @@ void PartPalette::loadPart() {
 }
 
 void PartPalette::loadPartFile(const QString &p) {
+    if (!p.startsWith(":/"))
+        uiContext.checkMcpPath(p);
     auto t = Template::fromJson(parseJson(readFile(p)));
     if (!t.isCustom())
         fail(tr("マイ部品のIDはmy:で始まる必要があります。"));
@@ -541,5 +545,23 @@ void PartPalette::removePart() {
             customParts.removeAt(i);
     savePreferences();
     refresh();
+}
+
+void PartPalette::applyChromeStyle() {
+    setStyleSheet(chromeRules(R"(
+        #paletteColumn { background: @base; }
+        QLabel#myPartsEmpty { color: @muted; padding: 4px 2px; }
+        #paletteCategories QToolButton { border: 1px solid @line; border-radius: 11px; padding: 2px 7px;
+                                         background: @base; color: @text; }
+        #paletteCategories QToolButton:hover { background: @hover; }
+        #paletteCategories QToolButton:checked { background: @accent; border-color: @accent; color: @onAccent; }
+        #quickElements QToolButton, #quickElements QPushButton { border: 1px solid @line; border-radius: 5px;
+                                         background: @base; color: @text; min-height: 24px; padding: 1px 2px; }
+        #quickElements QToolButton:hover, #quickElements QPushButton:hover { background: @hover; }
+        #quickElements QToolButton:checked { background: @accent; border-color: @accent; color: @onAccent;
+                                             font-weight: bold; }
+        QListWidget#templatePalette { background: @base; border: none; }
+    )",
+                              QWidget::palette()));
 }
 } // namespace mf

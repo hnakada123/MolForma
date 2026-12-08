@@ -2,6 +2,7 @@
 #include "mcp/stdio_transport.h"
 #include "mcp/server.h"
 #include <QJsonDocument>
+#include <QScopedValueRollback>
 #include <QSocketNotifier>
 #include <QTimer>
 #include <cstdio>
@@ -12,6 +13,7 @@
 #include <unistd.h>
 #endif
 #ifdef Q_OS_WIN
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -25,10 +27,13 @@ namespace mf {
 // post nothing once the transport is gone, and a client that stops reading never blocks the GUI.
 struct McpStdioTransport::Threads {
 #ifdef Q_OS_WIN
+    static constexpr qsizetype MaxQueuedInputBytes = 16 * 1024 * 1024;
     std::mutex mutex;
     std::condition_variable wake;
+    std::atomic<bool> stopFlag{false};
     McpStdioTransport *owner = nullptr; // Null once the transport is destroyed.
     QByteArray pending;
+    qsizetype inFlightInput = 0;
     template <typename F> void post(F f) {
         std::lock_guard lock(mutex);
         if (auto *transport = owner)
@@ -36,7 +41,9 @@ struct McpStdioTransport::Threads {
     }
 #endif
 };
+
 McpStdioTransport::McpStdioTransport(McpServer *s, QObject *parent) : QObject(parent), server(s) {}
+
 McpStdioTransport::~McpStdioTransport() {
 #ifdef Q_OS_UNIX
     if (reader)
@@ -50,6 +57,7 @@ McpStdioTransport::~McpStdioTransport() {
 #endif
 #ifdef Q_OS_WIN
     if (threads) {
+        threads->stopFlag.store(true);
         {
             std::lock_guard lock(threads->mutex);
             threads->owner = nullptr;
@@ -58,6 +66,27 @@ McpStdioTransport::~McpStdioTransport() {
     }
 #endif
 }
+
+void McpStdioTransport::compactInput() {
+    if (inputOffset >= input.size()) {
+        input.clear();
+        inputOffset = 0;
+    } else if (inputOffset >= 65536 && inputOffset * 2 >= input.size()) {
+        input.remove(0, inputOffset);
+        inputOffset = 0;
+    }
+}
+
+void McpStdioTransport::compactOutput() {
+    if (outputOffset >= output.size()) {
+        output.clear();
+        outputOffset = 0;
+    } else if (outputOffset >= 65536 && outputOffset * 2 >= output.size()) {
+        output.remove(0, outputOffset);
+        outputOffset = 0;
+    }
+}
+
 void McpStdioTransport::start() {
 #ifdef Q_OS_UNIX
     if (reader)
@@ -86,6 +115,15 @@ void McpStdioTransport::start() {
     std::thread([state = threads, in] {
         QByteArray buffer(65536, Qt::Uninitialized);
         for (;;) {
+            {
+                std::unique_lock lock(state->mutex);
+                state->wake.wait(lock, [&] {
+                    return state->stopFlag.load() || !state->owner ||
+                           state->inFlightInput < Threads::MaxQueuedInputBytes;
+                });
+                if (state->stopFlag.load() || !state->owner)
+                    return;
+            }
             DWORD count = 0;
             const bool read = ReadFile(in, buffer.data(), DWORD(buffer.size()), &count, nullptr);
             if (!read || count == 0) {
@@ -102,7 +140,16 @@ void McpStdioTransport::start() {
                 });
                 return;
             }
-            state->post([bytes = buffer.left(count)](McpStdioTransport *t) {
+            {
+                std::lock_guard lock(state->mutex);
+                state->inFlightInput += count;
+            }
+            state->post([state, bytes = buffer.left(count)](McpStdioTransport *t) {
+                {
+                    std::lock_guard lock(state->mutex);
+                    state->inFlightInput -= bytes.size();
+                }
+                state->wake.notify_all();
                 if (t->stopped || t->eof)
                     return;
                 t->input.append(bytes);
@@ -115,14 +162,17 @@ void McpStdioTransport::start() {
             QByteArray chunk;
             {
                 std::unique_lock lock(state->mutex);
-                state->wake.wait(lock, [&] { return !state->pending.isEmpty() || !state->owner; });
-                if (!state->owner)
+                state->wake.wait(lock, [&] {
+                    return !state->pending.isEmpty() || state->stopFlag.load() || !state->owner;
+                });
+                if (state->stopFlag.load() || !state->owner)
                     return;
                 chunk.swap(state->pending);
             }
             for (qsizetype done = 0; done < chunk.size();) {
                 DWORD count = 0;
-                if (!WriteFile(out, chunk.constData() + done, DWORD(chunk.size() - done), &count, nullptr)) {
+                if (!WriteFile(out, chunk.constData() + done, DWORD(chunk.size() - done), &count, nullptr) ||
+                    count == 0) {
                     state->post([](McpStdioTransport *t) { t->stop("Failed to write stdout"); });
                     return;
                 }
@@ -138,6 +188,7 @@ void McpStdioTransport::start() {
     fail("MCP stdio requires Linux, macOS or Windows.");
 #endif
 }
+
 void McpStdioTransport::stop(const char *message) {
     if (stopped)
         return;
@@ -146,9 +197,16 @@ void McpStdioTransport::stop(const char *message) {
         reader->setEnabled(false);
     if (writer)
         writer->setEnabled(false);
+#ifdef Q_OS_WIN
+    if (threads) {
+        threads->stopFlag.store(true);
+        threads->wake.notify_all();
+    }
+#endif
     std::fprintf(stderr, "MolForma MCP: %s\n", message);
     emit finished(1);
 }
+
 void McpStdioTransport::readInput() {
 #ifdef Q_OS_UNIX
     if (stopped || eof)
@@ -167,33 +225,47 @@ void McpStdioTransport::readInput() {
     dispatch();
 #endif
 }
+
 void McpStdioTransport::dispatch() {
-    if (stopped || scheduled)
+    if (stopped || scheduled || dispatching)
         return;
+    QScopedValueRollback dispatchGuard(dispatching, true);
     for (int count = 0; count < 16; ++count) {
-        const auto end = input.indexOf('\n');
+        const auto end = input.indexOf('\n', inputOffset);
+        const auto remaining = input.size() - inputOffset;
         if (end < 0) {
-            if (input.size() > MaxMessageBytes)
+            // Allow one extra byte while waiting for '\n' only if it ends with '\r' at the exact limit.
+            if (remaining > MaxMessageBytes && !(remaining == MaxMessageBytes + 1 && input.endsWith('\r')))
                 stop("Message exceeds 8 MiB limit");
-            else if (eof && !input.isEmpty()) {
+            else if (eof && remaining > 0) {
                 std::fprintf(stderr, "MolForma MCP: Truncated message at EOF\n");
                 input.clear();
+                inputOffset = 0;
                 exitCode = 1;
             }
             break;
         }
-        if (end > MaxMessageBytes) {
+        auto line = input.mid(inputOffset, end - inputOffset);
+        inputOffset = end + 1;
+        compactInput();
+        if (line.endsWith('\r'))
+            line.chop(1);
+        if (line.size() > MaxMessageBytes) {
             stop("Message exceeds 8 MiB limit");
             return;
         }
-        auto line = input.left(end);
-        input.remove(0, end + 1);
-        if (line.endsWith('\r'))
-            line.chop(1);
-        auto reply = server->receive(line);
+        const bool wasReading = reader && reader->isEnabled();
+        if (wasReading)
+            reader->setEnabled(false);
+        const auto reply = server->receive(line);
+        if (wasReading && reader && !stopped && !eof && !scheduled)
+            reader->setEnabled(true);
+        if (stopped)
+            return;
         if (!reply.isEmpty()) {
-            auto bytes = QJsonDocument(reply).toJson(QJsonDocument::Compact);
-            if (output.size() + unflushed + bytes.size() > 32 * 1024 * 1024) {
+            const auto bytes = QJsonDocument(reply).toJson(QJsonDocument::Compact);
+            const auto pendingOutput = (output.size() - outputOffset) + unflushed;
+            if (pendingOutput + bytes.size() > 32 * 1024 * 1024) {
                 stop("Client is not reading responses; output limit exceeded");
                 return;
             }
@@ -201,7 +273,8 @@ void McpStdioTransport::dispatch() {
             output.append('\n');
         }
     }
-    if (!stopped && (input.contains('\n') || (eof && !input.isEmpty()))) {
+    const bool hasMore = input.indexOf('\n', inputOffset) >= 0 || (eof && inputOffset < input.size());
+    if (!stopped && hasMore) {
         if (reader)
             reader->setEnabled(false);
         scheduled = true;
@@ -214,15 +287,18 @@ void McpStdioTransport::dispatch() {
     }
     writeOutput();
 }
+
 void McpStdioTransport::writeOutput() {
     if (stopped)
         return;
 #ifdef Q_OS_UNIX
-    while (!output.isEmpty()) {
-        const auto count = ::write(STDOUT_FILENO, output.constData(), output.size());
-        if (count > 0)
-            output.remove(0, count);
-        else if (count < 0 && errno == EINTR)
+    while (outputOffset < output.size()) {
+        const auto count =
+            ::write(STDOUT_FILENO, output.constData() + outputOffset, output.size() - outputOffset);
+        if (count > 0) {
+            outputOffset += count;
+            compactOutput();
+        } else if (count < 0 && errno == EINTR)
             continue;
         else if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             writer->setEnabled(true);
@@ -234,19 +310,21 @@ void McpStdioTransport::writeOutput() {
     }
     writer->setEnabled(false);
 #elif defined(Q_OS_WIN)
-    if (!output.isEmpty()) {
-        unflushed += output.size();
+    if (outputOffset < output.size()) {
+        const auto chunk = outputOffset == 0 ? output : output.mid(outputOffset);
+        unflushed += chunk.size();
         {
             std::lock_guard lock(threads->mutex);
-            threads->pending.append(output);
+            threads->pending.append(chunk);
         }
         output.clear();
+        outputOffset = 0;
         threads->wake.notify_one();
     }
     if (unflushed)
         return;
 #endif
-    if (eof && input.isEmpty() && !scheduled) {
+    if (eof && inputOffset >= input.size() && !scheduled) {
         stopped = true;
         emit finished(exitCode);
     }

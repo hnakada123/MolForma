@@ -15,6 +15,7 @@ constexpr qsizetype McpResourceChars = 100000;
 // Claude Code keeps results of these tools inline up to this many characters.
 constexpr int McpLargeResultChars = 100000;
 bool appendPage(QJsonArray &items, const QJsonObject &item, qsizetype &bytes);
+bool appendPageValue(QJsonArray &items, const QJsonValue &item, qsizetype &bytes);
 
 // A tool as tools/list describes it. documentId is required unless the tool is global; mutations also
 // require expectedRevision. A tool that writes files without being a mutation is not readOnly.
@@ -27,8 +28,17 @@ struct McpToolSpec {
     QJsonObject definition() const;
 };
 McpToolSpec resultsTool();
+McpToolSpec resultsActionTool(bool gui, const QJsonObject &output);
 // confirm: Claude Code asks a person before every call (when MCP may choose the program).
 McpToolSpec calculationTool(const QString &description, const QJsonObject &output, bool confirm);
+
+struct ChainArgs {
+    QString from;
+    QString structure = "final";
+    QStringList steps;
+    bool endFrequencies = true;
+};
+ChainArgs parseChainArgs(const QJsonObject &args);
 
 QJsonObject calculationJson(const NwchemRun &run, const QString &savedBundle,
                             const NwchemQueue *queue = nullptr);

@@ -157,6 +157,16 @@ EnergyProfileDialog::EnergyProfileDialog(UiServices &uiServices, QWidget *parent
     auto *rl = new QVBoxLayout(right);
     chart = new ChartView;
     chart->setObjectName("profileChart");
+    chart->setExport([this] {
+        uiContext.safe([this] {
+            evaluateEnergyProfile(specification());
+            const auto path = askFigurePath(this, tr("反応図を書き出す"), "profile");
+            if (!path.isEmpty()) {
+                uiContext.checkMcpPath(path);
+                saveFigure(chart, path);
+            }
+        });
+    });
     rl->addWidget(chart, 2);
     values = new QTableWidget(0, 5);
     values->setObjectName("profileValues");

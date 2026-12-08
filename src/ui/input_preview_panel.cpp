@@ -5,29 +5,24 @@
 #include "foundation/i18n.h"
 #include "model/settings.h"
 #include "nwchem/nwchem_advanced.h"
+#include "nwchem/nwchem_config.h"
 #include "nwchem/nwchem_execution.h"
 #include "ui/calculation_summary.h"
 #include "ui/chrome_layouts.h"
 #include "ui/editor_chrome.h"
 #include "ui/editor_context.h"
-#include "ui/input_highlighter.h"
+#include "ui/input_editor.h"
 #include "ui/line_icons.h"
 #include "ui/setting_navigation.h"
 #include "ui/settings_widgets.h"
 #include "ui/theme.h"
 #include <QtWidgets>
+#include <algorithm>
 
 namespace mf {
 namespace {
-QColor advancedMark(const QPalette &palette) {
-    return accentColor(palette, "#8250df", "#b392f0");
-}
-QColor extraMark(const QPalette &palette) {
-    return accentColor(palette, "#d97706", "#f0b35a");
-}
 QLabel *caption(const QString &text) {
-    auto *label = new QLabel(text);
-    label->setProperty("caption", true);
+    auto *label = captionLabel(text);
     label->setWordWrap(true);
     return label;
 }
@@ -57,103 +52,6 @@ QString tabName(SettingTarget target) {
     return {};
 }
 } // namespace
-
-// The input, read only, with line numbers in a gutter (so copied or saved input never contains
-// them) and the lines from the details and the additional input marked at its edge.
-class InputEditor : public QPlainTextEdit {
-    class Gutter : public QWidget {
-        InputEditor *editor;
-
-      public:
-        explicit Gutter(InputEditor *owner) : QWidget(owner), editor(owner) {}
-        void paintEvent(QPaintEvent *event) override {
-            editor->paintNumbers(event);
-        }
-    };
-    Gutter *gutter;
-    int gutterWidth() const {
-        return 22 + fontMetrics().horizontalAdvance('9') * QString::number(blockCount()).size();
-    }
-    void paintNumbers(QPaintEvent *event) {
-        QPainter painter(gutter);
-        const ChromeColors c(palette());
-        painter.fillRect(event->rect(), c.window);
-        const int current = textCursor().blockNumber();
-        auto block = firstVisibleBlock();
-        while (block.isValid()) {
-            const auto geometry = blockBoundingGeometry(block).translated(contentOffset());
-            if (geometry.top() > event->rect().bottom())
-                break;
-            const int line = block.blockNumber();
-            if (block.isVisible()) {
-                const QColor mark = advanced.contains(line) ? advancedMark(palette())
-                                    : extra.contains(line)  ? extraMark(palette())
-                                                            : QColor();
-                if (mark.isValid())
-                    painter.fillRect(QRectF(0, geometry.top(), 3, geometry.height()), mark);
-                auto font = this->font();
-                font.setBold(line == current);
-                painter.setFont(font);
-                painter.setPen(line == current ? c.accentText : c.muted);
-                painter.drawText(0, qRound(geometry.top()), gutter->width() - 8, fontMetrics().height(),
-                                 Qt::AlignRight, QString::number(line + 1));
-            }
-            block = block.next();
-        }
-    }
-    void updateGutter() {
-        setViewportMargins(gutterWidth(), 0, 0, 0);
-        const auto area = contentsRect();
-        gutter->setGeometry(area.left(), area.top(), gutterWidth(), area.height());
-        gutter->update();
-    }
-    void resizeEvent(QResizeEvent *event) override {
-        QPlainTextEdit::resizeEvent(event);
-        updateGutter();
-        updateMarks();
-    }
-    std::pair<int, int> marked; // The first line and the number of lines of the tinted block.
-
-  public:
-    QSet<int> advanced, extra;
-    InputEditor() : gutter(new Gutter(this)) {
-        setReadOnly(true);
-        setLineWrapMode(QPlainTextEdit::NoWrap);
-        setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
-        setFrameShape(QFrame::NoFrame);
-        connect(this, &QPlainTextEdit::blockCountChanged, this, [this] { updateGutter(); });
-        connect(this, &QPlainTextEdit::updateRequest, gutter, [this](const QRect &, int dy) {
-            gutter->update();
-            if (dy)
-                updateMarks();
-        });
-        connect(this, &QPlainTextEdit::cursorPositionChanged, gutter, [this] { gutter->update(); });
-        highlightInput(document());
-        updateGutter();
-    }
-    // A tint behind the lines of a block (from 0), stronger on the cursor's line. Only the lines in
-    // view carry it, as a geometry block can have thousands; scrolling and resizing renew them.
-    void markBlock(int first, int count) {
-        marked = {first, count};
-        updateMarks();
-    }
-    void updateMarks() {
-        QList<QTextEdit::ExtraSelection> selections;
-        auto color = ChromeColors(palette()).accent;
-        const int top = firstVisibleBlock().blockNumber(),
-                  shown = viewport()->height() / std::max(1, fontMetrics().lineSpacing()) + 2;
-        for (int line = std::max(marked.first, top);
-             line < std::min(marked.first + marked.second, top + shown); ++line) {
-            QTextEdit::ExtraSelection s;
-            s.cursor = QTextCursor(document()->findBlockByNumber(line));
-            color.setAlpha(line == textCursor().blockNumber() ? 46 : 20);
-            s.format.setBackground(color);
-            s.format.setProperty(QTextFormat::FullWidthSelection, true);
-            selections << s;
-        }
-        setExtraSelections(selections);
-    }
-};
 
 InputPreviewPanel::InputPreviewPanel(EditorContext &editorServices, UiServices &uiServices,
                                      WorkspaceActions &workspaceActions, SectionTitle title, QWidget *parent)
@@ -402,6 +300,7 @@ InputPreviewPanel::InputPreviewPanel(EditorContext &editorServices, UiServices &
         search->selectAll();
     });
 }
+
 void InputPreviewPanel::showLine(int line) {
     workspace.showPanel(this);
     workspace.refreshPanel(this);
@@ -410,6 +309,7 @@ void InputPreviewPanel::showLine(int line) {
     input->centerCursor();
     input->setFocus();
 }
+
 QList<InputPreviewPanel::Source> InputPreviewPanel::sources(const NwchemInputBlock &b) {
     QList<Source> result;
     for (const auto owner : b.targets)
@@ -420,10 +320,10 @@ QList<InputPreviewPanel::Source> InputPreviewPanel::sources(const NwchemInputBlo
         result << Source{SettingTarget::Calculation, {}, b.group};
     return result;
 }
+
 void InputPreviewPanel::rebuildOutline() {
     const QSignalBlocker blocker(outlineList);
     outlineList->clear();
-    const ChromeColors c(palette());
     for (int i = 0; i < outline.blocks.size(); ++i) {
         const auto &b = outline.blocks[i];
         auto *item = new QListWidgetItem(outlineList);
@@ -468,6 +368,7 @@ void InputPreviewPanel::rebuildOutline() {
         outlineList->setItemWidget(item, row);
     }
 }
+
 void InputPreviewPanel::followCursor() {
     const auto cursor = input->textCursor();
     const int line = cursor.blockNumber();
@@ -476,6 +377,12 @@ void InputPreviewPanel::followCursor() {
     for (int i = 0; i < outline.blocks.size(); ++i)
         if (line >= outline.blocks[i].line && line < outline.blocks[i].line + outline.blocks[i].lines)
             found = i;
+    if (found == currentOutlineBlock) {
+        if (found >= 0 && !contents.isEmpty())
+            input->updateMarks();
+        return;
+    }
+    currentOutlineBlock = found;
     {
         const QSignalBlocker blocker(outlineList);
         outlineList->setCurrentRow(found);
@@ -515,6 +422,7 @@ void InputPreviewPanel::followCursor() {
     sourceChip->setVisible(!b.targets.isEmpty());
     sourceChip->adjustSize();
 }
+
 void InputPreviewPanel::refresh() {
     const auto &d = editorContext.displayDocument();
     const auto report = validateNwchem(d);
@@ -523,17 +431,17 @@ void InputPreviewPanel::refresh() {
     QStringList errors = report.errors;
     QString html;
     // The setting a message is about in "2 計算条件" or "3 実行設定", else the tab of its owner.
-    const auto target = [](const Diagnostic &d) {
-        if (d.setting.isEmpty() || d.target == SettingTarget::Molecule)
-            return targetLink(d.target);
-        return (d.target == SettingTarget::Calculation ? "field:" : "execution:") + d.setting;
+    const auto target = [](const Diagnostic &diag) {
+        if (diag.setting.isEmpty() || diag.target == SettingTarget::Molecule)
+            return targetLink(diag.target);
+        return (diag.target == SettingTarget::Calculation ? "field:" : "execution:") + diag.setting;
     };
+    const ChromeColors c(palette());
     auto append = [&](const QString &label, const QString &message, const QString &link,
                       const QColor &color) {
         html += QString("<p><b style=\"color:%1\">%2</b> %3</p>")
                     .arg(color.name(), label, sourceLink(link, message));
     };
-    const ChromeColors c(palette());
     for (const auto &diagnostic : report.diagnostics)
         if (diagnostic.severity == DiagnosticSeverity::Error)
             append(tr("エラー:"), diagnostic.message, target(diagnostic), c.bad);
@@ -541,10 +449,7 @@ void InputPreviewPanel::refresh() {
     NwchemInputOutline generatedOutline;
     try {
         if (resolved) {
-            const auto base = editorContext.projectPath().isEmpty()
-                                  ? QDir::currentPath()
-                                  : QFileInfo(editorContext.projectPath()).absolutePath();
-            const auto plan = executionPreviewPlan(d, base);
+            const auto plan = executionPreviewPlan(d, editorContext.baseDirectory());
             text = plan.input;
             generatedOutline = plan.inputOutline;
         } else if (errors.isEmpty()) {
@@ -595,8 +500,8 @@ void InputPreviewPanel::refresh() {
                       "<a href=\"%2\" style=\"color:%1\">「3 実行設定」</a>"
                       " で確認してください。ここではNWChemを起動しません。")
                        .arg(c.accentText.name(), targetLink(SettingTarget::Execution)));
-    summaryCard->update(d);
-    const bool pending = editorContext.hasCandidate() || editorContext.chemistryRunning();
+    summaryCard->update(d, &report);
+    const bool pending = !editorContext.editable();
     hint->setText(editorContext.hasCandidate()
                       ? tr("未確定の分子候補を表示しています。確定または取消後にコピー・保存できます。")
                   : editorContext.chemistryRunning() ? tr("分子の整形中です。終了後にコピー・保存できます。")
@@ -612,26 +517,36 @@ void InputPreviewPanel::refresh() {
                                                 ? tr("入力を生成できます")
                                                 : tr("入力を生成できます（確認 %n 件）", nullptr,
                                                      int(report.warnings.size())));
-    contents = errors.isEmpty() ? text : QString();
-    stats->setText(contents.isEmpty() ? QString()
-                                      : tr("%n 行 · UTF-8 · %1 バイト", nullptr, int(contents.count('\n')))
-                                            .arg(QLocale().toString(contents.toUtf8().size())));
+    const QString nextContents = errors.isEmpty() ? text : QString();
+    const bool textChanged = nextContents != contents;
+    if (textChanged) {
+        contents = nextContents;
+        contentsLines = int(contents.count('\n'));
+        contentsBytes = contents.isEmpty() ? 0 : contents.toUtf8().size();
+    }
+    stats->setText(
+        contents.isEmpty()
+            ? QString()
+            : tr("%n 行 · UTF-8 · %1 バイト", nullptr, contentsLines).arg(QLocale().toString(contentsBytes)));
     const auto nextOutline = contents.isEmpty() ? NwchemInputOutline{} : generatedOutline;
-    if (input->toPlainText() != contents || outline != nextOutline) {
+    if (textChanged || outline != nextOutline) {
         const int scroll = input->verticalScrollBar()->value();
         // As numbers: a cursor kept across setPlainText would follow the inserted text to its end.
         const int anchor = input->textCursor().anchor(), at = input->textCursor().position();
         // Marks first: the text change repaints the gutter.
         outline = nextOutline;
+        currentOutlineBlock = -2;
         input->advanced = outline.advanced;
         input->extra = outline.extra;
-        input->setPlainText(contents);
-        QTextCursor restored(input->document());
-        restored.setPosition(std::min(anchor, int(contents.size())));
-        restored.setPosition(std::min(at, int(contents.size())), QTextCursor::KeepAnchor);
-        input->setTextCursor(restored);
-        input->verticalScrollBar()->setValue(scroll);
-        searchStatus->clear();
+        if (textChanged) {
+            input->setPlainText(contents);
+            QTextCursor restored(input->document());
+            restored.setPosition(std::min(anchor, int(contents.size())));
+            restored.setPosition(std::min(at, int(contents.size())), QTextCursor::KeepAnchor);
+            input->setTextCursor(restored);
+            input->verticalScrollBar()->setValue(scroll);
+            searchStatus->clear();
+        }
         rebuildOutline();
     }
     followCursor();
@@ -639,6 +554,7 @@ void InputPreviewPanel::refresh() {
     save->setEnabled(copy->isEnabled());
     setBadge(!d.isEmpty() && !errors.isEmpty(), checkCard->headline()->text());
 }
+
 void InputPreviewPanel::refreshBadge() {
     const auto &d = editorContext.displayDocument();
     const auto errors = validateNwchem(d).errors;
@@ -646,33 +562,39 @@ void InputPreviewPanel::refreshBadge() {
              errors.isEmpty() ? tr("入力を生成できます")
                               : tr("入力を生成できません（エラー %n 件）", nullptr, int(errors.size())));
 }
+
 void InputPreviewPanel::setBadge(bool failed, const QString &tip) {
     emit badgeChanged(failed, tip);
 }
+
 QString InputPreviewPanel::prepareExport() {
     emit settingsCommitRequested();
-    if (editorContext.hasCandidate() || editorContext.chemistryRunning())
+    if (!editorContext.editable())
         fail(tr("分子候補の確定・取消、または整形の終了後に出力してください。"));
     refresh();
     if (contents.isEmpty())
         fail(tr("入力を生成できません。検証結果のエラーを修正してください。"));
     return contents;
 }
+
 void InputPreviewPanel::saveInput(const QString &path) {
+    uiContext.checkMcpPath(path);
     const auto text = prepareExport();
     writeFile(path, text.toUtf8());
 }
+
 void InputPreviewPanel::exportInput(bool toFile) {
     uiContext.safe([&] {
         const auto text = prepareExport();
         if (toFile) {
-            auto path = QFileDialog::getSaveFileName(
-                this, tr("NWChem入力ファイルを書き出す"),
-                nwchemSettings(editorContext.document())["start"].toString() + ".nw", "NWChem (*.nw)");
+            auto path = QFileDialog::getSaveFileName(this, tr("NWChem入力ファイルを書き出す"),
+                                                     nwchemConfig(editorContext.document()).start + ".nw",
+                                                     "NWChem (*.nw)");
             if (path.isEmpty())
                 return;
             if (!path.endsWith(".nw", Qt::CaseInsensitive))
                 path += ".nw";
+            uiContext.checkMcpPath(path);
             writeFile(path, text.toUtf8());
         } else
             QApplication::clipboard()->setText(text);
@@ -680,6 +602,7 @@ void InputPreviewPanel::exportInput(bool toFile) {
             toFile ? tr("NWChem入力を書き出しました。") : tr("NWChem入力をコピーしました。"), 5000);
     });
 }
+
 void InputPreviewPanel::findText(bool backwards) {
     if (search->text().isEmpty())
         return;
@@ -694,9 +617,10 @@ void InputPreviewPanel::findText(bool backwards) {
         input->setTextCursor(original);
     searchStatus->setText(found ? tr("一致する文字列を選択しました。") : tr("一致する文字列はありません。"));
 }
+
 void InputPreviewPanel::applyChromeStyle() {
     const auto pal = palette();
-    const auto advanced = advancedMark(pal).name(), extra = extraMark(pal).name();
+    const auto advanced = InputEditor::advancedMark(pal).name(), extra = InputEditor::extraMark(pal).name();
     setStyleSheet(chromeRules(settingsRules() + R"(
         #inputPreviewTab { background: @window; }
         #inputPreviewOutlineColumn { background: @base; border: none; border-right: 1px solid @line; }

@@ -4,10 +4,7 @@
 #include "editing/coordinates.h"
 #include "editing/library.h"
 #include "editing/stereochemistry.h"
-#include "foundation/files.h"
 #include "foundation/i18n.h"
-#include "io/babel_io.h"
-#include "io/structure_io.h"
 #include "model/settings.h"
 #include "nwchem/history.h"
 #include "nwchem/nwchem.h"
@@ -24,18 +21,16 @@
 #include "ui/input_preview_panel.h"
 #include "ui/line_icons.h"
 #include "ui/molecule_panel.h"
-#include "ui/pdb_download.h"
 #include "ui/preferences_dialog.h"
-#include "ui/pubchem.h"
+#include "ui/project_controller.h"
 #include "ui/results_panel.h"
 #include "ui/setting_navigation.h"
-#include "ui/structure_import.h"
 #include "ui/theme.h"
 #include "ui/workspace_controller.h"
+#include "ui/workspace_header.h"
 #include "ui/xtb_dialog.h"
-#include <Eigen/Eigenvalues>
-#include <QJsonDocument>
 #include <QtWidgets>
+
 namespace mf {
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent), settings(userPreferences()), storage(settings), chemistry(session), runs(this) {
@@ -43,6 +38,33 @@ MainWindow::MainWindow(QWidget *parent)
     setAcceptDrops(true);
     resize(1380, 900);
     setMinimumSize(900, 620);
+    projects = new ProjectController(
+        this, *this, *this, settings, storage, undo,
+        {.loadDocument = [this](const Document &d) { loadDocument(d); },
+         .commitPendingSettings = [this] { commitPendingSettings(); },
+         .refreshTitle = [this] { refreshTitle(); },
+         .refreshAll = [this] { refresh(); },
+         .orientView =
+             [this](bool threeD) {
+                 if (threeD) {
+                     view->setAngles(-25, 25, 0);
+                     view->fit();
+                     emit view->orientationChanged(); // The rotation sliders follow.
+                 } else
+                     view->viewFrom(2);
+             },
+         .showMoleculeTab = [this] { workspaceTabs->setCurrentWidget(moleculePage); },
+         .openResultFile =
+             [this](const QString &file) {
+                 workspaceTabs->setCurrentWidget(results);
+                 results->openFile(file);
+             },
+         .openResultDirectory =
+             [this](const QString &dir) {
+                 workspaceTabs->setCurrentWidget(results);
+                 results->openDirectory(dir);
+             },
+         .loadPartFile = [this](const QString &resource) { moleculePage->loadPartFile(resource); }});
     buildUi();
     buildMenus();
     connect(workspaceTabs, &QTabWidget::currentChanged, this, &MainWindow::panelChanged);
@@ -67,8 +89,8 @@ MainWindow::MainWindow(QWidget *parent)
                 moleculePage->pruneSelection(after);
             });
     connect(&session, &EditorSession::historyMoved, this,
-            [this](bool undo, const QString &name, const Document &before, const Document &after) {
-                announceHistory(undo ? tr("元に戻しました") : tr("やり直しました"), name, before, after);
+            [this](bool isUndo, const QString &name, const Document &before, const Document &after) {
+                announceHistory(isUndo ? tr("元に戻しました") : tr("やり直しました"), name, before, after);
             });
     connect(&undo, &QUndoStack::cleanChanged, this, &MainWindow::refreshTitle);
     Document initial;
@@ -76,15 +98,15 @@ MainWindow::MainWindow(QWidget *parent)
         placeTemplate(initial, findTemplate("skeleton:water"), Vec::Zero());
     applyExecutionPreferences(initial);
     session.reset(initial);
-    refresh();
     QTimer::singleShot(0, view, &MoleculeView::fit);
-    auto saved = settings.value(Preference::windowGeometry).toByteArray();
+    const auto saved = settings.value(Preference::windowGeometry).toByteArray();
     if (!saved.isEmpty())
         restoreGeometry(saved);
 }
+
 MainWindow::~MainWindow() {
     // A normal end (window closed, or MCP's standard input closed) leaves nothing to recover.
-    removeAutosave();
+    projects->removeAutosave();
     storage.close();
     results->cancelLoad();
     moleculePage->stopEditing();
@@ -95,32 +117,38 @@ MainWindow::~MainWindow() {
     session.disconnect(this);
     undo.disconnect(this); // ~QUndoStack signals while clearing, after later members are gone.
 }
+
 void MainWindow::showMessage(const QString &message, int timeout) {
     statusBar()->showMessage(message, timeout);
 }
+
 void MainWindow::addStatusWidget(QWidget *widget) {
     statusBar()->addPermanentWidget(widget);
 }
+
 void MainWindow::safe(const std::function<void()> &operation) {
     try {
         operation();
     } catch (const std::exception &e) {
-        QString message = QString::fromUtf8(e.what());
+        const QString message = QString::fromUtf8(e.what());
         statusBar()->showMessage(message, 15000);
         QMessageBox box(QMessageBox::Warning, tr("操作できません"), message, QMessageBox::Ok, this);
         box.setTextFormat(Qt::PlainText); // Messages quote file names and file contents.
         box.exec();
     }
 }
+
 QStringList MainWindow::untrustedExecution() const {
     Document preferred;
     applyExecutionPreferences(preferred);
     return executionTrust.untrusted(document(), protectedExecution(preferred));
 }
+
 void MainWindow::checkMcpPath(const QString &path) const {
     if (mcp.policy && mcp.depth > 0)
         mcp.policy->checkPath(path);
 }
+
 bool MainWindow::outsideMcpFolders(const QString &path) const {
     if (!mcp.policy || !mcp.policy->restricted())
         return false;
@@ -131,6 +159,7 @@ bool MainWindow::outsideMcpFolders(const QString &path) const {
     }
     return false;
 }
+
 RunSession::Check MainWindow::runCheck() const {
     if (!mcp.policy || mcp.depth == 0)
         return {};
@@ -139,12 +168,15 @@ RunSession::Check MainWindow::runCheck() const {
         policy.checkRun(document, base);
     };
 }
+
 void MainWindow::loadDocument(const Document &d) {
     cancelWorker();
     moleculePage->setSelection({});
     session.reset(d, mcp.depth > 0);
+    refreshPanel(moleculePage);
     view->fit();
 }
+
 bool MainWindow::replaceUnsavedDocument(const Document &d) {
     if (!confirmDiscard())
         return false;
@@ -153,6 +185,7 @@ bool MainWindow::replaceUnsavedDocument(const Document &d) {
     undo.resetClean();
     return true;
 }
+
 void MainWindow::announceHistory(const QString &verb, const QString &name, const Document &from,
                                  const Document &to) {
     // One Undo/Redo covers the molecule and the settings of every tab: say which tab changed,
@@ -166,8 +199,7 @@ void MainWindow::announceHistory(const QString &verb, const QString &name, const
     const bool structure = from.atoms() != to.atoms() || from.bonds() != to.bonds() ||
                            from.residues() != to.residues() || from.parts() != to.parts() ||
                            from.centers() != to.centers() || from.pointCharges() != to.pointCharges() ||
-                           from.chains() != to.chains() || from.charge() != to.charge() ||
-                           from.multiplicity() != to.multiplicity() || rest(from.data()) != rest(to.data());
+                           from.chains() != to.chains() || rest(from.data()) != rest(to.data());
     QWidget *page = nullptr;
     if (structure)
         page = moleculePage;
@@ -182,6 +214,7 @@ void MainWindow::announceHistory(const QString &verb, const QString &name, const
                                  : QString("%1: %2").arg(verb, name),
                              elsewhere ? 10000 : 5000);
 }
+
 void MainWindow::edit(const QString &name, const std::function<void(Document &)> &operation, bool preview) {
     if (chemistryRunning())
         fail(tr("整形処理の完了または中止後に編集してください。"));
@@ -195,6 +228,7 @@ void MainWindow::edit(const QString &name, const std::function<void(Document &)>
         statusBar()->showMessage(name, 5000);
     }
 }
+
 void MainWindow::confirmCandidate() {
     const auto name = session.candidateName();
     if (session.confirm(mcp.depth > 0)) {
@@ -203,10 +237,12 @@ void MainWindow::confirmCandidate() {
         statusBar()->showMessage(name, 5000);
     }
 }
+
 void MainWindow::cancelCandidate() {
     session.cancel();
     statusBar()->showMessage(tr("変更候補を取り消しました。"), 4000);
 }
+
 void MainWindow::remoteHistory(const QString &action) {
     if (chemistryRunning())
         fail(tr("整形処理の完了または中止後に操作してください。"));
@@ -220,21 +256,26 @@ void MainWindow::remoteHistory(const QString &action) {
     } else
         session.navigate(action);
 }
+
 const AtomIds &MainWindow::selection() const {
     // Child panels can read the editor context while the molecular workspace is being built.
     static const AtomIds empty;
     return moleculePage ? moleculePage->selection() : empty;
 }
+
 void MainWindow::setSelection(const AtomIds &ids) {
     moleculePage->setSelection(ids);
 }
+
 void MainWindow::showCoordinateTable() {
     moleculePage->showCoordinateTable();
 }
+
 void MainWindow::showPanel(QWidget *panel) {
     execution->showWorkspace();
     workspaceTabs->setCurrentWidget(panel);
 }
+
 void MainWindow::showSetting(SettingTarget target, const QString &setting, const QString &group) {
     if (!group.isEmpty())
         target = SettingTarget::Calculation;
@@ -247,22 +288,27 @@ void MainWindow::showSetting(SettingTarget target, const QString &setting, const
     } else if (target == SettingTarget::Execution && !setting.isEmpty())
         execution->showField(setting);
 }
+
 void MainWindow::showInputLine(int line) {
     showPanel(inputPreview);
     if (line >= 0)
         inputPreview->showLine(line);
 }
+
 void MainWindow::commitPendingSettings() {
     execution->commitPendingEdits();
     if (auto *focused = QApplication::focusWidget())
         focused->clearFocus();
 }
+
 QWidget *MainWindow::currentPanel() const {
     return workspaceTabs->currentWidget();
 }
+
 int MainWindow::currentPanelIndex() const {
     return workspaceTabs->currentIndex();
 }
+
 void MainWindow::setPanelDiagnostics(QWidget *panel, bool error, const QString &tip) {
     const int index = workspaceTabs->indexOf(panel);
     if (index >= 0) {
@@ -270,15 +316,18 @@ void MainWindow::setPanelDiagnostics(QWidget *panel, bool error, const QString &
                                                  error ? errorColor(QMainWindow::palette()) : QColor());
         workspaceTabs->setTabToolTip(index, tip);
     }
-    syncWorkflowSteps();
+    workspaceHeader->syncWorkflowSteps();
 }
+
 void MainWindow::setRunPanelShown(bool shown) {
     if (runPanelAction)
         runPanelAction->setChecked(shown);
 }
+
 void MainWindow::trustCurrentExecution() {
     executionTrust.confirm(document());
 }
+
 void MainWindow::buildUi() {
     auto *central = new QWidget;
     auto *outer = new QVBoxLayout(central);
@@ -299,15 +348,18 @@ void MainWindow::buildUi() {
     workspaceSplit->setHandleWidth(6);
     workspaceSplit->addWidget(workspaceTabs);
     outer->addWidget(workspaceSplit, 1);
+
     moleculePage = new MoleculePanel(*this, *this, *this, this);
     view = moleculePage->canvas();
     coordinates = moleculePage->coordinatePanel();
     workspaceTabs->addTab(moleculePage, tr("1 分子"));
-    connect(moleculePage, &MoleculePanel::openRequested, this, &MainWindow::open);
+    connect(moleculePage, &MoleculePanel::openRequested, this, [this] { projects->open(); });
     connect(moleculePage, &MoleculePanel::downloadRequested, this,
-            [this] { safe([this] { downloadPdb(); }); });
+            [this] { safe([this] { projects->downloadPdb(); }); });
+
     calculation = new CalculationPanel(*this, *this, *this, this);
     workspaceTabs->addTab(calculation, tr("2 計算条件"));
+
     execution = new ExecutionPanel(*this, *this, *this, *this, runs, this);
     // The header and the menu follow the run and its panel.
     connect(execution, &ExecutionPanel::runDisplayChanged, this, &MainWindow::showRun);
@@ -315,6 +367,7 @@ void MainWindow::buildUi() {
     workspaceTabs->addTab(execution, tr("3 実行設定"));
     execution->dockRunPanel(workspaceSplit);
     connect(workspaceTabs, &QTabWidget::currentChanged, execution, &ExecutionPanel::showWorkspace);
+
     inputPreview = new InputPreviewPanel(
         *this, *this, *this, [this](const QString &setting) { return calculation->sectionTitle(setting); },
         this);
@@ -323,10 +376,13 @@ void MainWindow::buildUi() {
     connect(inputPreview, &InputPreviewPanel::settingsCommitRequested, this,
             &MainWindow::commitPendingSettings);
     workspaceTabs->addTab(inputPreview, tr("4 入力プレビュー"));
+
     results = new ResultsPanel(*this, *this, *this, this);
     workspaceTabs->addTab(results, tr("結果ビューア"));
+
     calculationHistory = new HistoryPanel(*this, *this, runs.run(), this);
     workspaceTabs->addTab(calculationHistory, tr("履歴"));
+
     new WorkspaceController(*this, *calculation, *execution, *calculationHistory, *results);
     connect(workspaceTabs, &QTabWidget::currentChanged, this, [this](int index) {
         auto *page = workspaceTabs->widget(index);
@@ -336,17 +392,42 @@ void MainWindow::buildUi() {
         } else
             refreshPanel(page);
     });
-    buildHeader();
-    outer->insertWidget(0, header);
+
+    workspaceHeader = new WorkspaceHeader(workspaceTabs, this);
+    connect(workspaceHeader, &WorkspaceHeader::stepRequested, this,
+            [this](int index) { showPanel(workspaceTabs->widget(index)); });
+    connect(workspaceHeader, &WorkspaceHeader::undoRequested, this, [this] {
+        safe([this] {
+            if (session.candidate())
+                cancelCandidate();
+            else
+                undo.undo();
+        });
+    });
+    connect(workspaceHeader, &WorkspaceHeader::redoRequested, this, [this] {
+        safe([this] {
+            if (!session.candidate())
+                undo.redo();
+        });
+    });
+    connect(workspaceHeader, &WorkspaceHeader::runPanelToggleRequested, this,
+            [this] { execution->showRunPanel(!execution->runPanelShown()); });
+    connect(workspaceHeader, &WorkspaceHeader::stopRequested, this, [this] { execution->confirmStop(); });
+    outer->insertWidget(0, workspaceHeader->widget());
+
     candidateBar = new CandidateControls(false);
     connect(candidateBar, &CandidateControls::confirmRequested, this,
             [this] { safe([this] { confirmCandidate(); }); });
     connect(candidateBar, &CandidateControls::cancelRequested, this, &MainWindow::cancelCandidate);
     outer->addWidget(candidateBar);
     connect(workspaceTabs, &QTabWidget::currentChanged, this, [this] {
-        candidateBar->setVisible(session.candidate().has_value() &&
-                                 workspaceTabs->currentWidget() != moleculePage);
+        const bool showBar =
+            session.candidate().has_value() && workspaceTabs->currentWidget() != moleculePage;
+        if (showBar)
+            candidateBar->refresh(session.candidateName(), atomChanges(document(), *session.candidate()));
+        candidateBar->setVisible(showBar);
     });
+
     // The document in brief at the left of the status bar; a message takes its place while shown.
     summary = new QLabel;
     summary->setObjectName("documentSummary");
@@ -360,133 +441,7 @@ void MainWindow::buildUi() {
             refreshSummary();
     });
 }
-void MainWindow::buildHeader() {
-    initManualResources(); // The application icon.
-    auto *identity = new QWidget;
-    auto *left = new QHBoxLayout(identity);
-    left->setContentsMargins(0, 0, 0, 0);
-    left->setSpacing(10);
-    auto *logo = new QLabel;
-    logo->setPixmap(QIcon(":/icons/molforma.png").pixmap(QSize(26, 26)));
-    left->addWidget(logo);
-    auto *name = new QLabel("MolForma");
-    name->setObjectName("appName");
-    auto nameFont = name->font();
-    nameFont.setBold(true);
-    nameFont.setPointSizeF(nameFont.pointSizeF() * 1.15);
-    name->setFont(nameFont);
-    left->addWidget(name);
-    auto *rule = new QFrame;
-    rule->setFrameShape(QFrame::VLine);
-    rule->setFrameShadow(QFrame::Sunken);
-    left->addWidget(rule);
-    // The open file; its menu creates, opens and saves (the "ファイル" menu has the same).
-    documentButton = new QToolButton;
-    documentButton->setObjectName("documentButton");
-    documentButton->setIcon(lineIcon("document"));
-    documentButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    documentButton->setPopupMode(QToolButton::InstantPopup);
-    documentButton->setToolTip(tr("新規・開く・保存・SMILESから作成"));
-    left->addWidget(documentButton);
-    // The workflow: one step per tab, in the order of building, setting up and running a calculation.
-    workflowSteps = new QWidget;
-    workflowSteps->setObjectName("workflowSteps");
-    auto *steps = new QHBoxLayout(workflowSteps);
-    steps->setContentsMargins(0, 0, 0, 0);
-    steps->setSpacing(2);
-    stepGroup = new QButtonGroup(this);
-    static const QRegularExpression numbered(R"(^(\d) (.+)$)");
-    bool numberedSteps = true;
-    for (int i = 0; i < workspaceTabs->count(); ++i) {
-        const auto text = workspaceTabs->tabText(i);
-        const auto match = numbered.match(text);
-        if (numberedSteps && !match.hasMatch()) {
-            numberedSteps = false; // Results and history are looked at, not steps of a calculation.
-            auto *gap = new QFrame;
-            gap->setFrameShape(QFrame::VLine);
-            gap->setFrameShadow(QFrame::Sunken);
-            steps->addSpacing(6);
-            steps->addWidget(gap);
-            steps->addSpacing(6);
-        }
-        auto *b = new QToolButton;
-        b->setObjectName(QString("workflowStep_%1").arg(i + 1));
-        b->setText(match.hasMatch() ? match.captured(2) : text);
-        if (match.hasMatch()) {
-            b->setIcon(stepIcon(match.captured(1).toInt()));
-            b->setIconSize(QSize(18, 18));
-            b->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-        }
-        b->setAccessibleName(text);
-        b->setCheckable(true);
-        steps->addWidget(b);
-        stepGroup->addButton(b, i);
-        connect(b, &QToolButton::clicked, this, [this, i] { showPanel(workspaceTabs->widget(i)); });
-    }
-    connect(workspaceTabs, &QTabWidget::currentChanged, this, [this](int index) {
-        if (auto *b = stepGroup->button(index))
-            b->setChecked(true);
-    });
-    stepGroup->button(workspaceTabs->currentIndex())->setChecked(true);
-    auto *actions = new QWidget;
-    auto *right = new QHBoxLayout(actions);
-    right->setContentsMargins(0, 0, 0, 0);
-    right->setSpacing(6);
-    // One history for the molecule and the settings of every tab, so Undo/Redo sit in the header.
-    const auto history = [&](const QString &text, const QString &icon, const QString &objectName) {
-        auto *b = new QPushButton;
-        b->setObjectName(objectName);
-        b->setIcon(lineIcon(icon));
-        b->setIconSize(QSize(18, 18));
-        b->setAccessibleName(text);
-        b->setToolTip(text);
-        right->addWidget(b);
-        return b;
-    };
-    undoButton = history(tr("元に戻す"), "undo", "editorUndo");
-    connect(undoButton, &QPushButton::clicked, this, [this] {
-        safe([this] {
-            if (session.candidate())
-                cancelCandidate();
-            else
-                undo.undo();
-        });
-    });
-    redoButton = history(tr("やり直す"), "redo", "editorRedo");
-    connect(redoButton, &QPushButton::clicked, this, [this] {
-        safe([this] {
-            if (!session.candidate())
-                undo.redo();
-        });
-    });
-    runPill = new QToolButton;
-    runPill->setObjectName("runStatePill");
-    runPill->setToolTip(tr("実行状況とログの表示を切り替えます。"));
-    runPill->hide();
-    connect(runPill, &QToolButton::clicked, this,
-            [this] { execution->showRunPanel(!execution->runPanelShown()); });
-    right->addSpacing(4);
-    right->addWidget(runPill);
-    headerStop = new QToolButton;
-    headerStop->setObjectName("headerStop");
-    headerStop->setText(tr("停止"));
-    headerStop->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    headerStop->setToolTip(tr("実行中のNWChemを停止します（確認してから停止）。"));
-    headerStop->hide();
-    right->addWidget(headerStop);
-    connect(headerStop, &QToolButton::clicked, this, [this] { execution->confirmStop(); });
-    runButton = new QToolButton;
-    runButton->setObjectName("runButton");
-    runButton->setText(tr("計算を実行"));
-    runButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    runButton->setToolTip(tr("入力一式を新しいジョブフォルダーに保存し、NWChemを起動します（F5）。"));
-    right->addSpacing(4);
-    right->addWidget(runButton);
-    header = new HeaderBar(identity, workflowSteps, actions);
-    header->setObjectName("headerBar");
-    header->setAttribute(Qt::WA_StyledBackground);
-    syncWorkflowSteps();
-}
+
 void MainWindow::buildMenus() {
     auto *file = menuBar()->addMenu(tr("ファイル"));
     // Every command has an icon; options that are switched on or chosen show their check mark instead.
@@ -500,34 +455,35 @@ void MainWindow::buildMenus() {
         return a;
     };
     const QList<QAction *> documentActions{
-        action(file, tr("新規"), QKeySequence::New, "new", [this] { newDocument(); }),
-        action(file, tr("開く…"), QKeySequence::Open, "folder", [this] { open(); }),
-        action(file, tr("PDBからダウンロード…"), {}, "import", [this] { downloadPdb(); }),
-        action(file, tr("PubChemから取得…"), {}, "import", [this] { downloadPubchem(); }),
+        action(file, tr("新規"), QKeySequence::New, "new", [this] { projects->newDocument(); }),
+        action(file, tr("開く…"), QKeySequence::Open, "folder", [this] { projects->open(); }),
+        action(file, tr("PDBからダウンロード…"), {}, "import", [this] { projects->downloadPdb(); }),
+        action(file, tr("PubChemから取得…"), {}, "import", [this] { projects->downloadPubchem(); }),
         action(file, tr("SMILESから作成…"), {}, "ring", [this] { moleculePage->importSmiles(); })};
     for (int i = 0; i < documentActions.size(); ++i)
         documentActions[i]->setObjectName(QStringList{"newAction", "openAction", "downloadPdbAction",
                                                       "downloadPubchemAction", "smilesAction"}[i]);
-    recentMenu = file->addMenu(tr("最近使ったファイル"));
+    auto *recentMenu = file->addMenu(tr("最近使ったファイル"));
     recentMenu->setObjectName("recentMenu");
     recentMenu->setIcon(lineIcon("recent"));
-    refreshRecent();
+    projects->bindRecentMenu(recentMenu);
     action(file, tr("SMILESから断片を追加…"), {}, "ringAdd",
            [this] { moleculePage->addFragmentFromSmiles(); });
     action(file, tr("ファイルから断片を追加…"), {}, "import",
            [this] { moleculePage->addFragmentFromFile(); });
     file->addSeparator();
-    auto *saveAction = action(file, tr("プロジェクトを保存"), QKeySequence::Save, "save", [this] { save(); });
-    auto *saveAsAction =
-        action(file, tr("名前を付けて保存…"), QKeySequence::SaveAs, "saveAs", [this] { save(true); });
-    action(file, tr("構造を書き出す…"), {}, "export", [this] { exportFile(); });
+    auto *saveAction =
+        action(file, tr("プロジェクトを保存"), QKeySequence::Save, "save", [this] { projects->save(); });
+    auto *saveAsAction = action(file, tr("名前を付けて保存…"), QKeySequence::SaveAs, "saveAs",
+                                [this] { projects->save(true); });
+    action(file, tr("構造を書き出す…"), {}, "export", [this] { projects->exportFile(); });
     action(file, tr("分子全体をXYZでコピー"), {}, "copy", [this] {
         if (resolveCandidate())
             QApplication::clipboard()->setText(document().xyz());
     });
     action(file, tr("XYZを貼り付けて置き換え…"), {}, "paste", [this] {
         bool ok;
-        QString text = QInputDialog::getMultiLineText(
+        const QString text = QInputDialog::getMultiLineText(
             this, tr("XYZを貼り付けて置き換え"),
             tr("原子数、コメント、元素と座標（Å）。今の構造を置き換える候補を作ります。"),
             QApplication::clipboard()->text(), &ok);
@@ -540,6 +496,7 @@ void MainWindow::buildMenus() {
     });
     file->addSeparator();
     action(file, tr("終了"), QKeySequence::Quit, "quit", [this] { close(); });
+
     auto *editMenu = menuBar()->addMenu(tr("編集"));
     undoAction = action(editMenu, tr("元に戻す"), QKeySequence::Undo, "undo", [this] {
         if (session.candidate())
@@ -578,6 +535,7 @@ void MainWindow::buildMenus() {
         action(editMenu, tr("環境設定…"), QKeySequence::Preferences, "settings", [this] { preferences(); });
     preferencesAction->setObjectName("preferencesAction");
     preferencesAction->setProperty("mcpProtected", true);
+
     // Checks and transformations of the whole structure.
     auto *toolsMenu = menuBar()->addMenu(tr("ツール"));
     action(toolsMenu, tr("構造を検査…"), {}, "inspect", [this] {
@@ -615,6 +573,7 @@ void MainWindow::buildMenus() {
     auto *xtb = action(toolsMenu, tr("xTBで構造を最適化…"), {}, "cube", [this] { xtbDialog(); });
     xtb->setObjectName("xtbAction");
     xtb->setToolTip(tr("外部のxtbプログラム（GFN-xTB）で構造を最適化します。金属錯体にも使えます。"));
+
     // NWChem runs from any tab, not only from the button in "3 実行設定".
     auto *calculationMenu = menuBar()->addMenu(tr("計算"));
     auto *runAction = action(calculationMenu, tr("計算を実行"), QKeySequence(Qt::Key_F5), "play",
@@ -639,6 +598,7 @@ void MainWindow::buildMenus() {
     });
     action(calculationMenu, tr("計算の履歴"), {}, "history",
            [this] { workspaceTabs->setCurrentWidget(calculationHistory); });
+
     auto *viewMenu = menuBar()->addMenu(tr("表示"));
     moleculePage->addViewActions(viewMenu);
     // The tabs with the icons of the header's steps; results and history are not steps.
@@ -659,25 +619,22 @@ void MainWindow::buildMenus() {
     action(viewMenu, tr("3D画面を画像で書き出す…"), {}, "image", [this] {
         if (document().isEmpty())
             fail(tr("表示する構造がありません。"));
-        ImageOptions options;
-        if (!imageOptionsDialog(this, *this, view->size(), options))
-            return;
-        auto path =
-            QFileDialog::getSaveFileName(this, tr("3D画面を画像で保存"), "molecule.png", "PNG (*.png)");
-        if (path.isEmpty())
-            return;
-        if (!path.endsWith(".png", Qt::CaseInsensitive))
-            path += ".png";
-        checkMcpPath(path);
-        if (!view->renderImage(options.scale, options.background).save(path))
-            fail(tr("画像を書き出せません。"));
-        statusBar()->showMessage(tr("画像を保存しました: %1").arg(path), 8000);
+        const auto path = exportViewImage(
+            this, *this, view->size(), view->devicePixelRatioF(), tr("3D画面を画像で保存"), "molecule.png",
+            [this](int scale, ImageBackground bg) { return view->renderImage(scale, bg); });
+        if (!path.isEmpty())
+            statusBar()->showMessage(tr("画像を保存しました: %1").arg(path), 8000);
     })->setObjectName("exportViewImageAction");
     action(viewMenu, tr("画面をPNGで書き出す…"), {}, "image", [this] {
         QString p = QFileDialog::getSaveFileName(this, tr("画面を保存"), "molforma.png", "PNG (*.png)");
-        if (!p.isEmpty() && !grab().save(p))
-            fail(tr("画像を書き出せません。"));
+        if (p.isEmpty())
+            return;
+        if (!p.endsWith(".png", Qt::CaseInsensitive))
+            p += ".png";
+        checkMcpPath(p);
+        savePngImage(grab().toImage(), p);
     });
+
     auto *help = menuBar()->addMenu(tr("ヘルプ"));
     action(help, tr("操作ガイド・マニュアル"), QKeySequence::HelpContents, "book", [this] {
         showManual();
@@ -695,37 +652,31 @@ void MainWindow::buildMenus() {
                 .arg(MOLFORMA_VERSION, hasStereochemistryBackend() ? tr("有効") : tr("無効"),
                      view->rendererName() == "vtk" ? tr("VTK（OpenGL）") : tr("QPainter（CPU）")));
     });
+
     // The header's document menu and run button, and the "表示" button over the 3D view.
-    auto *documentMenu = new QMenu(documentButton);
+    auto *documentMenu = new QMenu(this);
     documentMenu->addActions(documentActions.mid(0, 4)); // New, Open, Download from PDB, from PubChem.
     documentMenu->addMenu(recentMenu);
     documentMenu->addAction(documentActions[4]); // From SMILES.
     documentMenu->addSeparator();
     documentMenu->addAction(saveAction);
     documentMenu->addAction(saveAsAction);
-    documentButton->setMenu(documentMenu);
-    connect(runButton, &QToolButton::clicked, runAction, &QAction::trigger);
-    connect(runAction, &QAction::enabledChanged, runButton, &QToolButton::setEnabled);
+    workspaceHeader->setDocumentMenu(documentMenu);
+    workspaceHeader->setRunAction(runAction);
     applyChromeStyle();
 }
+
 void MainWindow::refresh() {
     if (!moleculePage)
         return;
     refreshing = true;
-    moleculePage->refresh();
-    candidateBar->refresh(session.candidateName(), session.candidate()
-                                                       ? atomChanges(document(), *session.candidate())
-                                                       : AtomChanges{});
-    candidateBar->setVisible(session.candidate().has_value() &&
-                             workspaceTabs->currentWidget() != moleculePage);
+    const bool showBar = session.candidate().has_value() && workspaceTabs->currentWidget() != moleculePage;
+    candidateBar->refresh(session.candidateName(),
+                          showBar ? atomChanges(document(), *session.candidate()) : AtomChanges{});
+    candidateBar->setVisible(showBar);
     // Undo/Redo show the operation they act on, and are off while there is none.
-    undoButton->setEnabled(session.candidate() || undo.canUndo());
-    redoButton->setEnabled(!session.candidate() && undo.canRedo());
-    undoButton->setToolTip(session.candidate() ? tr("候補を取消")
-                           : undo.canUndo()    ? tr("元に戻す: %1").arg(undo.undoText())
-                                               : tr("元に戻す操作はありません"));
-    redoButton->setToolTip(undo.canRedo() ? tr("やり直す: %1").arg(undo.redoText())
-                                          : tr("やり直す操作はありません"));
+    workspaceHeader->setUndoState(session.candidate().has_value(), undo.canUndo(), undo.undoText(),
+                                  undo.canRedo(), undo.redoText());
     if (undoAction) {
         undoAction->setEnabled(session.candidate() || undo.canUndo());
         redoAction->setEnabled(!session.candidate() && undo.canRedo());
@@ -740,6 +691,7 @@ void MainWindow::refresh() {
     refreshing = false;
     refreshPanels();
 }
+
 void MainWindow::refreshSummary() {
     const auto &d = displayDocument();
     // In the result viewer and the history the molecule is not the one shown: name it.
@@ -754,49 +706,23 @@ void MainWindow::refreshSummary() {
                          .arg(d.pointCharges().size())
                          .arg(session.candidate() ? tr(" · 変更候補あり") : ""));
 }
+
 void MainWindow::refreshTitle() {
     const auto path = projectPath();
     const auto name = path.isEmpty() ? tr("新規分子") : QFileInfo(path).fileName();
     const auto mark = undo.isClean() && !session.candidate() ? "" : " *";
     setWindowTitle(QString("%1%2 — MolForma").arg(name, mark));
-    if (documentButton) {
-        documentButton->setText(documentButton->fontMetrics().elidedText(name, Qt::ElideMiddle, 220) + mark);
-        documentButton->setToolTip(tr("%1\n新規・開く・保存・SMILESから作成")
-                                       .arg(path.isEmpty() ? name : QDir::toNativeSeparators(path)));
-    }
+    if (workspaceHeader)
+        workspaceHeader->setDocumentTitle(name, path, mark);
 }
+
 void MainWindow::showRun(bool active, const QString &text, bool stoppable) {
     if (stopAction)
         stopAction->setEnabled(stoppable);
-    if (!runPill)
-        return;
-    runPill->setText(text);
-    runPill->setVisible(active);
-    headerStop->setVisible(active);
-    headerStop->setEnabled(stoppable);
-    runButton->setVisible(!active);
+    if (workspaceHeader)
+        workspaceHeader->showRun(active, text, stoppable);
 }
-void MainWindow::syncWorkflowSteps() {
-    if (!stepGroup)
-        return;
-    for (int i = 0; i < workspaceTabs->count(); ++i) {
-        auto *b = stepGroup->button(i);
-        if (!b)
-            continue;
-        const auto tip = workspaceTabs->tabToolTip(i);
-        b->setToolTip(tr("「%1」を表示します（Ctrl+%2）%3")
-                          .arg(workspaceTabs->tabText(i))
-                          .arg(i + 1)
-                          .arg(tip.isEmpty() ? QString() : "\n" + tip));
-        // The input preview marks an input that cannot be generated, as on its tab.
-        const bool failed = workspaceTabs->tabBar()->tabTextColor(i).isValid();
-        if (b->property("failed").toBool() != failed) {
-            b->setProperty("failed", failed);
-            b->style()->unpolish(b);
-            b->style()->polish(b);
-        }
-    }
-}
+
 void MainWindow::changeEvent(QEvent *e) {
     QMainWindow::changeEvent(e);
     if (e->type() == QEvent::PaletteChange && !stylingChrome) {
@@ -804,43 +730,20 @@ void MainWindow::changeEvent(QEvent *e) {
         refresh(); // Texts colored in their markup, such as the residue links.
     }
 }
+
 void MainWindow::applyChromeStyle() {
-    if (!header)
+    if (!workspaceHeader)
         return;
     QScopedValueRollback guard(stylingChrome, true);
-    const ChromeColors c(QMainWindow::palette());
-    const auto style = [&](QWidget *w, const QString &rules) {
-        if (w)
-            w->setStyleSheet(chromeRules(rules, QMainWindow::palette()));
-    };
-    style(header, R"(
-        #headerBar { background: @base; border-bottom: 1px solid @line; }
-        QToolButton { border: none; border-radius: 6px; padding: 5px 9px; color: @text; }
-        QToolButton:hover { background: @hover; }
-        QToolButton:checked { background: @tint; color: @accentText; font-weight: bold; }
-        QToolButton[failed="true"] { color: @error; }
-        QToolButton#documentButton { color: @muted; }
-        QPushButton { border: 1px solid @line; border-radius: 6px; background: @base; padding: 6px; }
-        QPushButton:hover { background: @hover; }
-        QPushButton:disabled { border-color: @hover; }
-        QToolButton#runButton { background: @accent; color: @onAccent; font-weight: bold; padding: 6px 14px; }
-        QToolButton#runButton:hover { background: @accentHover; }
-        QToolButton#runButton:disabled { background: @line; color: @muted; }
-        QToolButton#runStatePill { background: @tint; color: @accentText; border-radius: 12px; padding: 4px 11px;
-                                   font-weight: bold; }
-        QToolButton#runStatePill:hover { background: @hover; }
-        QToolButton#headerStop { border: 1px solid @error; color: @error; font-weight: bold; padding: 5px 12px; }
-        QToolButton#headerStop:hover { background: @badTint; }
-    )");
-    runButton->setIcon(lineIcon("play", c.onAccent));
-    headerStop->setIcon(lineIcon("stop", c.bad));
+    workspaceHeader->applyChromeStyle(QMainWindow::palette());
     moleculePage->applyChromeStyle();
     candidateBar->applyChromeStyle();
-    style(statusBar(), R"(
+    statusBar()->setStyleSheet(chromeRules(R"(
         QStatusBar { background: @base; border-top: 1px solid @line; color: @text; }
         QStatusBar::item { border: none; }
         QLabel#documentSummary { color: @muted; padding: 2px 6px; }
-    )");
+    )",
+                                           QMainWindow::palette()));
     if (coordinates)
         coordinates->applyChromeStyle();
     if (calculation)
@@ -854,9 +757,11 @@ void MainWindow::applyChromeStyle() {
     if (calculationHistory)
         calculationHistory->applyChromeStyle();
 }
+
 QList<QWidget *> MainWindow::workspacePanels() const {
-    return {coordinates, calculation, execution, inputPreview};
+    return {moleculePage, coordinates, calculation, execution, inputPreview};
 }
+
 void MainWindow::refreshPanels() {
     for (auto *panel : workspacePanels()) {
         if (!panel)
@@ -870,11 +775,16 @@ void MainWindow::refreshPanels() {
             refreshPanel(panel, true);
     }
 }
+
 void MainWindow::refreshPanel(QWidget *panel, bool always) {
     if (!panel || (!always && !stalePanels.contains(panel)))
         return;
     stalePanels.remove(panel);
-    if (panel == coordinates)
+    if (panel == moleculePage) {
+        moleculePage->refresh();
+        if (coordinates && coordinates->isVisible())
+            refreshPanel(coordinates);
+    } else if (panel == coordinates)
         coordinates->refresh();
     else if (panel == calculation)
         calculation->refresh();
@@ -883,10 +793,12 @@ void MainWindow::refreshPanel(QWidget *panel, bool always) {
     else if (panel == inputPreview)
         inputPreview->refresh();
 }
+
 void MainWindow::refreshStalePanels() {
     for (auto *panel : workspacePanels())
         refreshPanel(panel);
 }
+
 bool MainWindow::resolveCandidate() {
     if (!session.candidate())
         return true;
@@ -906,200 +818,44 @@ bool MainWindow::resolveCandidate() {
     }
     return false;
 }
+
 bool MainWindow::confirmDiscard() {
-    execution->commitPendingEdits();
-    if (auto *focused = QApplication::focusWidget(); focused && calculation->isAncestorOf(focused))
-        focused->clearFocus();
-    if (!resolveCandidate())
-        return false;
-    if (undo.isClean())
-        return true;
-    auto answer = QMessageBox::question(this, tr("未保存の変更"), tr("現在のプロジェクトを保存しますか？"),
-                                        QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel,
-                                        QMessageBox::Save);
-    if (answer == QMessageBox::Cancel)
-        return false;
-    return answer != QMessageBox::Save || save();
+    return projects->confirmDiscard();
 }
-void MainWindow::newDocument() {
-    if (!confirmDiscard())
-        return;
-    // A new, empty project like a freshly opened file: nothing to save until it is edited.
-    Document next;
-    applyExecutionPreferences(next);
-    clearProjectPath();
-    loadDocument(next);
-    removeAutosave();
-    view->viewFrom(2); // A new molecule starts from the front, whatever the last one was turned to.
-    workspaceTabs->setCurrentWidget(moleculePage);
-    statusBar()->showMessage(tr("新しい分子を作成しました。"), 4000);
-}
-void MainWindow::downloadPdb() {
-    bool ok = false;
-    const auto text =
-        QInputDialog::getText(this, tr("PDBからダウンロード"),
-                              tr("PDB ID（例: 7DMU）。RCSB PDBからmmCIFファイルをダウンロードして開きます。"),
-                              QLineEdit::Normal, {}, &ok);
-    if (!ok)
-        return;
-    const auto id = pdbId(text);
-    if (id.isEmpty())
-        fail(tr("PDB IDは4文字（例: 7DMU）か、pdb_00007dmu の形で指定してください。"));
-    // Downloads stay in the cache, not among the user's files; over MCP, within its folders.
-    const auto folder = QDir(QStandardPaths::writableLocation(QStandardPaths::CacheLocation)).filePath("pdb");
-    checkMcpPath(QDir(folder).filePath(id + ".cif.gz"));
-    if (!confirmDiscard())
-        return;
-    const auto path = mf::downloadPdb(this, id, folder);
-    if (path.isEmpty())
-        return;
-    loadPath(path);
-    statusBar()->showMessage(
-        tr("%1 をダウンロードして開きました（%2）。").arg(id, QDir::toNativeSeparators(path)), 8000);
-}
-void MainWindow::downloadPubchem() {
-    bool ok = false;
-    const auto text =
-        QInputDialog::getText(this, tr("PubChemから取得"),
-                              tr("化合物の名前またはCID（例: "
-                                 "aspirin、2244）。PubChemから3D構造（ないときは2D構造から3D座標を生成）を"
-                                 "取得して開きます。"),
-                              QLineEdit::Normal, {}, &ok);
-    if (!ok)
-        return;
-    const auto query = pubchemQuery(text);
-    if (!query)
-        fail(tr("化合物の名前またはCIDを入力してください。"));
-    // Downloads stay in the cache, not among the user's files; over MCP, within its folders.
-    const auto folder =
-        QDir(QStandardPaths::writableLocation(QStandardPaths::CacheLocation)).filePath("pubchem");
-    checkMcpPath(folder);
-    if (!confirmDiscard())
-        return;
-    const auto record = mf::downloadPubchem(this, *query, folder);
-    if (record.path.isEmpty())
-        return;
-    const auto shown = query->kind == "cid" ? "CID " + query->value : query->value;
-    if (record.threeD) {
-        loadPath(record.path);
-        statusBar()->showMessage(tr("%1 の3D構造をPubChemから取得して開きました。").arg(shown), 8000);
-        return;
-    }
-    // No conformer: a new molecule from the SMILES of the 2D structure, as a candidate to confirm. Metals
-    // (PubChem draws most complexes as separate ions) are left to the coordination builder or a crystal
-    // structure.
-    if (hasMetal(importStructure(record.path)))
-        fail(tr("PubChemに %1 "
-                "の3D構造がなく、金属を含むためSMILESから3D座標を作れません（PubChemの錯体の多くは"
-                "イオンに分けて登録されています）。配位ビルダーで組み立てるか、結晶構造（CIF）を開いてくださ"
-                "い。")
-                 .arg(shown));
-    const auto smiles = structureSmiles(record.path);
-    Document next;
-    applyExecutionPreferences(next);
-    clearProjectPath();
-    loadDocument(next);
-    removeAutosave();
-    runWorker("smiles", smiles);
-    statusBar()->showMessage(
-        tr("PubChemに %1 の3D構造がないため、2D構造（%2）から3D座標を生成しています。").arg(shown, smiles),
-        15000);
-}
-void MainWindow::open() {
-    QString p =
-        QFileDialog::getOpenFileName(this, tr("分子を開く"), settings.value(Preference::directory).toString(),
-                                     tr("分子 (*.molforma.json *.json *.xyz *.mol *.sdf *.mol2 *.cml "
-                                        "*.pdb *.ent *.cif *.mmcif *.gz *.nw *.gjf *.com);;"
-                                        "NWChem入力 (*.nw);;Gaussian入力 (*.gjf *.com);;すべて (*)"));
-    if (p.isEmpty() || !confirmDiscard())
-        return;
-    loadPath(p);
-}
+
 void MainWindow::loadPath(const QString &p, bool ask) {
-    checkMcpPath(p); // Also for recent files and other menu paths reached over MCP.
-    const auto base = revision();
-    const auto options = chooseStructureImport(this, p, ask);
-    if (!options)
-        return;
-    StructureImport imported;
-    try {
-        imported = importChosenStructure(p, *options);
-    } catch (const std::exception &e) {
-        // Reading errors name the file (the messages themselves give the line where they can).
-        fail(tr("%1 を読み込めません。\n%2").arg(QFileInfo(p).fileName(), QString::fromUtf8(e.what())));
-    }
-    auto next = imported.document;
-    // What an NWChem input holds that MolForma did not take over, or the atoms of unknown elements that a PDB
-    // or mmCIF entry has.
-    if (ask)
-        showImportNotes(this, p, imported.notes, true);
-    if (base != revision())
-        fail(tr("読込中に分子が変更されました。読込をやり直してください。"));
-    if (!p.endsWith(".json", Qt::CaseInsensitive))
-        applyExecutionPreferences(next); // Structure files carry no execution settings.
-    loadDocument(next);
-    storage.setPath(p.endsWith(".json", Qt::CaseInsensitive) ? p : "");
-    settings.setValue(Preference::directory, QFileInfo(p).absolutePath());
-    addRecent(p);
-    refresh();
-    // A three-dimensional structure is seen at an angle like in the result viewer, so atoms behind
-    // each other along an axis stay visible; flat molecules keep the front view for editing.
-    if (document().atomCount() >= 4) {
-        Vec mean = Vec::Zero();
-        for (const auto &a : document().atoms())
-            mean += a.position;
-        mean /= document().atomCount();
-        Mat spread = Mat::Zero();
-        for (const auto &a : document().atoms())
-            spread += (a.position - mean) * (a.position - mean).transpose();
-        if (Eigen::SelfAdjointEigenSolver<Mat>(spread / document().atomCount()).eigenvalues()(0) > 0.1) {
-            view->setAngles(-25, 25, 0);
-            view->fit();
-            emit view->orientationChanged(); // The rotation sliders follow.
-            return;
-        }
-    }
-    view->viewFrom(2);
+    projects->loadPath(p, ask);
 }
-bool MainWindow::save(bool as) {
-    execution->commitPendingEdits();
-    if (auto *focused = QApplication::focusWidget(); focused && calculation->isAncestorOf(focused))
-        focused->clearFocus(); // Include the active calculation field when saving via Ctrl+S.
-    if (!resolveCandidate())
-        return false;
-    QString p = projectPath();
-    if (as || p.isEmpty())
-        p = QFileDialog::getSaveFileName(
-            this, tr("プロジェクトを保存"),
-            p.isEmpty()
-                ? (document().isEmpty() ? QString("molecule") : document().formula()) + ".molforma.json"
-                : p,
-            tr("MolFormaプロジェクト (*.molforma.json)"));
-    if (p.isEmpty())
-        return false;
-    if (!p.endsWith(".json", Qt::CaseInsensitive))
-        p += ".molforma.json";
-    checkMcpPath(p); // Ctrl+S reuses the project path without a file dialog.
-    storage.save(document(), p);
-    undo.setClean();
-    addRecent(p);
-    removeAutosave(); // Saved work needs no recovery copy.
-    refresh();
-    return true;
+
+QStringList MainWindow::recentFiles() const {
+    return projects->recentFiles();
 }
-void MainWindow::exportFile() {
-    if (!resolveCandidate())
-        return;
-    QString p = QFileDialog::getSaveFileName(this, tr("構造を書き出す"), "molecule.xyz",
-                                             tr("XYZ (*.xyz);;SDF (*.sdf);;MOL (*.mol);;Mol2 (*.mol2);;CML "
-                                                "(*.cml);;PDB (*.pdb);;Gaussian入力 (*.gjf)"));
-    if (!p.isEmpty())
-        exportStructure(document(), p);
+
+bool MainWindow::useSample(const QString &resource, const QString &target) {
+    return projects->useSample(resource, target);
 }
+
+QString MainWindow::autosaveDirectory() {
+    return DocumentStorage::autosaveDirectory();
+}
+
+void MainWindow::startAutosave() {
+    projects->startAutosave();
+}
+
+void MainWindow::autosave() {
+    projects->autosave();
+}
+
+void MainWindow::offerRecovery() {
+    projects->offerRecovery();
+}
+
 void MainWindow::runWorker(const QString &mode, const QString &smiles, const AtomIds &moving, int count) {
     chemistry.start({mode, smiles, moving, count, mcp.depth > 0});
     statusBar()->showMessage(tr("構造を生成・整形しています…"));
 }
+
 void MainWindow::runXtb(const XtbOptions &options) {
     ChemistryRequest request{"xtb", {}, options.moving, 10, mcp.depth > 0};
     request.executable = xtbExecutable(settings.value(Preference::xtbExecutable).toString());
@@ -1107,10 +863,12 @@ void MainWindow::runXtb(const XtbOptions &options) {
     chemistry.start(request);
     statusBar()->showMessage(tr("xTB（%1）で構造を最適化しています…").arg(xtbMethodName(options.method)));
 }
+
 void MainWindow::xtbDialog() {
     if (const auto options = chooseXtbOptions(this, *this, *this))
         runXtb(*options);
 }
+
 ConformerSetDialog *MainWindow::conformerSetDialog() {
     if (!conformerSet)
         conformerSet = new ConformerSetDialog(
@@ -1121,6 +879,7 @@ ConformerSetDialog *MainWindow::conformerSetDialog() {
             this);
     return conformerSet;
 }
+
 void MainWindow::chemistryReady(const ChemistryResult &result) {
     const auto &request = result.request;
     int chosen = 0;
@@ -1153,8 +912,10 @@ void MainWindow::chemistryReady(const ChemistryResult &result) {
                                      .arg(session.candidateName()),
                                  10000);
 }
+
 void MainWindow::chemistryFailed(const ChemistryRequest &request, const QString &error, bool starting) {
     statusBar()->clearMessage();
+    emit chemistryError(error);
     if (starting) {
         QMessageBox box(QMessageBox::Warning, tr("処理を起動できません"), error, QMessageBox::Ok, this);
         box.setTextFormat(Qt::PlainText);
@@ -1178,51 +939,18 @@ void MainWindow::chemistryFailed(const ChemistryRequest &request, const QString 
                                      : moleculePage->addFragmentFromSmiles(request.smiles);
         });
 }
+
 void MainWindow::cancelWorker() {
     if (chemistry.cancel())
         statusBar()->showMessage(tr("処理を中止しました。"), 4000);
 }
-QStringList MainWindow::recentFiles() const {
-    return storage.recentFiles();
-}
-void MainWindow::addRecent(const QString &path) {
-    storage.remember(path);
-    refreshRecent();
-}
-void MainWindow::refreshRecent() {
-    if (!recentMenu)
-        return;
-    recentMenu->clear();
-    const auto list = recentFiles();
-    for (int i = 0; i < list.size(); ++i) {
-        const QFileInfo info(list[i]);
-        auto *a = recentMenu->addAction(
-            lineIcon("document"),
-            QString("&%1 %2  —  %3").arg((i + 1) % 10).arg(info.fileName(), info.absolutePath()));
-        a->setEnabled(info.isFile());
-        a->setToolTip(list[i]);
-        a->setProperty("mcpPath", true); // Blocked for MCP while --mcp-allow-dir restricts paths.
-        connect(a, &QAction::triggered, this, [this, file = list[i]] {
-            safe([&] {
-                if (confirmDiscard())
-                    loadPath(file);
-            });
-        });
-    }
-    if (!list.isEmpty())
-        recentMenu->addSeparator();
-    auto *clear = recentMenu->addAction(lineIcon("eraser"), tr("一覧を消去"));
-    clear->setEnabled(!list.isEmpty());
-    connect(clear, &QAction::triggered, this, [this] {
-        settings.remove(Preference::recentFiles);
-        refreshRecent();
-    });
-}
+
 void MainWindow::dragEnterEvent(QDragEnterEvent *e) {
     const auto urls = e->mimeData()->urls();
     if (!urls.isEmpty() && urls.first().isLocalFile())
         e->acceptProposedAction();
 }
+
 void MainWindow::dropEvent(QDropEvent *e) {
     const auto urls = e->mimeData()->urls();
     if (urls.isEmpty() || !urls.first().isLocalFile())
@@ -1230,105 +958,17 @@ void MainWindow::dropEvent(QDropEvent *e) {
     e->acceptProposedAction();
     const auto file = urls.first().toLocalFile();
     // Open after the drop finishes, so dialogs do not run inside the drag-and-drop loop.
-    QTimer::singleShot(0, this, [this, file] { safe([&] { openDropped(file); }); });
+    QTimer::singleShot(0, this, [this, file] { safe([&] { projects->openDropped(file); }); });
 }
-bool MainWindow::useSample(const QString &resource, const QString &target) {
-    const auto name = QFileInfo(resource).fileName();
-    if (name.endsWith(".molforma-part.json")) {
-        moleculePage->loadPartFile(resource);
-        statusBar()->showMessage(tr("%1 をマイ部品に読み込みました。").arg(name), 5000);
-        return true;
-    }
-    if (!confirmDiscard())
-        return false;
-    // A copy where the user keeps it, so that it is saved and calculated like any project.
-    QString p = target;
-    if (p.isEmpty()) {
-        auto *parent = QApplication::activeModalWidget();
-        p = QFileDialog::getSaveFileName(
-            parent ? parent : this, tr("練習データを保存して開く"),
-            QDir(settings.value(Preference::directory, QDir::homePath()).toString()).filePath(name),
-            name.endsWith(".sdf") ? tr("構造ファイル (*.sdf)")
-                                  : tr("MolFormaプロジェクト (*.molforma.json)"));
-        if (p.isEmpty())
-            return false;
-    }
-    checkMcpPath(p);
-    writeFile(p, readFile(resource));
-    loadPath(p);
-    return true;
-}
-void MainWindow::openDropped(const QString &file) {
-    checkMcpPath(file);
-    const auto suffix = QFileInfo(file).suffix().toLower();
-    // Calculation outputs and orbital/density files go to the result viewer.
-    if (QStringList{"out", "log", "cube", "cub", "molden", "mld", "molde"}.contains(suffix)) {
-        workspaceTabs->setCurrentWidget(results);
-        results->openFile(file);
-        return;
-    }
-    if (QFileInfo(file).isDir()) {
-        workspaceTabs->setCurrentWidget(results);
-        results->openDirectory(file);
-        return;
-    }
-    if (confirmDiscard())
-        loadPath(file);
-}
-QString MainWindow::autosaveDirectory() {
-    return DocumentStorage::autosaveDirectory();
-}
-void MainWindow::startAutosave() {
-    storage.startAutosave();
-}
-void MainWindow::autosave() {
-    try {
-        storage.autosave(document(), !undo.isClean());
-    } catch (const std::exception &e) {
-        statusBar()->showMessage(tr("自動保存できません: %1").arg(QString::fromUtf8(e.what())), 8000);
-    }
-}
-void MainWindow::removeAutosave() {
-    storage.removeAutosave();
-}
-void MainWindow::offerRecovery() {
-    for (const auto &copy : storage.recoverable()) {
-        const auto &recovered = copy.document;
-        const auto &origin = copy.origin;
-        const auto &time = copy.time;
-        QMessageBox box(QMessageBox::Question, tr("作業の復旧"),
-                        tr("前回のMolFormaは正常に終了しませんでした。自動保存した作業があります。\n\n"
-                           "保存日時: %1\n元のファイル: %2\n分子: %3（%4原子）\n\n復旧しますか？")
-                            .arg(QDateTime::fromString(time, Qt::ISODate).toString("yyyy-MM-dd HH:mm:ss"),
-                                 origin.isEmpty() ? tr("（未保存の新規プロジェクト）") : origin,
-                                 recovered.formula())
-                            .arg(recovered.atomCount()),
-                        QMessageBox::NoButton, this);
-        box.setTextFormat(Qt::PlainText);
-        box.setObjectName("recoveryDialog");
-        auto *restore = box.addButton(tr("復旧する"), QMessageBox::AcceptRole);
-        auto *discard = box.addButton(tr("破棄する"), QMessageBox::DestructiveRole);
-        box.addButton(tr("後で決める"), QMessageBox::RejectRole); // Keeps the copy for the next start.
-        box.exec();
-        if (box.clickedButton() == restore) {
-            loadDocument(recovered);
-            clearProjectPath(); // Save explicitly; the recovered copy may differ from the original file.
-            undo.resetClean();
-            refresh();
-            copy.discard();
-            statusBar()->showMessage(tr("自動保存から復旧しました。名前を付けて保存してください。"), 15000);
-            return;
-        }
-        if (box.clickedButton() == discard)
-            copy.discard();
-    }
-}
+
 void MainWindow::showShortcuts() {
     shortcutsDialog(this, menuBar(), undoAction, redoAction);
 }
+
 void MainWindow::showManual() {
     manualDialog(this, *this, [this](const QString &resource) { return useSample(resource); });
 }
+
 void MainWindow::closeEvent(QCloseEvent *e) {
     bool keepRunning = false;
     if (runs.run().supervised() && runs.run().active()) {
@@ -1385,15 +1025,17 @@ void MainWindow::closeEvent(QCloseEvent *e) {
     runs.shutdown(keepRunning);
     settings.setValue(Preference::windowGeometry, saveGeometry());
     moleculePage->savePreferences();
-    removeAutosave();
+    projects->removeAutosave();
     storage.close();
     e->accept();
 }
+
 void MainWindow::superviseRuns(const QString &program) {
     runs.supervise(program);
     // The queue waits beside the autosave copies, in the application's data folder.
     runs.keepQueue(QFileInfo(autosaveDirectory()).absolutePath());
 }
+
 QString MainWindow::restoreRuns(bool withQueue) {
     const auto restored = runs.restore(withQueue, [this](const QString &path) {
         if (mcp.policy)
@@ -1417,6 +1059,7 @@ QString MainWindow::restoreRuns(bool withQueue) {
                      .arg(QFileInfo(runs.run().plan().directory).fileName());
     return notes.join(' ');
 }
+
 void MainWindow::preferences() {
     preferencesDialog(this, *this, [this] { return executionSettings(document()); });
 }

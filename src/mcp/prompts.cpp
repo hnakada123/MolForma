@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "mcp/prompts.h"
-#include <QFileInfo>
 #include <QJsonDocument>
 
 namespace mf::mcp_detail {
@@ -98,9 +97,9 @@ QString promptText(const QString &name, const QJsonObject &args, const QSet<QStr
     QString text =
         start +
         (path.isEmpty() ? QString("Use the results that are already loaded (get_results summary). ")
-                        : "Call results_action with action " +
-                              quoted(QFileInfo(path).isDir() ? "open_directory" : "open_file") +
-                              " and path " + quoted(path) + ". ") +
+                        : "Call results_action with action open_directory (for a calculation folder) or "
+                          "open_file (for a result file) and path " +
+                              quoted(path) + ". ") +
         wait +
         "Read get_results with section modes, list every mode with its frequency and mark imaginary modes "
         "(frequency < 0). ";

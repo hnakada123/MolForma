@@ -27,6 +27,9 @@ class SpectroscopyView : public QWidget {
     void exportCsv(const QString &path) const;
     void loadTmsReference(const QString &path);
     void saveBundle(const QString &path) const;
+    quint64 refreshCount() const {
+        return refreshes;
+    }
   signals:
     void atomSelected(int index);
     void modeSelected(int index);
@@ -55,6 +58,8 @@ class SpectroscopyView : public QWidget {
     QLabel *message;
     ChartView *chart;
     QTableWidget *peaks, *nuclei;
+    quint64 refreshes = 0;
+    void applyParameters(const QJsonObject &parameters);
     void refresh();
     void updateReference();
 };

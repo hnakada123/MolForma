@@ -24,9 +24,12 @@ class McpStdioTransport : public QObject {
     QSocketNotifier *reader = nullptr, *writer = nullptr;
     std::shared_ptr<Threads> threads;
     QByteArray input, output;
+    qsizetype inputOffset = 0, outputOffset = 0;
     qsizetype unflushed = 0; // Handed to the Windows writer thread, not yet written.
     int inputFlags = -1, outputFlags = -1, exitCode = 0;
-    bool eof = false, scheduled = false, stopped = false;
+    bool eof = false, scheduled = false, dispatching = false, stopped = false;
+    void compactInput();
+    void compactOutput();
     void readInput();
     void dispatch();
     void writeOutput();

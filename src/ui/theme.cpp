@@ -3,7 +3,9 @@
 #include <QList>
 #include <QStyle>
 #include <QWidget>
+#include <array>
 #include <cmath>
+#include <optional>
 #include <utility>
 
 namespace mf {
@@ -33,9 +35,27 @@ QColor readable(const QColor &from, const QColor &to, const QColor &background) 
 } // namespace
 
 ChromeColors::ChromeColors(const QPalette &p) {
-    base = p.color(QPalette::Base);
-    window = p.color(QPalette::Window);
-    text = p.color(QPalette::Text);
+    struct Entry {
+        qint64 key = 0;
+        std::optional<ChromeColors> colors;
+    };
+    // Avoids repeating WCAG contrast/pow loops on every painted cell or frame.
+    static std::array<Entry, 4> cache;
+    static std::size_t nextSlot = 0;
+    const qint64 key = p.cacheKey();
+    const QColor curBase = p.color(QPalette::Base);
+    const QColor curWindow = p.color(QPalette::Window);
+    const QColor curText = p.color(QPalette::Text);
+    for (const auto &entry : cache) {
+        if (entry.colors && entry.key == key && entry.colors->base == curBase &&
+            entry.colors->window == curWindow && entry.colors->text == curText) {
+            *this = *entry.colors;
+            return;
+        }
+    }
+    base = curBase;
+    window = curWindow;
+    text = curText;
     const bool dark = window.lightness() < 128;
     // MolForma's own accent, the cobalt of the redesign, whatever the desktop's selection color
     // (a pale one would wash out the chosen tool and step); a little lighter on dark themes.
@@ -54,6 +74,9 @@ ChromeColors::ChromeColors(const QPalette &p) {
     goodTint = mix(good, base, .13);
     bad = errorColor(p);
     badTint = mix(bad, base, .12);
+    auto &slot = cache[nextSlot++ % cache.size()];
+    slot.key = key;
+    slot.colors = *this;
 }
 
 QString chromeRules(QString rules, const QPalette &palette) {
@@ -166,5 +189,11 @@ QString settingsRules() {
 void repolish(QWidget *widget) {
     widget->style()->unpolish(widget);
     widget->style()->polish(widget);
+}
+void setStyledProperty(QWidget *widget, const char *name, const QVariant &value) {
+    if (!widget || widget->property(name) == value)
+        return;
+    widget->setProperty(name, value);
+    repolish(widget);
 }
 } // namespace mf

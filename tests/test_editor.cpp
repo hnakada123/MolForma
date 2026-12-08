@@ -2527,6 +2527,50 @@ class EditorTest : public QObject {
         QTest::qWait(20);
         QVERIFY(!header->styleSheet().contains("#1e1f22"));
     }
+    void phase3UiPanelsAndUndoFixes() {
+        MainWindow w;
+        Document water;
+        placeTemplate(water, findTemplate("skeleton:water"), Vec::Zero());
+        w.loadDocument(water);
+        w.show();
+        QTest::qWait(20);
+
+        // 1. Decomposed MoleculePanel pages keep expected objectNames.
+        QVERIFY(w.findChild<QWidget *>("elementSelector") != nullptr);
+        QVERIFY(w.findChild<QWidget *>("coordinationGeometry") != nullptr);
+        QVERIFY(w.findChild<QWidget *>("sequenceInput") != nullptr);
+        QVERIFY(w.findChild<QWidget *>("headerBar") != nullptr);
+
+        // 2. Charge/multiplicity undo announces tab/change cleanly.
+        w.edit("電荷変更", [](Document &d) { d.setCharge(1); });
+        QCOMPARE(w.document().charge(), 1);
+        w.history()->undo();
+        QCOMPARE(w.document().charge(), 0);
+        QVERIFY(!w.statusBar()->currentMessage().isEmpty());
+
+        // 3. Candidate preview exposes candidate atoms through displayDocument() for canvas interaction.
+        w.edit(
+            "候補追加", [](Document &d) { d.addAtom(Atom{.element = "He", .position = Vec(3.0, 0.0, 0.0)}); },
+            true);
+        QVERIFY(w.hasCandidate());
+        QCOMPARE(w.displayDocument().atomCount(), 4);
+        QCOMPARE(w.document().atomCount(), 3);
+        const AtomId candAtom = w.displayDocument().atomAt(3).id;
+        w.setSelection({candAtom});
+        QCOMPARE(w.selection(), AtomIds{candAtom});
+        w.cancelCandidate();
+
+        // 4. TemplateDelegate invalidates cached pixmaps cleanly on palette changes.
+        const auto savedPalette = QApplication::palette();
+        QPalette dark(QColor("#2b2d31"), QColor("#202225"));
+        QApplication::setPalette(dark);
+        QTest::qWait(20);
+        auto *paletteList = w.findChild<QWidget *>("templatePalette");
+        QVERIFY(paletteList != nullptr);
+        QVERIFY(!paletteList->grab().isNull());
+        QApplication::setPalette(savedPalette);
+        QTest::qWait(20);
+    }
 };
 QTEST_MAIN(EditorTest)
 #include "test_editor.moc"

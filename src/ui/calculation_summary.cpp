@@ -2,6 +2,7 @@
 #include "ui/calculation_summary.h"
 #include "foundation/i18n.h"
 #include "nwchem/nwchem.h"
+#include "nwchem/nwchem_config.h"
 #include "ui/chrome_layouts.h"
 #include "ui/theme.h"
 #include <QVBoxLayout>
@@ -9,23 +10,25 @@
 
 namespace mf {
 QString calculationBrief(const Document &d) {
-    const auto s = nwchemSettings(d);
+    const auto &cfg = nwchemConfig(d);
+    const auto &s = cfg.raw;
     QString task = s["task"].toString(), solvent;
     for (const auto &c : nwchemChoices("task"))
         if (c.value == task)
             task = c.label;
-    if (s["solvent"] != "none") {
+    if (cfg.solvent != SolventModel::None) {
         // The names without their notes in parentheses (" (" in English).
         const auto opening = tr("（");
+        const auto solventKey = s["solvent"].toString();
         for (const auto &c : nwchemChoices("solvent"))
-            if (c.value == s["solvent"].toString())
+            if (c.value == solventKey)
                 solvent = " · " + c.label.section(opening, 0, 0);
         for (const auto &c : nwchemChoices("solvent_name"))
-            if (c.value == s["solvent_name"].toString() && s["solvent_name"] != "dielectric")
+            if (c.value == cfg.solventName && cfg.solventName != "dielectric")
                 solvent = tr("%1（%2）").arg(solvent, c.label.section(opening, 0, 0));
     }
-    return (s["method"] == "dft" ? nwchemFunctionalLabel(s) : s["method"].toString().toUpper()) + " / " +
-           nwchemBasisLabel(s) + " · " + task + solvent;
+    return (cfg.method == NwchemMethod::Dft ? nwchemFunctionalLabel(s) : s["method"].toString().toUpper()) +
+           " / " + nwchemBasisLabel(s) + " · " + task + solvent;
 }
 
 CalculationSummary::CalculationSummary(const QString &prefix, const QString &caption,
@@ -64,14 +67,14 @@ CalculationSummary::CalculationSummary(const QString &prefix, const QString &cap
     connect(memory, &QLabel::linkActivated, this, [openLink](const QString &link) { openLink(link); });
     body()->addLayout(facts);
 }
-void CalculationSummary::update(const Document &d) {
-    const auto s = nwchemSettings(d);
-    const auto check = validateNwchem(d);
+void CalculationSummary::update(const Document &d, const NwchemValidation *validation) {
+    const auto &cfg = nwchemConfig(d);
+    const auto computed = validation ? NwchemValidation{} : validateNwchem(d);
+    const auto &check = validation ? *validation : computed;
     const auto brief = calculationBrief(d);
     title->setText(brief.section(" · ", 0, 0));
     task->setText(brief.section(" · ", 1));
-    const QString method = s["method"].toString();
-    const QString reference = method == "dft" && check.reference != "rohf"
+    const QString reference = cfg.method == NwchemMethod::Dft && check.reference != "rohf"
                                   ? (check.reference == "rhf" ? "RKS" : "UKS")
                                   : check.reference.toUpper();
     formula->setText(d.isEmpty() ? tr("原子なし")
@@ -86,7 +89,7 @@ void CalculationSummary::update(const Document &d) {
     // The link on a line of its own, never split.
     memory->setText(tr("%1 MB / MPIプロセス<br><a href=\"memory\" style=\"color:%2; "
                        "text-decoration:none\">3 実行設定で変更</a>")
-                        .arg(s["memory_mb"].toInt())
+                        .arg(cfg.memoryMb)
                         .arg(ChromeColors(palette()).accentText.name()));
 }
 } // namespace mf

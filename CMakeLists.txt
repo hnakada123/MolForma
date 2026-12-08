@@ -173,44 +173,70 @@ add_library(molforma_ui STATIC
     src/ui/conformer_set_dialog.cpp
     src/ui/energy_profile_dialog.cpp
     src/ui/figure_export.cpp
+    src/ui/calculation_basis_dialog.cpp
+    src/ui/calculation_details_view.cpp
+    src/ui/calculation_neb_controller.cpp
     src/ui/calculation_panel.cpp
+    src/ui/calculation_presets.cpp
     src/ui/calculation_summary.cpp
+    src/ui/chain_dialog.cpp
     src/ui/chrome_layouts.cpp
+    src/ui/coordinate_atom_dialog.cpp
+    src/ui/coordinate_model.cpp
     src/ui/coordinates_panel.cpp
     src/ui/diagnostics_list.cpp
     src/ui/editor_chrome.cpp
     src/ui/editor_tool.cpp
     src/ui/molecule_panel.cpp
-    src/ui/molecule_properties.cpp
     src/ui/molecule_dialogs.cpp
     src/ui/part_palette.cpp
     src/ui/selection_controls.cpp
     src/ui/property_page.cpp
+    src/ui/edit_page.cpp
     src/ui/transform_page.cpp
     src/ui/attributes_page.cpp
+    src/ui/coordination_page.cpp
+    src/ui/residue_page.cpp
     src/ui/charge_page.cpp
     src/ui/candidate_controls.cpp
     src/ui/execution_form.cpp
     src/ui/execution_panel.cpp
     src/ui/help_dialogs.cpp
+    src/ui/history_detail_view.cpp
+    src/ui/history_files_view.cpp
+    src/ui/history_model.cpp
     src/ui/history_panel.cpp
+    src/ui/input_editor.cpp
     src/ui/input_highlighter.cpp
     src/ui/input_preview_panel.cpp
     src/ui/line_icons.cpp
     src/ui/main_window.cpp
+    src/ui/mcp_command_queue.cpp
     src/ui/mcp_gui.cpp
+    src/ui/mcp_ui_driver.cpp
+    src/ui/mcp_ui_guard.cpp
+    src/ui/mcp_ui_introspection.cpp
+    src/ui/molecule_painter.cpp
+    src/ui/molecule_scene.cpp
     src/ui/molecule_view.cpp
     src/ui/pdb_download.cpp
     src/ui/periodic_table.cpp
     src/ui/preferences_dialog.cpp
+    src/ui/project_controller.cpp
+    src/ui/queue_dialog.cpp
     src/ui/result_charts.cpp
     src/ui/result_detail.cpp
     src/ui/result_energies_view.cpp
     src/ui/result_excitations_view.cpp
+    src/ui/result_export.cpp
     src/ui/result_measurement.cpp
     src/ui/result_optimization_view.cpp
+    src/ui/result_orbitals_view.cpp
+    src/ui/result_overview_view.cpp
     src/ui/result_path_view.cpp
     src/ui/result_properties_view.cpp
+    src/ui/result_surface_view.cpp
+    src/ui/result_vibrations_view.cpp
     src/ui/cube_combine_dialog.cpp
     src/ui/property_geometry_view.cpp
     src/ui/pubchem.cpp
@@ -221,10 +247,13 @@ add_library(molforma_ui STATIC
     src/ui/settings_widgets.cpp
     src/ui/structure_import.cpp
     src/ui/workspace_controller.cpp
+    src/ui/workspace_header.cpp
+    src/ui/run_dock.cpp
     src/ui/run_progress.cpp
     src/ui/template_delegate.cpp
     src/ui/theme.cpp
     src/ui/translations.cpp
+    src/ui/view_camera.cpp
     src/ui/view_controls.cpp
     src/ui/xtb_dialog.cpp
     docs/manual.qrc)
@@ -276,7 +305,9 @@ else()
 endif()
 add_library(molforma_mcp STATIC
     src/mcp/document_adapter.cpp
-    src/mcp/document_tools.cpp
+    src/mcp/document_tools_io.cpp
+    src/mcp/document_tools_nwchem.cpp
+    src/mcp/document_tools_structure.cpp
     src/mcp/execution_trust.cpp
     src/mcp/headless.cpp
     src/mcp/json_schema.cpp

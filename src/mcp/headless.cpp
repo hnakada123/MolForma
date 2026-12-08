@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "mcp/headless.h"
+#include "mcp/json_schema.h"
 #include "mcp/tools.h"
 #include "nwchem/result_files.h"
 #include "nwchem/run_record.h"
@@ -11,6 +12,8 @@
 #include <QJsonDocument>
 
 namespace mf {
+using namespace mcp_detail;
+
 McpHeadless::McpHeadless(McpPolicy p, QJsonObject trustedExecution, QObject *parent)
     : QObject(parent), policy(std::move(p)), trusted(std::move(trustedExecution)) {
     connect(&run, &NwchemRun::changed, this, [this] {
@@ -30,16 +33,19 @@ McpHeadless::McpHeadless(McpPolicy p, QJsonObject trustedExecution, QObject *par
     });
     connect(&loader, &ResultLoader::failed, this, [this](const QString &error) {
         loadMessage = error;
-        finish(loadWork, "results_action", loadAction, "results");
+        finish(loadWork, "results_action", loadAction, "results", "failed", error);
     });
 }
+
 McpHeadless::~McpHeadless() {
     cancelLoad({});
     session.shutdown(policy.keepRuns);
 }
+
 void McpHeadless::attach(const McpServer &owner) {
     server = &owner;
 }
+
 McpEditor McpHeadless::editor() {
     McpEditor e;
     e.additionalTools = [this] { return tools(); };
@@ -51,35 +57,16 @@ McpEditor McpHeadless::editor() {
     e.readResource = [this](const QString &uri) { return runtimeResource(uri, state(), data, run.plan()); };
     return e;
 }
+
 QJsonArray McpHeadless::tools() const {
-    const QJsonObject text{{"type", "string"}};
-    const QJsonObject work{{"type", "object"},
-                           {"properties", QJsonObject{{"tool", text}, {"action", text}, {"workId", text}}},
-                           {"required", QJsonArray{"tool", "action"}}};
+    const auto text = type("string");
+    const auto work = object({{"tool", text}, {"action", text}, {"workId", text}}, {"tool", "action"});
     const McpToolSpec state{
         .name = "get_app_state",
         .title = "Read application state",
         .description = "Read the candidate flag, NWChem calculation state and result-loading state of this "
                        "headless server.",
         .output = {{"type", "object"}, {"required", QJsonArray{"candidate", "calculation", "results"}}},
-    };
-    const McpToolSpec load{
-        .name = "results_action",
-        .title = "Load results",
-        .description =
-            "Open a result file or calculation directory, reload it, or cancel loading. combine_cubes "
-            "writes the sum of CUBE files times their factors (terms; a difference density) to path and "
-            "loads it (overwrite replaces an existing file). Loading runs in a cancellable process and "
-            "never changes the document; follow the task or poll get_app_state.",
-        .properties = {{"action", QJsonObject{{"type", "string"},
-                                              {"enum", QJsonArray{"open_file", "open_directory", "reload",
-                                                                  "cancel", "combine_cubes"}}}},
-                       {"path", text},
-                       {"terms", cubeTermsSchema()},
-                       {"overwrite", QJsonObject{{"type", "boolean"}}}},
-        .required = {"action"},
-        .mutation = true,
-        .output = work,
     };
     return {
         state.definition(),
@@ -89,8 +76,9 @@ QJsonArray McpHeadless::tools() const {
                         "Exit code zero alone does not establish convergence.",
                         work, policy.allowExecutionSettings)
             .definition(),
-        resultsTool().definition(), load.definition()};
+        resultsTool().definition(), resultsActionTool(false, work).definition()};
 }
+
 QJsonObject McpHeadless::state() const {
     return {{"candidate", server && server->candidate().has_value()},
             {"calculation", calculationJson(run, session.saved().directory, &queue)},
@@ -99,6 +87,7 @@ QJsonObject McpHeadless::state() const {
                                     {"pendingPath", loader.pendingPath()},
                                     {"message", loadMessage}}}};
 }
+
 QJsonObject McpHeadless::call(const QString &name, const QJsonObject &args) {
     if (name == "get_app_state")
         return state();
@@ -112,18 +101,22 @@ QJsonObject McpHeadless::call(const QString &name, const QJsonObject &args) {
             run.stop();
             return {{"tool", name},
                     {"action", action},
-                    {"calculation", calculationJson(run, session.saved().directory)}};
+                    {"calculation", calculationJson(run, session.saved().directory, &queue)}};
         }
+        if (!server)
+            fail("MCP server is not attached.");
         const auto d = server->document();
         const auto base = QDir::currentPath();
         if (server->candidate())
             fail("Confirm or cancel the candidate before running or saving a calculation.");
         policy.checkRun(d, base);
         if (action == "save_bundle") {
+            if (run.active())
+                fail("A calculation is already running.");
             session.saveBundle(d, base);
             return {{"tool", name},
                     {"action", action},
-                    {"calculation", calculationJson(run, session.saved().directory)}};
+                    {"calculation", calculationJson(run, session.saved().directory, &queue)}};
         }
         if (run.active() && action != "enqueue")
             fail("A calculation is already running.");
@@ -140,13 +133,9 @@ QJsonObject McpHeadless::call(const QString &name, const QJsonObject &args) {
             };
             QStringList ids;
             if (args.contains("chainFrom")) {
-                QStringList steps;
-                for (const auto &step : args["chainSteps"].toArray())
-                    steps << step.toString();
-                ids = session.enqueueChain(d, base, args["chainFrom"].toString(),
-                                           args["chainStructure"].toString("final"),
-                                           steps.isEmpty() ? QStringList{"current"} : steps,
-                                           args["endFrequencies"].toBool(true), check);
+                const auto chain = parseChainArgs(args);
+                ids = session.enqueueChain(d, base, chain.from, chain.structure, chain.steps,
+                                           chain.endFrequencies, check);
             } else
                 ids << session.enqueue(d, base, check);
             return {{"tool", name},
@@ -155,12 +144,13 @@ QJsonObject McpHeadless::call(const QString &name, const QJsonObject &args) {
                     {"queueIds", QJsonArray::fromStringList(ids)},
                     {"calculation", state()["calculation"]}};
         }
-        runWork = "calculation-" + QString::number(++nextWork);
+        const auto nextId = "calculation-" + QString::number(++nextWork);
         run.start(d, base);
+        runWork = nextId;
         return {{"tool", name},
                 {"action", action},
                 {"workId", runWork},
-                {"calculation", calculationJson(run, session.saved().directory)}};
+                {"calculation", calculationJson(run, session.saved().directory, &queue)}};
     }
     if (action == "combine_cubes") {
         const auto output = args["path"].toString();
@@ -170,7 +160,8 @@ QJsonObject McpHeadless::call(const QString &name, const QJsonObject &args) {
         for (const auto &term : terms)
             policy.checkPath(term.path);
         policy.checkPath(output);
-        if (QFileInfo::exists(output) && !args["overwrite"].toBool())
+        const QFileInfo outInfo(output);
+        if ((outInfo.exists() || outInfo.isSymLink()) && !args["overwrite"].toBool())
             fail("The file exists: " + output + ". Pass overwrite to replace it.");
         cancelLoad("Superseded by a newer load.");
         loadWork = "results-" + QString::number(++nextWork);
@@ -200,6 +191,7 @@ QJsonObject McpHeadless::call(const QString &name, const QJsonObject &args) {
     load(path, action);
     return {{"tool", name}, {"action", action}, {"workId", loadWork}, {"results", state()["results"]}};
 }
+
 void McpHeadless::load(const QString &path, const QString &action) {
     const QFileInfo before(path);
     if (!before.isFile())
@@ -212,32 +204,43 @@ void McpHeadless::load(const QString &path, const QString &action) {
     loader.start(request);
     loadMessage = "Loading " + loader.pendingPath();
 }
+
 void McpHeadless::cancelLoad(const QString &message) {
     if (!loader.cancel())
         return;
     loadMessage = message;
-    finish(loadWork, "results_action", loadAction, "results");
+    finish(loadWork, "results_action", loadAction, "results", "cancelled", message);
 }
 
 void McpHeadless::finish(const QString &work, const QString &tool, const QString &action,
-                         const QString &section) {
-    finished[work] = QJsonObject{{"tool", tool},
-                                 {"action", action},
-                                 {"workId", work},
-                                 {"app", QJsonObject{{section, state()[section]}}}};
+                         const QString &section, const QString &outcome, const QString &error) {
+    if (work.isEmpty())
+        return;
+    QJsonObject result{{"tool", tool},
+                       {"action", action},
+                       {"workId", work},
+                       {"app", QJsonObject{{section, state()[section]}}}};
+    finished[work] = FinishedWork{outcome, std::move(result), error};
     finishedOrder.append(work);
     while (finishedOrder.size() > 128)
         finished.remove(finishedOrder.takeFirst());
 }
+
 std::optional<QJsonObject> McpHeadless::task(const QString &work) const {
     if (work == runWork && run.active())
         return QJsonObject{{"state", "running"}, {"message", "NWChem is " + runStateKey(run.state()) + "."}};
     if (work == loadWork && loader.active())
         return QJsonObject{{"state", "running"}, {"message", "Loading " + loader.pendingPath()}};
-    if (finished.contains(work))
-        return QJsonObject{{"state", "done"}, {"result", finished[work]}};
+    if (const auto it = finished.constFind(work); it != finished.constEnd()) {
+        if (it->state == "failed")
+            return QJsonObject{{"state", "failed"}, {"error", it->error}};
+        if (it->state == "cancelled")
+            return QJsonObject{{"state", "cancelled"}, {"message", it->error}};
+        return QJsonObject{{"state", "done"}, {"result", it->result}};
+    }
     return std::nullopt;
 }
+
 bool McpHeadless::cancel(const QString &work) {
     if (work == runWork && run.active()) {
         run.stop();

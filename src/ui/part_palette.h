@@ -46,6 +46,7 @@ class PartPalette : public QWidget {
     // Reads a part file (.molforma-part.json) into the user's parts and shows them.
     void loadPartFile(const QString &path);
     void savePreferences();
+    void applyChromeStyle();
     // Enables "選択原子を保存…" by the selection of the editor context.
     void refreshSelection();
   signals:

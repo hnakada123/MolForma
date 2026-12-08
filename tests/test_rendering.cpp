@@ -4,10 +4,12 @@
 #include "foundation/files.h"
 #include "ui/figure_export.h"
 #include "ui/main_window.h"
+#include "ui/molecule_scene.h"
 #include "ui/molecule_style.h"
 #include "ui/molecule_view.h"
 #include "ui/result_charts.h"
 #include "ui/theme.h"
+#include "ui/view_camera.h"
 #include <QApplication>
 #include <QDir>
 #include <QElapsedTimer>
@@ -563,6 +565,107 @@ class RenderingTest : public QObject {
         const QImage img = view.renderImage(1, ImageBackground::White);
         QVERIFY(!img.isNull());
         QCOMPARE(img.size(), QSize(400, 300));
+    }
+    void phase3SceneCameraAndExport() {
+        // 1. ViewCamera: orthonormal trackball, angle round-trip, zoom clamp and cursor anchor.
+        ViewCamera cam;
+        cam.setAngles(35.0, -20.0, 15.0);
+        const Vec a = cam.angles();
+        QVERIFY(std::abs(a.x() - 35.0) < 1e-6);
+        QVERIFY(std::abs(a.y() + 20.0) < 1e-6);
+        QVERIFY(std::abs(a.z() - 15.0) < 1e-6);
+        for (int i = 0; i < 20; ++i)
+            cam.rotateTrackball(QPointF(17.0, -11.0));
+        QVERIFY((cam.orientation.transpose() * cam.orientation - Mat::Identity()).norm() < 1e-9);
+        const QSizeF vp(400, 300);
+        const QPointF cursor(130, 95);
+        const Vec before = cam.worldPosition(cursor, vp);
+        cam.zoomAt(cursor, 120.0, vp);
+        const QPointF after = cam.project(before, vp);
+        QVERIFY(QLineF(cursor, after).length() < 1e-6);
+        cam.zoomAt(cursor, 1e6, vp);
+        QCOMPARE(cam.scale, ViewCamera::MaxScale);
+        cam.zoomAt(cursor, -1e6, vp);
+        QCOMPARE(cam.scale, ViewCamera::MinScale);
+
+        // 2. MoleculeScene: fast PositionsOnly path, non-destructive drag preview, hidden trace exclusion.
+        MoleculeScene scene;
+        auto d = Document::fromXyz("3\ntest\nC 0 0 0\nO 1.2 0 0\nN 2.4 0 0\n");
+        d.setBond(d.atomAt(0).id, d.atomAt(1).id, BondKind::Single);
+        d.setBond(d.atomAt(1).id, d.atomAt(2).id, BondKind::Single);
+        AtomIds sel;
+        QSet<AtomId> selSet;
+        QVector<AtomIds> monitors;
+        QCOMPARE(scene.setDocument(d, sel, selSet, monitors), SceneChange::TopologyChanged);
+        const quint64 builds = scene.topologyBuildCount();
+        auto moved = d;
+        moved.updateAtomAt(0, [](Atom &atom) { atom.position = Vec(0.1, 0.2, 0.3); });
+        QCOMPARE(scene.setDocument(moved, sel, selSet, monitors), SceneChange::PositionsOnly);
+        QCOMPARE(scene.topologyBuildCount(), builds);
+        scene.setDragPreview({0}, Vec(1.0, 2.0, 3.0));
+        QVERIFY((scene.atomPosition(0) - Vec(1.1, 2.2, 3.3)).norm() < 1e-9);
+        QVERIFY((scene.document().atomAt(0).position - Vec(0.1, 0.2, 0.3)).norm() < 1e-9);
+        scene.updateDragDelta(Vec(-0.5, 0.0, 0.0));
+        QVERIFY((scene.atomPosition(0) - Vec(-0.4, 0.2, 0.3)).norm() < 1e-9);
+        QVERIFY(scene.clearDragPreview());
+        QVERIFY((scene.atomPosition(0) - Vec(0.1, 0.2, 0.3)).norm() < 1e-9);
+        scene.setHidden({moved.atomAt(0).id}, sel, selSet);
+        QVERIFY(!scene.traceSegmentVisible(0, 1));
+
+        // 3. figure_export: dotted basename suffix, invalid fps rejection, GifWriter cancel cleanup.
+        QCOMPARE(ensureFigureSuffix("h2o.opt", "PNG (*.png)"), QString("h2o.opt.png"));
+        QCOMPARE(ensureFigureSuffix("h2o.opt.PNG", "PNG (*.png)"), QString("h2o.opt.PNG"));
+        QCOMPARE(ensureFigureSuffix("spectrum.v2", "PDF (*.pdf)"), QString("spectrum.v2.pdf"));
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        AnimationOptions badOpts;
+        badOpts.format = "gif";
+        badOpts.fps = 0.0;
+        const QString badGif = dir.filePath("bad.gif");
+        bool threw = false;
+        try {
+            writeAnimation(nullptr, badGif, "frame", badOpts, 2,
+                           [](int) { return QImage(16, 16, QImage::Format_ARGB32); });
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        QVERIFY(threw);
+        QVERIFY(!QFileInfo::exists(badGif));
+        const QString cancelledGif = dir.filePath("cancelled.gif");
+        GifWriter writer;
+        QVERIFY(writer.open(cancelledGif, 10));
+        QImage frame(8, 8, QImage::Format_ARGB32);
+        frame.fill(Qt::white);
+        QVERIFY(writer.add(frame));
+        writer.cancel();
+        QVERIFY(!QFileInfo::exists(cancelledGif));
+
+        // 4. ChartView (logY + sticks), OrbitalLevels (high degeneracy), ScanMap (click indexing).
+        ChartView chart;
+        chart.resize(320, 200);
+        ChartSeries stickSeries;
+        stickSeries.name = "Sticks";
+        stickSeries.sticks = true;
+        stickSeries.points = {{1.0, 1e-3}, {2.0, 1.0}, {3.0, 100.0}};
+        chart.setChart("Log Sticks", "x", "y", {stickSeries}, true);
+        QVERIFY(!chart.grab().isNull());
+
+        OrbitalLevels levels;
+        levels.resize(200, 260);
+        QVector<ResultOrbital> degenerate;
+        for (int i = 0; i < 30; ++i)
+            degenerate.append(ResultOrbital{
+                .symmetry = {}, .spin = "alpha", .energy = -0.3, .occupation = 2.0, .number = i + 1});
+        degenerate.append(
+            ResultOrbital{.symmetry = {}, .spin = "alpha", .energy = 0.1, .occupation = 0.0, .number = 31});
+        levels.setOrbitals(degenerate, 0);
+        QVERIFY(!levels.grab().isNull());
+
+        ScanMap map;
+        map.resize(320, 240);
+        map.setMap("2D Scan", "x", "y", "kcal/mol",
+                   {{0.0, 0.0, 0.0, 10}, {1.0, 0.0, 1.5, 11}, {0.0, 1.0, 2.0, 12}, {1.0, 1.0, 3.0, 13}});
+        QVERIFY(!map.grab().isNull());
     }
 };
 int main(int argc, char **argv) {

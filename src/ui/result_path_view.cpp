@@ -34,6 +34,7 @@ ResultPathView::ResultPathView(UiServices &uiContext, QWidget *parent) : QWidget
     pl->addWidget(pathMap, 1);
     connect(pathMap, &ScanMap::pointClicked, this, [this](int row) { path->setCurrentCell(row, 0); });
     setFigureExport(pathChart, uiContext, this);
+    setFigureExport(pathMap, uiContext, this);
     auto *pathActions = new QHBoxLayout;
     pathNote = new QLabel;
     pathNote->setObjectName("resultsPathNote");

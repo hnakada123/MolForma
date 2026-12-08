@@ -35,5 +35,6 @@ class PropertyGeometryView : public QWidget {
     QDoubleSpinBox *low, *high, *dipoleScale, *tensorScale;
     QCheckBox *dipole, *tensor;
     void refresh();
+    void updateUnitsLabel();
 };
 } // namespace mf

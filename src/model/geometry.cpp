@@ -75,6 +75,20 @@ Vec centroid(const Document &d, const AtomIds &ids) {
         sum += d.atom(id).position;
     return sum / ids.size();
 }
+bool isThreeDimensional(const Document &d) {
+    if (d.atomCount() < 4)
+        return false;
+    Vec mean = Vec::Zero();
+    for (const auto &a : d.atoms())
+        mean += a.position;
+    mean /= d.atomCount();
+    Mat spread = Mat::Zero();
+    for (const auto &a : d.atoms()) {
+        const Vec delta = a.position - mean;
+        spread += delta * delta.transpose();
+    }
+    return Eigen::SelfAdjointEigenSolver<Mat>(spread / d.atomCount()).eigenvalues()(0) > 0.1;
+}
 QVector<std::pair<AtomId, AtomId>> hydrogenBonds(const Document &d) {
     QVector<std::pair<AtomId, AtomId>> found;
     const int n = d.atomCount();

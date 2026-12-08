@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "nwchem/run_session.h"
-#include "results/results.h"
 #include "ui/editor_context.h"
-#include <QStringDecoder>
 #include <QWidget>
 class QCheckBox;
-class QComboBox;
 class QFrame;
-class QSystemTrayIcon;
-class QToolButton;
 class QLabel;
 class QPlainTextEdit;
 class QPushButton;
@@ -17,14 +12,13 @@ class QSpinBox;
 class QSplitter;
 class QVBoxLayout;
 namespace mf {
-class ChoiceButtons;
 class ExecutionForm;
-class RunProgress;
+class RunDockPanel;
 class SettingsCard;
 class StatusCard;
 // "3 実行設定": the settings of a run at the left (programs and folders, resources, environment),
 // and at the right the checks before a run and the command. The run itself, its progress (tasks,
-// DRIVER steps against their thresholds) and its log are in the run panel below the tabs.
+// DRIVER steps against their thresholds) and its log live in RunDockPanel below the tabs.
 // The run and the queue are the session's (RunSession, which the window owns and outlives this tab's
 // view of them): the panel shows them, and asks for calculations once the user's gate has let them pass
 // (no candidate, trusted programs, MCP's folders).
@@ -91,9 +85,6 @@ class ExecutionPanel : public QWidget {
     // The run panel was opened or closed.
     void runPanelToggled(bool shown);
 
-  protected:
-    bool eventFilter(QObject *watched, QEvent *event) override;
-
   private:
     // Asks the user whether to run with execution settings they have not entered or confirmed.
     bool confirmExecution();
@@ -108,48 +99,23 @@ class ExecutionPanel : public QWidget {
     NwchemRun &run;
     NwchemQueue &queue;
     bool busy = false, startable = false;
-    QWidget *form, *cpuMeter;
-    ExecutionForm *settingsForm; // Programs and folders, resources and environment.
-    QComboBox *logChannel;
-    QList<ChoiceButtons *> choices;
-    QSpinBox *memory;
-    QLabel *resources, *memoryTotal, *state, *location, *statePill, *timing, *diagnostics, *context,
-        *startHint, *logName, *remoteLine;
-    QVBoxLayout *checkList;
-    RunProgress *progress;
-    QPlainTextEdit *command, *log;
-    QPushButton *prepare, *openFolder, *viewResults, *showRunLink, *stopRun;
-    QPushButton *enqueue, *queueButton;
-    QPushButton *diagnosisSetting, *continueRun;
-    QString continueKey; // The run and state continueRun was looked up for, and what it found.
-    bool continuable = false;
-    QFrame *runPanel;
-    QSplitter *dock = nullptr;
-    QToolButton *maximize;
-    int panelHeight = 0;     // As dragged; 0 follows the window.
-    bool panelFull = false;  // Asked to fill the place of the tabs.
-    bool panelTight = false; // The window is too low for the tabs and the panel together.
-    bool closeOnResults = false;
-    QFrame *toolbar;        // The calculation, "終了したら結果ビューアに読み込む" and "ジョブとして保存".
-    QCheckBox *openResults; // Load the job folder into the result viewer when a run finishes.
-    QCheckBox *follow;      // Keep the end of the log in view.
-    SettingsCard *runCard, *commandCard;
-    StatusCard *checkCard;
-    QLabel *runningNote;
-    QSystemTrayIcon *tray = nullptr;
+    QWidget *form = nullptr, *cpuMeter = nullptr;
+    ExecutionForm *settingsForm = nullptr; // Programs and folders, resources and environment.
+    QSpinBox *memory = nullptr;
+    QLabel *resources = nullptr, *memoryTotal = nullptr, *diagnostics = nullptr, *context = nullptr,
+           *startHint = nullptr, *runningNote = nullptr;
+    QVBoxLayout *checkList = nullptr;
+    QPlainTextEdit *command = nullptr;
+    QPushButton *prepare = nullptr, *showRunLink = nullptr, *enqueue = nullptr, *queueButton = nullptr;
+    QFrame *toolbar = nullptr;
+    QCheckBox *openResults = nullptr;
+    SettingsCard *commandCard = nullptr;
+    StatusCard *checkCard = nullptr;
+    RunDockPanel *runDock = nullptr;
     RunState previousRunState = RunState::Idle;
-    // The log view appends what the file gained since the last look, so a selection stays.
-    QString logPath;
-    qint64 logOffset = -1;
-    QStringDecoder logDecoder{QStringDecoder::Utf8};
-    QToolButton *runStatus; // Permanent status-bar entry for the current or last run.
-    // The finished run whose log is loading into the result viewer, and that log's outcome.
     QString resultSummary;
-    void appendLog();
     void change(const QString &key, const QJsonValue &value);
     void updateRun();
     void runEnded();
-    void buildRunPanel();
-    void placeRunPanel();
 };
 } // namespace mf

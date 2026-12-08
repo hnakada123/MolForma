@@ -89,7 +89,7 @@ Document importMmcif(const MmcifEntry &entry, const QString &path, const Macromo
     return d;
 }
 Document importBabelStructure(const QString &path, const MacromoleculeSelection &selection,
-                              QStringList *notes) {
+                              QStringList *notes, qint64 maxBytes) {
     QString ext = structureSuffix(path);
     if (ext == "ent")
         ext = "pdb";
@@ -102,7 +102,7 @@ Document importBabelStructure(const QString &path, const MacromoleculeSelection 
     // Open Babel knows some 150 formats; files from others go only through these common readers.
     if (!QStringList{"mol", "sdf", "mol2", "cml", "pdb", "mmcif"}.contains(ext))
         fail(tr("対応していない形式です: %1").arg(ext));
-    auto bytes = readStructureFile(path);
+    auto bytes = maxBytes > 0 ? readStructureFile(path, maxBytes) : readStructureFile(path);
     if (ext == "mmcif")
         return importMmcif(readMmcif(bytes), path, selection, notes);
     if (ext == "pdb")

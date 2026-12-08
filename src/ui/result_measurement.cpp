@@ -38,7 +38,7 @@ ResultMeasurement::ResultMeasurement(MoleculeView *moleculeView, UiServices &uiS
         const auto &d = view->documentRef();
         AtomIds ids;
         for (int n : picked)
-            if (n < d.atomCount())
+            if (n >= 0 && n < d.atomCount())
                 ids << d.atomAt(n).id;
         bool valid = false;
         uiContext.safe([&] {
@@ -90,7 +90,8 @@ void ResultMeasurement::setDocument(const Document &d) {
     if (!picked.isEmpty()) {
         QStringList labels;
         for (int n : picked)
-            labels << (n < d.atomCount() ? d.atomAt(n).element : QString("?")) + QString::number(n + 1);
+            labels << (n >= 0 && n < d.atomCount() ? d.atomAt(n).element : QString("?")) +
+                          QString::number(n + 1);
         text = tr("選択: %1").arg(labels.join(" → "));
         if (picked.size() >= 2 && !ids(picked).isEmpty())
             try {

@@ -6,6 +6,7 @@
 #include <QContextMenuEvent>
 #include <QHelpEvent>
 #include <QKeyEvent>
+#include <QLinearGradient>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
@@ -74,6 +75,8 @@ void ChartView::setChart(const QString &t, const QString &x, const QString &y, c
     update();
 }
 void ChartView::clear() {
+    range.reset();
+    reversed = false;
     setChart({}, {}, {}, {});
 }
 void ChartView::setReversedX(bool on) {
@@ -81,7 +84,13 @@ void ChartView::setReversedX(bool on) {
     update();
 }
 void ChartView::setXRange(double minimum, double maximum) {
-    range = qMakePair(minimum, maximum);
+    if (!std::isfinite(minimum) || !std::isfinite(maximum)) {
+        range.reset();
+    } else {
+        if (minimum > maximum)
+            std::swap(minimum, maximum);
+        range = qMakePair(minimum, maximum);
+    }
     update();
 }
 void ChartView::setSelectedStick(int s, int index) {
@@ -104,7 +113,7 @@ void ChartView::contextMenuEvent(QContextMenuEvent *event) {
 }
 void ChartView::mousePressEvent(QMouseEvent *event) {
     QWidget::mousePressEvent(event);
-    if (event->button() != Qt::LeftButton || plot.isEmpty())
+    if (event->button() != Qt::LeftButton || plot.isEmpty() || !plot.contains(event->position()))
         return;
     // The nearest stick within a few pixels of the click.
     int bestSeries = -1, bestIndex = -1;
@@ -112,13 +121,18 @@ void ChartView::mousePressEvent(QMouseEvent *event) {
     for (int s = 0; s < series.size(); ++s) {
         if (!series[s].sticks)
             continue;
-        for (int i = 0; i < series[s].points.size(); ++i)
-            if (const double d = std::abs(screenX(series[s].points[i].x()) - event->position().x());
-                d < best) {
+        for (int i = 0; i < series[s].points.size(); ++i) {
+            const auto &pt = series[s].points[i];
+            if (!std::isfinite(pt.x()) || !std::isfinite(pt.y()) || pt.x() < x0 || pt.x() > x1)
+                continue;
+            if (logY && !(pt.y() > 0))
+                continue;
+            if (const double d = std::abs(screenX(pt.x()) - event->position().x()); d < best) {
                 best = d;
                 bestSeries = s;
                 bestIndex = i;
             }
+        }
     }
     if (bestSeries >= 0)
         emit stickClicked(bestSeries, bestIndex);
@@ -135,17 +149,19 @@ void ChartView::paintEvent(QPaintEvent *) {
     plot = QRectF();
     for (const auto &s : series)
         for (const auto &point : s.points) {
+            if (!std::isfinite(point.x()) || !std::isfinite(point.y()))
+                continue;
             if (range && (point.x() < range->first || point.x() > range->second))
                 continue;
             x0 = std::min(x0, point.x()); // Keep the x range even where a log axis cannot show y.
             x1 = std::max(x1, point.x());
             if (logY && !(point.y() > 0))
                 continue;
-            y0 = std::min(y0, transformY(s.sticks ? std::min(point.y(), 0.) : point.y()));
+            y0 = std::min(y0, transformY(s.sticks && !logY ? std::min(point.y(), 0.) : point.y()));
             y1 = std::max(y1, transformY(point.y()));
         }
     for (const auto &[label, level] : levels)
-        if (!logY || level > 0) {
+        if (std::isfinite(level) && (!logY || level > 0)) {
             y0 = std::min(y0, transformY(level));
             y1 = std::max(y1, transformY(level));
         }
@@ -175,7 +191,18 @@ void ChartView::paintEvent(QPaintEvent *) {
         y1 += pad;
     }
     const auto metrics = fontMetrics();
-    const QRectF area(64, metrics.height() * 1.8, width() - 64 - 14, height() - metrics.height() * 4.2);
+    QVector<double> yTicks;
+    if (logY)
+        for (int e = int(y0); e <= int(y1) && yTicks.size() < 30; ++e)
+            yTicks << e;
+    else
+        yTicks = ticks(y0, y1);
+    double maxTickWidth = 0;
+    for (double v : yTicks)
+        maxTickWidth = std::max(maxTickWidth, double(metrics.horizontalAdvance(tickText(v, logY))));
+    const double leftMargin = std::max(64.0, maxTickWidth + metrics.height() + 18.0);
+    const QRectF area(leftMargin, metrics.height() * 1.8, width() - leftMargin - 14,
+                      height() - metrics.height() * 4.2);
     if (area.width() < 20 || area.height() < 20)
         return;
     plot = area;
@@ -184,12 +211,6 @@ void ChartView::paintEvent(QPaintEvent *) {
     };
     p.drawText(QRectF(0, 0, width(), metrics.height() * 1.5), Qt::AlignCenter, title);
     // Grid and tick labels.
-    QVector<double> yTicks;
-    if (logY)
-        for (int e = int(y0); e <= int(y1) && yTicks.size() < 30; ++e)
-            yTicks << e;
-    else
-        yTicks = ticks(y0, y1);
     for (double v : yTicks) {
         const double y = plot.bottom() - (v - y0) / (y1 - y0) * plot.height();
         p.setPen(QPen(grid, 1, Qt::DotLine));
@@ -220,7 +241,7 @@ void ChartView::paintEvent(QPaintEvent *) {
     p.setClipRect(plot.adjusted(-1, -1, 1, 1));
     for (int i = 0; i < levels.size(); ++i) {
         const auto &[label, level] = levels[i];
-        if (logY && !(level > 0))
+        if (!std::isfinite(level) || (logY && !(level > 0)))
             continue;
         const double y = toScreen(x0, level).y();
         p.setPen(QPen(text, 1, Qt::DashLine));
@@ -233,19 +254,25 @@ void ChartView::paintEvent(QPaintEvent *) {
         const auto &s = series[index];
         p.setPen(QPen(color(s.tone), s.sticks ? 1.5 : 2));
         if (s.sticks) {
-            for (const auto &point : s.points)
-                p.drawLine(toScreen(point.x(), logY ? std::pow(10, y0) : 0), toScreen(point.x(), point.y()));
+            const double baseY = logY ? std::pow(10, y0) : 0;
+            for (const auto &point : s.points) {
+                if (!std::isfinite(point.x()) || !std::isfinite(point.y()) || (logY && !(point.y() > 0)))
+                    continue;
+                p.drawLine(toScreen(point.x(), baseY), toScreen(point.x(), point.y()));
+            }
             if (index == selectedSeries && selectedIndex >= 0 && selectedIndex < s.points.size()) {
                 const auto &point = s.points[selectedIndex];
-                p.setPen(QPen(ChromeColors(palette()).accent, 3.5));
-                p.drawLine(toScreen(point.x(), logY ? std::pow(10, y0) : 0), toScreen(point.x(), point.y()));
+                if (std::isfinite(point.x()) && std::isfinite(point.y()) && (!logY || point.y() > 0)) {
+                    p.setPen(QPen(ChromeColors(palette()).accent, 3.5));
+                    p.drawLine(toScreen(point.x(), baseY), toScreen(point.x(), point.y()));
+                }
             }
             continue;
         }
         QPainterPath path;
         bool started = false;
         for (const auto &point : s.points) {
-            if (logY && !(point.y() > 0)) {
+            if (!std::isfinite(point.x()) || !std::isfinite(point.y()) || (logY && !(point.y() > 0))) {
                 started = false;
                 continue;
             }
@@ -305,6 +332,7 @@ void ScanMap::setMap(const QString &t, const QString &x, const QString &y, const
     points = list;
     xs.clear();
     ys.clear();
+    gridCoords.clear();
     // Values within a thousandth of the range are one coordinate of the grid.
     const auto distinct = [](QVector<double> values) {
         std::sort(values.begin(), values.end());
@@ -316,12 +344,28 @@ void ScanMap::setMap(const QString &t, const QString &x, const QString &y, const
         return result;
     };
     QVector<double> allX, allY;
+    allX.reserve(points.size());
+    allY.reserve(points.size());
     for (const auto &point : points) {
         allX << point.x;
         allY << point.y;
     }
     xs = distinct(allX);
     ys = distinct(allY);
+    const auto nearestIndex = [](const QVector<double> &sorted, double value) {
+        const auto it = std::lower_bound(sorted.begin(), sorted.end(), value);
+        if (it == sorted.begin())
+            return 0;
+        if (it == sorted.end())
+            return int(sorted.size()) - 1;
+        return std::abs(*it - value) < std::abs(*(it - 1) - value) ? int(it - sorted.begin())
+                                                                   : int(it - sorted.begin()) - 1;
+    };
+    if (!xs.isEmpty() && !ys.isEmpty()) {
+        gridCoords.reserve(points.size());
+        for (const auto &point : points)
+            gridCoords.append({nearestIndex(xs, point.x), nearestIndex(ys, point.y)});
+    }
     selected = -1;
     update();
 }
@@ -373,25 +417,18 @@ void ScanMap::paintEvent(QPaintEvent *) {
                                 a.greenF() + (b.greenF() - a.greenF()) * f,
                                 a.blueF() + (b.blueF() - a.blueF()) * f);
     };
-    const auto columnOf = [&](double x) {
-        return int(std::min_element(xs.begin(), xs.end(),
-                                    [&](double a, double b) { return std::abs(a - x) < std::abs(b - x); }) -
-                   xs.begin());
-    };
-    const auto lineOf = [&](double y) {
-        return int(std::min_element(ys.begin(), ys.end(),
-                                    [&](double a, double b) { return std::abs(a - y) < std::abs(b - y); }) -
-                   ys.begin());
-    };
-    for (const auto &point : points)
-        p.fillRect(cell(columnOf(point.x), lineOf(point.y)), shade(point.value));
+    for (int i = 0; i < points.size(); ++i)
+        p.fillRect(cell(gridCoords[i].first, gridCoords[i].second), shade(points[i].value));
     p.setPen(palette().color(QPalette::Mid));
     p.setBrush(Qt::NoBrush);
     p.drawRect(plot);
-    for (const auto &point : points)
-        if (point.row == selected && selected >= 0) {
-            p.setPen(QPen(text, 2));
-            p.drawRect(cell(columnOf(point.x), lineOf(point.y)).adjusted(1, 1, -1, -1));
+    for (int i = 0; i < points.size(); ++i)
+        if (points[i].row == selected && selected >= 0) {
+            const auto r = cell(gridCoords[i].first, gridCoords[i].second).adjusted(1, 1, -1, -1);
+            p.setPen(QPen(Qt::white, 3));
+            p.drawRect(r);
+            p.setPen(QPen(QColor("#111827"), 1.5));
+            p.drawRect(r);
         }
     // Ticks at the grid's coordinates, as many as fit.
     p.setPen(text);
@@ -421,9 +458,10 @@ void ScanMap::paintEvent(QPaintEvent *) {
     p.setFont(font());
     // The color bar with its ends.
     const QRectF bar(plot.right() + 14, plot.top(), 12, plot.height());
-    for (int k = 0; k < int(bar.height()); ++k)
-        p.fillRect(QRectF(bar.left(), bar.bottom() - k - 1, bar.width(), 1),
-                   shade(low + (high - low) * k / bar.height()));
+    QLinearGradient barGradient(bar.bottomLeft(), bar.topLeft());
+    for (int s = 0; s < 5; ++s)
+        barGradient.setColorAt(s / 4.0, stops[s]);
+    p.fillRect(bar, barGradient);
     p.setPen(palette().color(QPalette::Mid));
     p.drawRect(bar);
     p.setPen(text);
@@ -432,23 +470,21 @@ void ScanMap::paintEvent(QPaintEvent *) {
     p.drawText(QRectF(bar.right() + 4, bar.center().y() - line, width() - bar.right() - 4, line * 2),
                Qt::AlignLeft | Qt::AlignVCenter | Qt::TextWordWrap, unit);
 }
+void ScanMap::contextMenuEvent(QContextMenuEvent *event) {
+    if (!exporter || points.isEmpty())
+        return QWidget::contextMenuEvent(event);
+    QMenu menu(this);
+    menu.addAction(tr("図を保存（PNG・PDF・SVG）…"), this, [this] { exporter(); });
+    menu.exec(event->globalPos());
+}
 void ScanMap::mousePressEvent(QMouseEvent *event) {
     QWidget::mousePressEvent(event);
     if (event->button() != Qt::LeftButton || plot.isEmpty() || !plot.contains(event->position()))
         return;
-    for (const auto &point : std::as_const(points)) {
-        const int column = int(std::min_element(xs.begin(), xs.end(),
-                                                [&](double a, double b) {
-                                                    return std::abs(a - point.x) < std::abs(b - point.x);
-                                                }) -
-                               xs.begin());
-        const int line = int(std::min_element(ys.begin(), ys.end(),
-                                              [&](double a, double b) {
-                                                  return std::abs(a - point.y) < std::abs(b - point.y);
-                                              }) -
-                             ys.begin());
-        if (cell(column, line).contains(event->position()) && point.row >= 0) {
-            emit pointClicked(point.row);
+    for (int i = 0; i < points.size(); ++i) {
+        if (cell(gridCoords[i].first, gridCoords[i].second).contains(event->position()) &&
+            points[i].row >= 0) {
+            emit pointClicked(points[i].row);
             return;
         }
     }
@@ -464,6 +500,7 @@ void FrameTimeline::setFrames(int n, const QVector<double> &values) {
     energies = values;
     energies.resize(count, std::numeric_limits<double>::quiet_NaN());
     now = std::clamp(now, count ? 0 : -1, count - 1);
+    setAccessibleDescription(count ? QString("%1 / %2").arg(now + 1).arg(count) : QString());
     update();
 }
 void FrameTimeline::setCurrent(int index) {
@@ -485,6 +522,8 @@ void FrameTimeline::pick(double x) {
     if (count < 1 || !isEnabled())
         return;
     const auto area = track();
+    if (area.width() <= 0)
+        return;
     const int index =
         count > 1 ? int(std::lround(std::clamp((x - area.left()) / area.width(), 0., 1.) * (count - 1))) : 0;
     if (index != now) {
@@ -589,6 +628,8 @@ void OrbitalLevels::setOrbitals(const QVector<ResultOrbital> &list, int index) {
     selected = index;
     shown.clear();
     spins.clear();
+    spinHomo.clear();
+    spinLumo.clear();
     below = above = 0;
     for (const auto &o : list)
         if (!spins.contains(o.spin))
@@ -602,8 +643,10 @@ void OrbitalLevels::setOrbitals(const QVector<ResultOrbital> &list, int index) {
                 order << i;
         std::stable_sort(order.begin(), order.end(),
                          [&](int a, int b) { return list[a].energy < list[b].energy; });
-        const int homo = order.indexOf(frontierOrbital(list, spin)),
-                  lumo = order.indexOf(frontierOrbital(list, spin, true));
+        const int homoIdx = frontierOrbital(list, spin), lumoIdx = frontierOrbital(list, spin, true);
+        spinHomo << homoIdx;
+        spinLumo << lumoIdx;
+        const int homo = order.indexOf(homoIdx), lumo = order.indexOf(lumoIdx);
         int lo = 0, hi = int(order.size()) - 1;
         if (homo >= 0 || lumo >= 0) {
             lo = std::max(0, (homo >= 0 ? homo : lumo) - 6);
@@ -695,7 +738,9 @@ void OrbitalLevels::paintEvent(QPaintEvent *) {
     lo -= pad;
     hi += pad;
     const double line = metrics.height();
-    const QRectF area(42, line * 1.9, width() - 42 - 6, height() - line * 3.8);
+    const double topPad = spins.size() > 1 ? line * 2.5 : line * 1.9;
+    const double bottomPad = line * 1.9;
+    const QRectF area(42, topPad, width() - 42 - 6, height() - topPad - bottomPad);
     if (area.height() < 40)
         return;
     const auto yOf = [&](double ev) { return area.bottom() - (ev - lo) / (hi - lo) * area.height(); };
@@ -711,12 +756,12 @@ void OrbitalLevels::paintEvent(QPaintEvent *) {
                    QString::number(v, 'g', 4).replace('-', QChar(0x2212)));
     }
     p.setPen(c.muted);
-    p.drawText(QRectF(0, 0, area.left() - 6, line * 1.4), Qt::AlignRight | Qt::AlignVCenter, "eV");
+    p.drawText(QRectF(0, 0, area.left() - 6, line * 1.3), Qt::AlignRight | Qt::AlignVCenter, "eV");
     if (above)
-        p.drawText(QRectF(area.left(), 0, area.width(), line * 1.4), Qt::AlignLeft | Qt::AlignVCenter,
+        p.drawText(QRectF(area.left(), 0, area.width(), line * 1.3), Qt::AlignLeft | Qt::AlignVCenter,
                    tr("▲ ほか %n 個", nullptr, above));
     if (below)
-        p.drawText(QRectF(area.left(), height() - line * 1.6, area.width(), line * 1.4),
+        p.drawText(QRectF(area.left(), height() - line * 1.5, area.width(), line * 1.3),
                    Qt::AlignLeft | Qt::AlignVCenter, tr("▼ ほか %n 個", nullptr, below));
     const double column = area.width() / spins.size();
     const bool labelled = spins.size() == 1; // Names and energies beside the levels of one spin.
@@ -726,7 +771,7 @@ void OrbitalLevels::paintEvent(QPaintEvent *) {
         const double left = area.left() + s * column + 4;
         if (spins.size() > 1) {
             p.setPen(c.muted);
-            p.drawText(QRectF(left, line * .4, barWidth, line), Qt::AlignCenter, spins[s]);
+            p.drawText(QRectF(left, line * 1.25, barWidth, line), Qt::AlignCenter, spins[s]);
         }
         QVector<int> levels;
         for (int i : std::as_const(shown))
@@ -742,20 +787,22 @@ void OrbitalLevels::paintEvent(QPaintEvent *) {
             else
                 groups << QVector<int>{i};
         }
-        const int homo = frontierOrbital(orbitals, spins[s]),
-                  lumo = frontierOrbital(orbitals, spins[s], true);
+        const int homo = spinHomo.value(s, -1), lumo = spinLumo.value(s, -1);
         for (const auto &group : std::as_const(groups)) {
             const double y = yOf(orbitals[group.first()].energy * HartreeToEv);
-            const double w = (barWidth - (group.size() - 1) * 3) / group.size();
+            const int n = int(group.size());
+            const double gap = n > 1 ? std::min(3.0, std::max(0.5, barWidth / (n * 4.0))) : 0.0;
+            const double w = std::max(2.0, (barWidth - (n - 1) * gap) / n);
+            const double step = n > 1 ? std::min(w + gap, std::max(1.0, (barWidth - w) / (n - 1))) : 0.0;
             if (group.contains(selected)) {
                 p.setPen(Qt::NoPen);
                 p.setBrush(c.tint);
                 p.drawRoundedRect(QRectF(left - 4, y - 9, column - 4, 18), 4, 4);
             }
-            for (int k = 0; k < group.size(); ++k) {
+            for (int k = 0; k < n; ++k) {
                 const int i = group[k];
                 const auto &o = orbitals[i];
-                const QRectF bar(left + k * (w + 3), y - 1.5, w, 3);
+                const QRectF bar(left + k * step, y - 1.5, w, 3);
                 bars.append({i, bar});
                 const QColor color = i == selected ? c.accent : c.text;
                 if (o.occupation > 1e-8) {

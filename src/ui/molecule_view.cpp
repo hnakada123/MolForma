@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "ui/molecule_view.h"
-#include "editing/peptide.h"
 #include "foundation/i18n.h"
-#include "model/geometry.h"
+#include "ui/molecule_painter.h"
 #include "ui/molecule_style.h"
-#include "ui/theme.h"
-#include <Eigen/Geometry>
-#include <limits>
 #ifdef MOLFORMA_HAS_VTK
 #include "ui/vtk_molecule_renderer.h"
 #include <QOffscreenSurface>
@@ -26,13 +22,11 @@
 #include <QShowEvent>
 #include <QWheelEvent>
 #include <algorithm>
+#include <cmath>
 #include <functional>
-#include <optional>
-#include <utility>
+
 namespace mf {
 namespace {
-// Pixels per Å: how far the wheel zooms out and in.
-constexpr double MinScale = .5, MaxScale = 600;
 class ViewOverlay : public QWidget {
   public:
     std::function<void(QPainter &)> draw;
@@ -47,6 +41,7 @@ class ViewOverlay : public QWidget {
     }
 };
 } // namespace
+
 void MoleculeView::configureDefaultSurfaceFormat() {
 #ifdef MOLFORMA_HAS_VTK
     auto format = QVTKOpenGLNativeWidget::defaultFormat();
@@ -55,14 +50,15 @@ void MoleculeView::configureDefaultSurfaceFormat() {
     QSurfaceFormat::setDefaultFormat(format);
 #endif
 }
+
 RendererChoice rendererChoice(const QVariant &stored) {
     return stored.toString() == "painter" ? RendererChoice::Painter : RendererChoice::Automatic;
 }
+
 MoleculeView::MoleculeView([[maybe_unused]] RendererChoice choice, QWidget *parent) : QWidget(parent) {
     setObjectName("moleculeView");
     setFocusPolicy(Qt::StrongFocus);
     setAcceptDrops(true);
-    setMouseTracking(true);
     renderTimer.setSingleShot(true);
     connect(&renderTimer, &QTimer::timeout, this, &MoleculeView::renderScene);
 #ifdef MOLFORMA_HAS_VTK
@@ -99,9 +95,11 @@ MoleculeView::MoleculeView([[maybe_unused]] RendererChoice choice, QWidget *pare
     rendererStatus->move(12, 12);
     updateRendererStatus();
 }
+
 QString MoleculeView::rendererName() const {
     return renderer ? "vtk" : "painter";
 }
+
 void MoleculeView::updateRendererStatus() {
     // Only a fallback is worth a note on the picture; the renderer in use is in "MolFormaについて".
     rendererStatus->setText(renderer ? tr("描画: VTK（OpenGL）")
@@ -113,6 +111,7 @@ void MoleculeView::updateRendererStatus() {
     rendererStatus->adjustSize();
     rendererStatus->raise();
 }
+
 void MoleculeView::scheduleRender() {
     if (renderer) {
         // Render before scheduling composition, so Qt does not first present the old 3D frame.
@@ -122,6 +121,7 @@ void MoleculeView::scheduleRender() {
         update();
     }
 }
+
 // Selection, labels, monitors and markers are drawn over the 3D scene: they need no new frame of it.
 void MoleculeView::scheduleOverlay() {
     if (renderer && overlay && !renderTimer.isActive())
@@ -129,6 +129,7 @@ void MoleculeView::scheduleOverlay() {
     else
         scheduleRender();
 }
+
 void MoleculeView::renderNow() {
     renderTimer.stop();
     if (renderer) {
@@ -138,6 +139,7 @@ void MoleculeView::renderNow() {
     } else
         repaint();
 }
+
 QImage MoleculeView::renderImage(int factor, ImageBackground background) {
     factor = std::max(1, factor);
     // A figure: the editing marks left out while it is painted. Its pixels are those of the screen (the
@@ -146,23 +148,28 @@ QImage MoleculeView::renderImage(int factor, ImageBackground background) {
     const QScopedValueRollback keepBackground(figureBackground, background);
     QImage image;
 #ifdef MOLFORMA_HAS_VTK
-    if (renderer) {
+    if (renderer && isVisible() && renderer->isValid()) {
         renderTimer.stop();
         renderScene();
-        image = renderer->image(factor, background == ImageBackground::Screen  ? 0
-                                        : background == ImageBackground::White ? 1
-                                                                               : 2);
-        QPainter p(&image);
-        const double ratio = double(image.width()) / std::max(1, width());
-        p.scale(ratio, ratio);
-        paintContents(p, true);
+        if (renderer && renderer->isValid()) {
+            image = renderer->image(factor, background == ImageBackground::Screen  ? 0
+                                            : background == ImageBackground::White ? 1
+                                                                                   : 2);
+            if (!image.isNull()) {
+                QPainter p(&image);
+                const double ratio = double(image.width()) / std::max(1, width());
+                p.scale(ratio, ratio);
+                paintContents(p, true);
+            }
+        }
     }
 #endif
     if (image.isNull()) {
-        const double ratio = devicePixelRatioF() * factor;
-        image = QImage(QSize(qRound(width() * devicePixelRatioF()) * factor,
-                             qRound(height() * devicePixelRatioF()) * factor),
-                       QImage::Format_ARGB32_Premultiplied);
+        const double dpr = devicePixelRatioF();
+        const double ratio = dpr * factor;
+        image = QImage(
+            QSize(std::max(1, qRound(width() * dpr) * factor), std::max(1, qRound(height() * dpr) * factor)),
+            QImage::Format_ARGB32_Premultiplied);
         image.fill(background == ImageBackground::Transparent ? Qt::transparent : Qt::white);
         QPainter p(&image);
         p.scale(ratio, ratio);
@@ -170,94 +177,41 @@ QImage MoleculeView::renderImage(int factor, ImageBackground background) {
     }
     return image;
 }
+
 void MoleculeView::setStyle(const QString &style) {
-    displayStyle =
-        QStringList{"ball_and_stick", "stick", "spacefill", "wireframe", "backbone"}.contains(style)
-            ? style
-            : QString("ball_and_stick");
-    indexTrace();
+    scene.setStyle(style);
     moleculeDirty = true;
     scheduleRender();
 }
+
 void MoleculeView::setHidden(const QSet<AtomId> &ids) {
-    hidden = ids;
-    selected.removeIf([&](AtomId id) { return hidden.contains(id); });
-    selectedIds = QSet<AtomId>(selected.begin(), selected.end());
+    scene.setHidden(ids, selected, selectedIds);
     moleculeDirty = true;
     scheduleRender();
 }
+
 void MoleculeView::setHydrogenBonds(bool on) {
-    showHydrogenBonds = on;
-    findHydrogenBonds();
+    scene.setHydrogenBonds(on);
     scheduleOverlay();
 }
-void MoleculeView::findHydrogenBonds() {
-    hbonds = showHydrogenBonds ? mf::hydrogenBonds(doc) : QVector<std::pair<AtomId, AtomId>>();
-}
-// The size of an atom as the scene draws it (molecule_style.h). The selection ring, the marks of a
-// candidate and the labels go around it: at least two pixels, also where the scene draws no sphere.
-double MoleculeView::atomRadius(int atom) const {
-    return std::max(2., sphereRadius(atom));
-}
-double MoleculeView::sphereRadius(int atom) const {
-    const auto size =
-        atomSize(displayStyle, doc.atomAt(atom), bondedAtoms.value(atom), traceNodes.value(atom));
-    return mf::atomRadius(displayStyle, size, scale, vdwRadii.value(atom, 1.7));
-}
-// The line of the backbone style (backboneTrace): its pieces, the atoms it runs through, drawn small,
-// and the atoms it stands for, which are not drawn.
-void MoleculeView::indexTrace() {
-    auto line = displayStyle == "backbone" ? backboneTrace(doc) : BackboneTrace();
-    traced = line.covered;
-    trace = line.segments;
-    traceNodes = line.nodes;
-    traceNodes.resize(doc.atomCount());
-}
-void MoleculeView::refreshColors() {
-    // By residue: a hue for each residue, the last one that holds the atom. By chain: the polymer residues
-    // in a color of each chain, in the order the chains come; ligands, ions and water keep the element
-    // colors, so that they stand out. Uniform: every atom in one color, as in pictures of large molecules.
-    static const QColor chainColors[] = {
-        QColor("#4e79a7"), QColor("#f28e2b"), QColor("#59a14f"), QColor("#e15759"), QColor("#76b7b2"),
-        QColor("#edc948"), QColor("#b07aa1"), QColor("#ff9da7"), QColor("#9c755f"), QColor("#bab0ac")};
-    QHash<AtomId, QColor> colors;
-    QHash<ChainId, int> chains;
-    for (const auto &r : doc.residues()) {
-        QColor color;
-        if (colorMode == "residue")
-            color = QColor::fromHsv(int(qHash(r.id, 0) % 360), 135, 205);
-        else if (colorMode == "chain" && polymerResidue(r)) {
-            const int chain = *chains.insert(r.chain, chains.value(r.chain, int(chains.size())));
-            color = chainColors[chain % std::size(chainColors)];
-        } else
-            continue;
-        for (AtomId id : r.atoms)
-            colors.insert(id, color);
-    }
-    atomColors.clear();
-    atomColors.reserve(doc.atomCount());
-    for (const auto &atom : doc.atoms())
-        atomColors << (colorMode == "uniform" ? uniformColor
-                                              : colors.value(atom.id, toColor(element(atom.element).color)));
-    moleculeDirty = true;
-}
+
 void MoleculeView::renderScene() {
 #ifdef MOLFORMA_HAS_VTK
     if (!renderer || !isVisible())
         return;
     if (moleculeDirty) {
-        renderer->setMolecule(doc, atomColors, showHydrogens, displayStyle, hidden | traced, trace);
+        renderer->setScene(scene);
         moleculeDirty = positionsDirty = false;
     } else if (positionsDirty) {
-        renderer->setPositions(doc);
+        renderer->setPositions(scene);
         positionsDirty = false;
     }
     if (surfaceDirty) {
-        renderer->setSurface(surface, surfaceColors);
+        renderer->setSurface(scene);
         surfaceDirty = false;
     }
-    renderer->setSurfaceStyle(positiveSurface, negativeSurface, surfaceOpacity);
-    renderer->setCamera(camera(), center, scale, pan);
+    renderer->setSurfaceStyle(scene.showPositiveSurface(), scene.showNegativeSurface(), scene.surfaceAlpha());
+    renderer->setCamera(cam, scene);
     if (renderer->draw()) {
         overlay->update();
     } else {
@@ -272,6 +226,7 @@ void MoleculeView::renderScene() {
     }
 #endif
 }
+
 void MoleculeView::resizeEvent(QResizeEvent *event) {
     QWidget::resizeEvent(event);
 #ifdef MOLFORMA_HAS_VTK
@@ -284,194 +239,126 @@ void MoleculeView::resizeEvent(QResizeEvent *event) {
     rendererStatus->raise();
     scheduleRender();
 }
+
 void MoleculeView::showEvent(QShowEvent *event) {
     QWidget::showEvent(event);
-    if (fitPending) // After the layout has given the newly shown tab its size.
+    if (cam.fitPending) // After the layout has given the newly shown tab its size.
         QTimer::singleShot(0, this, [this] {
-            if (fitPending && isVisible())
+            if (cam.fitPending && isVisible())
                 fit();
         });
     scheduleRender();
 }
-void MoleculeView::indexAtoms() {
-    bondEnds.clear();
-    bondedAtoms.fill(false, doc.atomCount());
-    for (const auto &b : doc.bonds()) {
-        const int ia = doc.indexOf(b.a), ib = doc.indexOf(b.b);
-        bondEnds.append({ia, ib});
-        if (ia >= 0)
-            bondedAtoms[ia] = true;
-        if (ib >= 0)
-            bondedAtoms[ib] = true;
-    }
-    vdwRadii.clear();
-    vdwRadii.reserve(doc.atomCount());
-    for (const auto &a : doc.atoms())
-        vdwRadii << element(a.element).vdw;
-}
+
 void MoleculeView::setDocument(const Document &d) {
-    // The window refreshes for changes elsewhere too (settings, the project path): the same atoms,
-    // bonds and residues need no new scene.
-    const auto shared = [](const auto &a, const auto &b) {
-        return a.constData() == b.constData() && a.size() == b.size();
-    };
-    if (shared(doc.atoms(), d.atoms()) && shared(doc.bonds(), d.bonds()) &&
-        shared(doc.residues(), d.residues())) {
-        const bool drawn = shared(doc.centers(), d.centers()) && shared(doc.pointCharges(), d.pointCharges());
-        doc = d;
-        if (!drawn)
-            scheduleRender();
+    const SceneChange change = scene.setDocument(d, selected, selectedIds, monitors);
+    if (change == SceneChange::None)
+        return;
+    if (change == SceneChange::OverlayOnly) {
+        scheduleOverlay();
         return;
     }
-    // The same atoms elsewhere (a move, a vibration frame) move the scene's atoms: nothing drawn
-    // from their other properties changes.
-    const bool moved = shared(doc.bonds(), d.bonds()) && shared(doc.residues(), d.residues()) &&
-                       doc.atomCount() == d.atomCount() &&
-                       std::equal(doc.atoms().begin(), doc.atoms().end(), d.atoms().begin(),
-                                  [](const Atom &a, const Atom &b) {
-                                      return a.id == b.id && a.element == b.element && a.ghost == b.ghost &&
-                                             a.isotope == b.isotope && a.charge == b.charge &&
-                                             a.fixed == b.fixed && a.stereo == b.stereo;
-                                  });
-    doc = d;
-    if (moved) {
+    // External document updates cancel any live move-drag preview so stale deltas are never emitted.
+    if (dragStartedPreview) {
+        dragStartedPreview = false;
+        dragMoving.clear();
+        dragFixed = false;
+        pressedAtom = {};
+    }
+    if (change == SceneChange::PositionsOnly) {
         positionsDirty = true;
-        if (displayStyle == "backbone") {
-            const auto oldTrace = trace;
-            indexTrace();
-            if (trace != oldTrace)
-                moleculeDirty = true;
-        }
-        findHydrogenBonds();
         scheduleRender();
         return;
     }
-    indexAtoms();
-    indexTrace();
-    const auto absent = [&](AtomId id) { return !doc.contains(id); };
-    selected.removeIf(absent);
-    selectedIds = QSet<AtomId>(selected.begin(), selected.end());
-    hidden.removeIf(absent);
-    monitors.removeIf([&](const AtomIds &ids) { return std::any_of(ids.begin(), ids.end(), absent); });
-    findHydrogenBonds();
-    refreshColors();
+    moleculeDirty = true;
     scheduleRender();
 }
+
 void MoleculeView::setSelection(const AtomIds &ids) {
     selected = ids;
     selectedIds = QSet<AtomId>(ids.begin(), ids.end());
     scheduleOverlay();
 }
+
 void MoleculeView::setSurface(const QVector<SurfaceTriangle> &triangles, const QVector<QColor> &colors) {
-    // Result-frame navigation can supply the same implicitly shared mesh repeatedly.
-    if (surface.constData() != triangles.constData() || surface.size() != triangles.size() ||
-        surfaceColors != colors) {
-        surfaceColors = colors;
-        surface = triangles;
-        surfaceDirty = true;
-    }
+    if (!scene.setSurface(triangles, colors))
+        return;
+    surfaceDirty = true;
     scheduleRender();
 }
+
 void MoleculeView::setSurfaceStyle(bool positive, bool negative, int opacity) {
-    positiveSurface = positive;
-    negativeSurface = negative;
-    surfaceOpacity = std::clamp(opacity, 0, 255);
+    scene.setSurfaceStyle(positive, negative, opacity);
     scheduleRender();
 }
-Mat MoleculeView::camera() const {
-    return orientation;
-}
+
 Vec MoleculeView::angles() const {
-    // orientation = Rz(roll)·Rx(pitch)·Ry(yaw): its third row is (−cos p sin y, sin p, cos p cos y).
-    const Mat &r = orientation;
-    const double pitch = std::asin(std::clamp(r(2, 1), -1., 1.));
-    double yaw, roll;
-    if (std::abs(std::cos(pitch)) > 1e-6) {
-        yaw = std::atan2(-r(2, 0), r(2, 2));
-        roll = std::atan2(-r(0, 1), r(1, 1));
-    } else { // Looking along the rotated Y axis: only yaw + roll is defined.
-        yaw = 0;
-        roll = std::atan2(r(1, 0), r(0, 0));
-    }
-    return Vec(yaw, pitch, roll) * 180 / M_PI;
+    return cam.angles();
 }
+
 QPointF MoleculeView::project(const Vec &p) const {
-    Vec v = camera() * (p - center);
-    return QPointF(width() * .5 + pan.x() + v.x() * scale, height() * .5 + pan.y() - v.y() * scale);
+    return cam.project(p, size());
 }
+
 Vec MoleculeView::worldPosition(const QPointF &p) const {
-    return center + camera().transpose() * Vec((p.x() - width() * .5 - pan.x()) / scale,
-                                               -(p.y() - height() * .5 - pan.y()) / scale, depth);
+    return cam.worldPosition(p, size());
 }
+
 QPointF MoleculeView::atomScreenPosition(AtomId id) const {
-    return project(doc.atom(id).position);
+    const int idx = scene.document().indexOf(id);
+    if (idx < 0)
+        return project(scene.document().atom(id).position);
+    return project(scene.atomPosition(idx));
 }
+
 void MoleculeView::fit() {
-    QVector<Vec> points;
-    for (const auto &a : doc.atoms())
-        points << a.position;
-    for (const auto &triangle : std::as_const(surface))
-        points << triangle.a << triangle.b << triangle.c;
-    for (const auto &q : doc.pointCharges())
-        points << q.position;
-    for (const auto &c : doc.centers()) {
-        if (!doc.contains(c.atom))
-            continue;
-        for (const auto &site : c.sites)
-            points << doc.atom(c.atom).position + site.direction * site.distance;
-    }
-    center = Vec::Zero();
-    for (auto p : points)
-        center += p;
-    if (!points.isEmpty())
-        center /= points.size();
-    double radius = 2;
-    for (auto p : points)
-        radius = std::max(radius, (p - center).norm() + .6);
-    // Large proteins (a radius of 100 Å and more) fit too.
-    scale = std::clamp(std::min(width(), height()) / (2.5 * radius), MinScale, 100.);
-    pan = {};
-    // A hidden view (another tab) has no final size yet: fit again when it is shown.
-    fitPending = !isVisible();
+    cam.fitPoints(scene.fitTargets(), size(), isVisible());
     scheduleRender();
 }
+
 void MoleculeView::keepInView() {
-    if (fitPending || !isVisible()) {
+    if (cam.fitPending || !isVisible()) {
         fit();
         return;
     }
     const QRectF area = QRectF(rect()).adjusted(12, 12, -12, -12);
     const auto outside = [&](const Vec &p) { return !area.contains(project(p)); };
     bool fits = true;
-    for (const auto &a : doc.atoms())
-        fits &= !shown(a) || !outside(a.position);
+    const auto &doc = scene.document();
+    for (int i = 0; i < doc.atomCount(); ++i)
+        fits &= !scene.shown(doc.atomAt(i)) || !outside(scene.atomPosition(i));
     for (const auto &q : doc.pointCharges())
         fits &= !outside(q.position);
     if (!fits)
         fit();
 }
+
 void MoleculeView::viewFrom(int axis) {
     setAngles(axis == 0 ? -90 : 0, axis == 1 ? 90 : 0, 0);
     fit();
     emit orientationChanged();
 }
+
 void MoleculeView::setAngles(double y, double p, double r) {
-    orientation = rotation(Vec::UnitZ(), r) * rotation(Vec::UnitX(), p) * rotation(Vec::UnitY(), y);
+    cam.setAngles(y, p, r);
     scheduleRender();
 }
+
 AtomId MoleculeView::hitAtom(const QPointF &p) const {
     AtomId result;
     double front = -1e100;
-    Mat r = camera();
+    const auto &doc = scene.document();
     for (int i = 0; i < doc.atomCount(); ++i) {
         const auto &a = doc.atomAt(i);
-        if (!shown(a))
+        if (!scene.shown(a))
             continue;
-        double radius = displayStyle == "spacefill" ? atomRadius(i)
-                        : a.element == "H"          ? showHydrogens ? 10 : 6
-                                                    : 14;
-        double dist = QLineF(project(a.position), p).length();
-        double z = (r * (a.position - center)).z();
+        const double drawn = scene.sphereRadius(i, cam.scale);
+        const double radius = scene.style() == "spacefill" ? scene.atomRadius(i, cam.scale)
+                              : a.element == "H" ? (scene.hydrogensShown() ? std::max(10.0, drawn) : 6.0)
+                                                 : std::max(14.0, drawn);
+        const Vec pos = scene.atomPosition(i);
+        const double dist = QLineF(project(pos), p).length();
+        const double z = (cam.orientation * (pos - cam.center)).z();
         if (dist <= radius && z > front) {
             front = z;
             result = a.id;
@@ -479,38 +366,51 @@ AtomId MoleculeView::hitAtom(const QPointF &p) const {
     }
     return result;
 }
+
 const Bond *MoleculeView::hitBond(const QPointF &p) const {
+    if (scene.style() == "spacefill")
+        return nullptr;
+    const auto &doc = scene.document();
+    const auto &bondEnds = scene.bondIndices();
     const Bond *result = nullptr;
-    double best = 8;
-    for (const auto &b : doc.bonds()) {
-        const int ai = doc.indexOf(b.a), bi = doc.indexOf(b.b);
+    double bestZ = -1e100;
+    double bestDist = 8.0;
+    for (int i = 0; i < doc.bonds().size(); ++i) {
+        const auto [ai, bi] = bondEnds.value(i, {-1, -1});
         if (ai < 0 || bi < 0)
             continue;
         const auto &a = doc.atomAt(ai), &c = doc.atomAt(bi);
-        if (!bondShown(a, c, showHydrogens) || !shown(a) || !shown(c) || displayStyle == "spacefill")
+        if (!bondShown(a, c, scene.hydrogensShown()) || !scene.shown(a) || !scene.shown(c))
             continue;
-        QPointF from = project(a.position), to = project(c.position), v = to - from;
-        double length = QPointF::dotProduct(v, v);
+        const Vec pa = scene.atomPosition(ai), pc = scene.atomPosition(bi);
+        const QPointF from = project(pa), to = project(pc), v = to - from;
+        const double length = QPointF::dotProduct(v, v);
         if (length < 1)
             continue;
-        double t = std::clamp(QPointF::dotProduct(p - from, v) / length, 0., 1.);
-        double dist = QLineF(p, from + t * v).length();
-        if (dist < best) {
-            best = dist;
-            result = &b;
+        const double t = std::clamp(QPointF::dotProduct(p - from, v) / length, 0.0, 1.0);
+        const double dist = QLineF(p, from + t * v).length();
+        if (dist >= 8.0)
+            continue;
+        const double z = (cam.orientation * (pa + (pc - pa) * t - cam.center)).z();
+        if (!result || z > bestZ + 1e-6 || (std::abs(z - bestZ) <= 1e-6 && dist < bestDist)) {
+            bestZ = z;
+            bestDist = dist;
+            result = &doc.bonds()[i];
         }
     }
     return result;
 }
+
 // The handles beside the molecule, where they are in the view now: the free sites of the coordination
 // centers and, while an amino acid is placed, the termini of the residues that take one.
 QVector<MoleculeView::Marker> MoleculeView::markerList() const {
     QVector<Marker> markers;
+    const auto &doc = scene.document();
     for (const auto &c : doc.centers()) {
         const int atom = doc.indexOf(c.atom);
         if (atom < 0)
             continue;
-        const Vec origin = doc.atomAt(atom).position;
+        const Vec origin = scene.atomPosition(atom);
         for (int i = 0; i < c.sites.size(); ++i)
             if (!c.sites[i].occupied())
                 markers << Marker{
@@ -525,10 +425,11 @@ QVector<MoleculeView::Marker> MoleculeView::markerList() const {
                 const int atom = doc.indexOf(res.atoms.value(n ? "N" : "C"));
                 if (atom >= 0)
                     markers << Marker{
-                        project(doc.atomAt(atom).position) + QPointF(n ? -38 : 38, -32), {}, res.id, -1, n};
+                        project(scene.atomPosition(atom)) + QPointF(n ? -38 : 38, -32), {}, res.id, -1, n};
             }
     return markers;
 }
+
 std::optional<MoleculeView::Marker> MoleculeView::hitMarker(const QPointF &p) const {
     const auto markers = markerList();
     for (int i = markers.size() - 1; i >= 0; --i)
@@ -536,6 +437,7 @@ std::optional<MoleculeView::Marker> MoleculeView::hitMarker(const QPointF &p) co
             return markers[i];
     return std::nullopt;
 }
+
 void MoleculeView::paintEvent(QPaintEvent *) {
 #ifdef MOLFORMA_HAS_VTK
     // QWidget::grab() can paint synchronously before the coalescing timer fires.
@@ -549,436 +451,37 @@ void MoleculeView::paintEvent(QPaintEvent *) {
     QPainter p(this);
     paintContents(p, false);
 }
+
 void MoleculeView::paintContents(QPainter &p, bool overlayOnly) {
-    p.setRenderHint(QPainter::Antialiasing);
-    QLinearGradient bg(0, 0, 0, height());
-    bg.setColorAt(0, viewBackground(true));
-    bg.setColorAt(1, viewBackground(false));
-    const bool empty = doc.isEmpty() && surface.isEmpty() && doc.pointCharges().isEmpty();
-    // Structures keep the light background in either theme; with nothing to show, a dark theme
-    // has its own color here (over the VTK view too), not a bright box.
-    const bool dark = empty && darkPalette(palette());
-    if (dark)
-        p.fillRect(rect(), palette().color(QPalette::Base));
-    else if (!overlayOnly && (!figure || figureBackground == ImageBackground::Screen))
-        p.fillRect(rect(), bg);
-    if (empty) {
-        p.setPen(dark ? palette().color(QPalette::PlaceholderText) : QColor("#617487"));
-        QFont f = font();
-        f.setPointSize(16);
-        p.setFont(f);
-        p.drawText(rect().adjusted(20, 20, -20, -20), Qt::AlignCenter,
-                   emptyMessage.isEmpty()
-                       ? tr("分子を作成\n\n左のパレットから原子・骨格を選び、\nこの画面をクリ"
-                            "ックしてください。\n\n構造ファイル・SMILESも読み込めます。")
-                       : emptyMessage);
-        return;
+    SceneOverlayState state;
+    state.selectedIds = selectedIds;
+    state.labelMode = labelMode;
+    state.showIndices = showIndices;
+    state.figure = figure;
+    state.figureBackground = figureBackground;
+    state.emptyMessage = emptyMessage;
+    if (!figure) {
+        state.removedAtoms = removedAtoms;
+        state.addedAtoms = addedAtoms;
+        state.movedAtoms = movedAtoms;
+        const auto ms = markerList();
+        state.markers.reserve(ms.size());
+        for (const auto &m : ms)
+            state.markers << SceneMarker{m.point, m.center, m.residue, m.site, m.n};
     }
-    struct Item {
-        double z;
-        int kind; // 0: bond, 1: atom, 2: isosurface triangle, 3: a segment of the backbone trace.
-        int index;
-    };
-    QVector<Item> items;
-    Mat r = camera();
-    // Atoms well outside the view (a zoomed-in protein) are left out: their spheres, rings and
-    // labels cannot reach into it.
-    QVector<QPointF> screen(doc.atomCount());
-    const QRectF reach = QRectF(rect()).adjusted(-100, -100, 100, 100);
-    for (int i = 0; i < doc.atomCount(); ++i) {
-        screen[i] = project(doc.atomAt(i).position);
-        const double margin = displayStyle == "spacefill" ? atomRadius(i) : 0;
-        if (reach.adjusted(-margin, -margin, margin, margin).contains(screen[i]) && shown(doc.atomAt(i)))
-            items << Item{(r * (doc.atomAt(i).position - center)).z(), true, i};
-    }
-    const auto crosses = [&](const QPointF &a, const QPointF &b) {
-        return std::max(a.x(), b.x()) >= reach.left() && std::min(a.x(), b.x()) <= reach.right() &&
-               std::max(a.y(), b.y()) >= reach.top() && std::min(a.y(), b.y()) <= reach.bottom();
-    };
-    for (int i = 0; !overlayOnly && displayStyle != "spacefill" && i < doc.bonds().size(); ++i) {
-        const auto [ai, bi] = bondEnds.value(i, {-1, -1});
-        if (ai >= 0 && bi >= 0 && shown(doc.atomAt(ai)) && shown(doc.atomAt(bi)) &&
-            crosses(screen[ai], screen[bi]))
-            items << Item{(r * ((doc.atomAt(ai).position + doc.atomAt(bi).position) * .5 - center)).z(),
-                          false, i};
-    }
-    for (int i = 0; !overlayOnly && i < trace.size(); ++i) {
-        const auto [ai, bi] = trace[i];
-        if (crosses(screen[ai], screen[bi]))
-            items << Item{(r * ((doc.atomAt(ai).position + doc.atomAt(bi).position) * .5 - center)).z(), 3,
-                          i};
-    }
-    // The painter draws at most about 150 000 triangles; larger surfaces are thinned evenly.
-    const int stride = int(std::max<qsizetype>(1, (surface.size() + 149999) / 150000));
-    for (int i = 0; !overlayOnly && i < surface.size(); i += stride) {
-        const auto &t = surface.at(i);
-        if ((t.positive && positiveSurface) || (!t.positive && negativeSurface))
-            items << Item{(r * ((t.a + t.b + t.c) / 3 - center)).z(), 2, i};
-    }
-    std::sort(items.begin(), items.end(), [](auto a, auto b) { return a.z < b.z; });
-    struct Label {
-        QPointF center;
-        double radius;
-        QString text;
-        double z;
-        bool selected, hydrogen, metal;
-        int atom;
-    };
-    QVector<Label> labels;
-    QSet<AtomId> centers; // Coordination centers: their labels come before their ligands'.
-    for (const auto &c : doc.centers())
-        centers.insert(c.atom);
-    for (auto item : items) {
-        if (item.kind == 3) {
-            // A tube in the colors of its two residues.
-            const auto [ai, bi] = trace[item.index];
-            const QPointF middle = (screen[ai] + screen[bi]) / 2;
-            const double width = traceWidth(scale);
-            p.setPen(QPen(atomColors[ai], width, Qt::SolidLine, Qt::RoundCap));
-            p.drawLine(screen[ai], middle);
-            p.setPen(QPen(atomColors[bi], width, Qt::SolidLine, Qt::RoundCap));
-            p.drawLine(middle, screen[bi]);
-        } else if (item.kind == 2) {
-            const auto &t = surface.at(item.index);
-            const Vec smooth = t.na + t.nb + t.nc;
-            const Vec normal = r * (smooth.isZero() ? (t.b - t.a).cross(t.c - t.a) : smooth).normalized();
-            QColor color =
-                surfaceColors.size() == surface.size() ? surfaceColors[item.index] : surfaceColor(t.positive);
-            color = color.lighter(80 + qRound(30 * std::abs(normal.z())));
-            color.setAlpha(surfaceOpacity);
-            p.setPen(Qt::NoPen);
-            p.setBrush(color);
-            p.drawPolygon(QPolygonF{project(t.a), project(t.b), project(t.c)});
-        } else if (item.kind == 0) {
-            const auto &b = doc.bonds()[item.index];
-            const auto [ai, bi] = bondEnds[item.index];
-            const auto &a = doc.atomAt(ai), &c = doc.atomAt(bi);
-            if (!bondShown(a, c, showHydrogens))
-                continue;
-            QPointF from = screen[ai], to = screen[bi], v = to - from;
-            double len = QLineF(from, to).length();
-            if (len < 1)
-                continue;
-            QPointF normal(-v.y() / len, v.x() / len);
-            if (halfBonds(displayStyle)) {
-                // Half bonds in the atom colors; multiple bonds as one line.
-                const double width = bondWidth(displayStyle, scale);
-                const QPointF middle = (from + to) / 2;
-                p.setPen(QPen(atomColors[ai], width, Qt::SolidLine, Qt::RoundCap));
-                p.drawLine(from, middle);
-                p.setPen(QPen(atomColors[bi], width, Qt::SolidLine, Qt::RoundCap));
-                p.drawLine(middle, to);
-                continue;
-            }
-            const auto &style = bondStyle(b.kind);
-            p.setPen(QPen(style.color, bondWidth(displayStyle, scale), Qt::SolidLine, Qt::RoundCap));
-            for (const double offset : style.offsets)
-                p.drawLine(from + normal * offset, to + normal * offset);
-            if (style.dashed) {
-                p.setPen(QPen(style.color, 1.7, Qt::DashLine));
-                p.drawLine(from + normal * BondStyle::DashOffset, to + normal * BondStyle::DashOffset);
-            }
-            if (style.arrow) {
-                QPointF head = from + v * BondStyle::ArrowAt, back = head - v / len * BondStyle::ArrowLength;
-                p.setBrush(style.color);
-                p.setPen(Qt::NoPen);
-                p.drawPolygon(QPolygonF{head, back + normal * BondStyle::ArrowHalfWidth,
-                                        back - normal * BondStyle::ArrowHalfWidth});
-            }
-        } else {
-            const auto &a = doc.atomAt(item.index);
-            QPointF pos = screen[item.index];
-            bool hydrogen = a.element == "H";
-            if (hydrogen && !showHydrogens) {
-                p.setPen(QPen(QColor("#4c9a6c"), 1.5));
-                p.setBrush(selectedIds.contains(a.id) ? QColor("#f6d57b") : QColor("#cfe9db"));
-                p.drawEllipse(pos, 4, 4);
-                continue;
-            }
-            const double radius = atomRadius(item.index);
-            QColor color = atomColors[item.index];
-            if (!figure && selectedIds.contains(a.id)) {
-                p.setPen(QPen(QColor("#de9c25"), 3));
-                p.setBrush(QColor(250, 199, 85, 80));
-                p.drawEllipse(pos, radius + 5, radius + 5);
-            }
-            // The sphere, where the style draws one (the VTK scene has drawn it already), or the dashed
-            // circle of a ghost.
-            if (a.ghost || (!overlayOnly && sphereRadius(item.index) > 0)) {
-                QRadialGradient sphere(pos - QPointF(radius * .35, radius * .4), radius * 1.5);
-                sphere.setColorAt(0, color.lighter(160));
-                sphere.setColorAt(.6, color);
-                sphere.setColorAt(1, color.darker(160));
-                p.setBrush(a.ghost ? QBrush(Qt::NoBrush) : QBrush(sphere));
-                p.setPen(QPen(color.darker(150), a.ghost ? 2 : 1, a.ghost ? Qt::DashLine : Qt::SolidLine));
-                p.drawEllipse(pos, radius, radius);
-            }
-            const bool chosen = selectedIds.contains(a.id);
-            // The hundreds of Cα of a backbone trace carry labels only when selected.
-            if (labelMode != "none" && (chosen || !traceNodes.value(item.index)) &&
-                (labelMode == "all" || chosen || (labelMode == "heavy" && !hydrogen))) {
-                QString label = a.isotope == 2 && hydrogen ? "D"
-                                : a.isotope == 3 && hydrogen
-                                    ? "T"
-                                    : (a.isotope ? QString::number(a.isotope) : "") + a.element;
-                if (showIndices)
-                    label += QString::number(item.index + 1);
-                if (a.charge)
-                    label += QString("(%1%2)").arg(a.charge > 0 ? "+" : "").arg(a.charge);
-                if (a.stereo == "R" || a.stereo == "S") // The recorded configuration of a stereocenter.
-                    label += " (" + a.stereo + ")";
-                // Placed after all atoms, so labels stay readable in front of the drawing.
-                labels << Label{pos,       radius, label, item.z, chosen, hydrogen, centers.contains(a.id),
-                                item.index};
-            }
-            if (a.fixed) {
-                p.setPen(QColor("#c47b12"));
-                p.drawText(pos + QPointF(-radius, radius + 14), "■");
-            }
-        }
-    }
-    // The recorded E/Z of double bonds, at the middle of the bond (after the atom labels).
-    if (labelMode != "none")
-        for (int i = 0; i < doc.bonds().size(); ++i) {
-            const auto &b = doc.bonds()[i];
-            if (b.stereo != "E" && b.stereo != "Z")
-                continue;
-            const auto [ai, bi] = bondEnds.value(i, {-1, -1});
-            if (ai >= 0 && bi >= 0 && shown(doc.atomAt(ai)) && shown(doc.atomAt(bi)))
-                labels << Label{project((doc.atomAt(ai).position + doc.atomAt(bi).position) / 2),
-                                2,
-                                "(" + b.stereo + ")",
-                                -std::numeric_limits<double>::infinity(),
-                                false,
-                                false,
-                                false,
-                                -1};
-        }
-    // Labels: selected atoms first, then coordination centers and other heavy atoms, front to back.
-    // Each tries the four corners beside its atom and takes the first that covers neither another
-    // label nor another atom; one that only covers atoms is the fallback, and one that would
-    // cover a label is left out.
-    std::stable_sort(labels.begin(), labels.end(), [](const Label &a, const Label &b) {
-        if (a.selected != b.selected)
-            return a.selected;
-        if (a.metal != b.metal)
-            return a.metal;
-        if (a.hydrogen != b.hydrogen)
-            return !a.hydrogen;
-        return a.z > b.z;
-    });
-    QHash<QPoint, QVector<int>> grid;
-    QVector<std::pair<QPointF, double>> disks(doc.atomCount(), {QPointF(), 0.});
-    double maxRadius = 20;
-    if (!labels.isEmpty()) {
-        for (const auto &item : std::as_const(items))
-            if (item.kind == 1) {
-                const auto &a = doc.atomAt(item.index);
-                const double radius = a.element == "H" && !showHydrogens ? 4 : atomRadius(item.index);
-                disks[item.index] = {screen[item.index], radius};
-                maxRadius = std::max(maxRadius, radius);
-            }
-    }
-    // Cell size scales with the largest drawn sphere (e.g., zoomed spacefill) so overlap checks stay local.
-    const double cell = std::max(40., maxRadius);
-    if (!labels.isEmpty())
-        for (const auto &item : std::as_const(items))
-            if (item.kind == 1)
-                grid[QPoint(int(std::floor(disks[item.index].first.x() / cell)),
-                            int(std::floor(disks[item.index].first.y() / cell)))]
-                    << item.index;
-    const auto coversAtom = [&](const QRectF &box, int own) {
-        const double reach = maxRadius;
-        for (int x = int(std::floor((box.left() - reach) / cell));
-             x <= int(std::floor((box.right() + reach) / cell)); ++x)
-            for (int y = int(std::floor((box.top() - reach) / cell));
-                 y <= int(std::floor((box.bottom() + reach) / cell)); ++y)
-                for (int i : grid.value(QPoint(x, y))) {
-                    if (i == own)
-                        continue;
-                    const auto &[center, radius] = disks[i];
-                    const QPointF nearest(std::clamp(center.x(), box.left(), box.right()),
-                                          std::clamp(center.y(), box.top(), box.bottom()));
-                    if (QLineF(nearest, center).length() < radius)
-                        return true;
-                }
-        return false;
-    };
-    // The labels placed so far, by the screen cells they cover, so each test stays local too.
-    QVector<QRectF> placed;
-    QHash<QPoint, QVector<int>> placedCells;
-    const auto cells = [&](const QRectF &box, const auto &visit) {
-        for (int x = int(std::floor(box.left() / cell)); x <= int(std::floor(box.right() / cell)); ++x)
-            for (int y = int(std::floor(box.top() / cell)); y <= int(std::floor(box.bottom() / cell)); ++y)
-                if (visit(QPoint(x, y)))
-                    return true;
-        return false;
-    };
-    const auto coversLabel = [&](const QRectF &box) {
-        return cells(box, [&](const QPoint &c) {
-            const auto it = placedCells.constFind(c);
-            return it != placedCells.cend() &&
-                   std::any_of(it->begin(), it->end(), [&](int i) { return placed[i].intersects(box); });
-        });
-    };
-    const auto metrics = p.fontMetrics();
-    QHash<QString, QRectF> extents; // Most labels repeat ("C", "H"); measure each text once.
-    p.setPen(QColor("#20364b"));
-    for (const auto &label : labels) {
-        auto extent = extents.constFind(label.text);
-        if (extent == extents.cend())
-            extent = extents.insert(label.text, metrics.boundingRect(label.text));
-        const QRectF text = *extent;
-        const double r = label.radius;
-        const QPointF corners[]{{r + 3, -r - 1},
-                                {r + 3, r + metrics.ascent()},
-                                {-r - 3 - text.width(), -r - 1},
-                                {-r - 3 - text.width(), r + metrics.ascent()}};
-        std::optional<QPointF> chosen, fallback;
-        for (const auto &corner : corners) {
-            const QPointF at = label.center + corner;
-            // Two pixels apart, so neighbouring labels never read as one ("H17N14").
-            const QRectF box = text.translated(at).adjusted(-2, -1, 2, 1);
-            if (coversLabel(box))
-                continue;
-            if (!coversAtom(box, label.atom)) {
-                chosen = at;
-                break;
-            }
-            if (!fallback)
-                fallback = at;
-        }
-        if (!chosen)
-            chosen = fallback;
-        if (!chosen)
-            continue;
-        placed << text.translated(*chosen).adjusted(-2, -1, 2, 1);
-        cells(placed.last(), [&](const QPoint &c) {
-            placedCells[c] << int(placed.size()) - 1;
-            return false;
-        });
-        p.drawText(*chosen, label.text);
-    }
-    // Candidate changes: removed atoms at their old place (red), added (green) and moved (orange).
-    for (const auto &[position, symbol] : figure ? decltype(removedAtoms)() : removedAtoms) {
-        const QPointF at = project(position);
-        p.setPen(QPen(QColor("#d23c3c"), 2, Qt::DashLine));
-        p.setBrush(QColor(210, 60, 60, 40));
-        p.drawEllipse(at, 12, 12);
-        p.setPen(QPen(QColor("#d23c3c"), 2));
-        p.drawLine(at + QPointF(-6, -6), at + QPointF(6, 6));
-        p.drawLine(at + QPointF(-6, 6), at + QPointF(6, -6));
-        p.drawText(at + QPointF(13, 13), symbol);
-    }
-    for (int i = 0; !figure && (!addedAtoms.isEmpty() || !movedAtoms.isEmpty()) && i < doc.atomCount(); ++i) {
-        const auto &a = doc.atomAt(i);
-        const bool added = addedAtoms.contains(a.id), moved = movedAtoms.contains(a.id);
-        if ((!added && !moved) || !shown(a))
-            continue;
-        p.setPen(QPen(added ? QColor("#25a35a") : QColor("#e08a1e"), 2.5));
-        p.setBrush(Qt::NoBrush);
-        const double r = atomRadius(i) + 4;
-        p.drawEllipse(project(a.position), r, r);
-    }
-    // The handles to click: free coordination sites by their numbers, and the termini of residues. A
-    // figure has none.
-    for (const auto &m : figure ? QVector<Marker>() : markerList()) {
-        const QPointF pos = m.point;
-        if (m.site >= 0) {
-            p.setPen(QPen(QColor("#9978bd"), 1, Qt::DashLine));
-            p.drawLine(project(doc.atom(m.center).position), pos);
-            p.setBrush(QColor("#f1e8fc"));
-            p.setPen(QPen(QColor("#9978bd"), 2));
-            p.drawEllipse(pos, 12, 12);
-            p.drawText(QRectF(pos - QPointF(12, 12), QSizeF(24, 24)), Qt::AlignCenter,
-                       QString::number(m.site + 1));
-        } else {
-            p.setPen(QPen(QColor("#168473"), 1.5));
-            p.setBrush(QColor("#e2f6ee"));
-            p.drawRoundedRect(QRectF(pos - QPointF(27, 12), QSizeF(54, 24)), 8, 8);
-            p.drawText(QRectF(pos - QPointF(27, 12), QSizeF(54, 24)), Qt::AlignCenter,
-                       m.n ? tr("＋ N") : tr("＋ C"));
-        }
-    }
-    for (const auto &q : doc.pointCharges()) {
-        auto pos = project(q.position);
-        QColor c = q.charge > 0 ? QColor("#c75162") : QColor("#407fcc");
-        p.setPen(QPen(c, 2));
-        p.setBrush(Qt::NoBrush);
-        p.drawEllipse(pos, 9, 9);
-        p.drawLine(pos - QPointF(5, 0), pos + QPointF(5, 0));
-        if (q.charge > 0)
-            p.drawLine(pos - QPointF(0, 5), pos + QPointF(0, 5));
-        p.drawText(pos + QPointF(12, 4), QString::number(q.charge, 'g', 3));
-    }
-    if (!hbonds.isEmpty()) {
-        p.setPen(QPen(QColor("#2a7bd6"), 1.6, Qt::DashLine));
-        for (const auto &[h, acceptor] : hbonds) {
-            const int hi = doc.indexOf(h), ai = doc.indexOf(acceptor);
-            if (hi < 0 || ai < 0 || !shown(doc.atomAt(hi)) || !shown(doc.atomAt(ai)))
-                continue;
-            p.drawLine(project(doc.atomAt(hi).position), project(doc.atomAt(ai).position));
-        }
-    }
-    for (const auto &ids : monitors) {
-        if (std::any_of(ids.begin(), ids.end(),
-                        [&](const auto &id) { return !doc.contains(id) || !shown(doc.atom(id)); }))
-            continue;
-        QPolygonF points;
-        for (const auto &id : ids)
-            points << project(doc.atom(id).position);
-        p.setPen(QPen(QColor("#8a4fb8"), 1.6, Qt::DashLine));
-        p.setBrush(Qt::NoBrush);
-        p.drawPolyline(points);
-        QPointF middle(0, 0);
-        for (const auto &point : points)
-            middle += point;
-        middle /= points.size();
-        // Coincident or collinear atoms have no angle or dihedral; never throw from painting.
-        QString text = "—";
-        try {
-            const double value = measure(doc, ids);
-            text = ids.size() == 2 ? QString::number(value, 'f', 3) + " Å"
-                                   : QString::number(value, 'f', 1) + "°";
-        } catch (const std::exception &) {
-        }
-        const QRectF box = QRectF(p.fontMetrics().boundingRect(text)).adjusted(-4, -2, 4, 2);
-        const QRectF placed(middle - QPointF(box.width() / 2, box.height() / 2), box.size());
-        p.setPen(QPen(QColor("#8a4fb8"), 1));
-        p.setBrush(QColor(255, 255, 255, 220));
-        p.drawRoundedRect(placed, 4, 4);
-        p.setPen(QColor("#4b2a66"));
-        p.drawText(placed, Qt::AlignCenter, text);
-    }
-    p.setPen(QPen(QColor("#9c6ab0"), 1.5));
-    for (const auto &[a, b] : overlayLines)
-        p.drawLine(project(a), project(b));
-    for (const auto &[from, vector] : arrows) {
-        const QPointF a = project(from), b = project(from + vector), v = b - a;
-        const double length = QLineF(a, b).length();
-        if (length < 3)
-            continue;
-        const QPointF unit = v / length, normal(-unit.y(), unit.x());
-        const QColor color("#178a55");
-        p.setPen(QPen(color, 2.5, Qt::SolidLine, Qt::RoundCap));
-        p.drawLine(a, b - unit * 6);
-        p.setPen(Qt::NoPen);
-        p.setBrush(color);
-        p.drawPolygon(QPolygonF{b, b - unit * 10 + normal * 5, b - unit * 10 - normal * 5});
-    }
-    QPointF origin(width() - 48, height() - 48);
-    for (int axis = 0; axis < 3; ++axis) {
-        Vec v = r * Vec::Unit(axis);
-        p.setPen(QPen(QColor(axis == 0 ? "#c44d53" : axis == 1 ? "#278660" : "#317bb4"), 2));
-        p.drawLine(origin, origin + QPointF(v.x() * 28, -v.y() * 28));
-        p.drawText(origin + QPointF(v.x() * 35, -v.y() * 35), QString("XYZ")[axis]);
-    }
-    if (boxing) {
-        p.setPen(QPen(QColor("#247a96"), 1, Qt::DashLine));
-        p.setBrush(QColor(43, 131, 160, 25));
-        p.drawRect(QRectF(press, last).normalized());
-    }
+    state.monitors = monitors;
+    state.overlayLines = overlayLines;
+    state.arrows = arrows;
+    state.boxing = boxing;
+    state.boxRect = QRectF(press, last).normalized();
+    state.palette = palette();
+    state.font = font();
+    if (overlayOnly)
+        paintSceneOverlay(p, rect(), scene, cam, state);
+    else
+        paintSoftwareScene(p, rect(), scene, cam, state);
 }
+
 void MoleculeView::mousePressEvent(QMouseEvent *e) {
     setFocus();
     press = last = e->position();
@@ -987,50 +490,51 @@ void MoleculeView::mousePressEvent(QMouseEvent *e) {
     pressedAtom = hitAtom(press);
     dragging = false;
     boxing = false;
+    dragStartedPreview = false;
+    dragFixed = false;
+    dragMoving.clear();
     dragAtoms.clear();
+    if (scene.clearDragPreview()) {
+        positionsDirty = true;
+        scheduleRender();
+    }
     if (tool == EditorTool::Move && pressedAtom.valid() && pressedButton == Qt::LeftButton &&
         !pressModifiers.testFlag(Qt::AltModifier))
         emit dragStarted(pressedAtom);
 }
+
 void MoleculeView::mouseMoveEvent(QMouseEvent *e) {
     if (pressedButton == Qt::NoButton)
         return;
-    QPointF delta = e->position() - last;
+    const QPointF delta = e->position() - last;
     if (QLineF(press, e->position()).length() > 4)
         dragging = true;
     if (dragging) {
         if (pressedButton == Qt::RightButton)
-            pan += delta;
+            cam.panBy(delta);
         else if (pressedButton == Qt::LeftButton &&
                  (pressModifiers & (Qt::ShiftModifier | Qt::ControlModifier)) && tool == EditorTool::Select)
             boxing = true;
         else if (tool != EditorTool::Move || !pressedAtom.valid() ||
                  pressModifiers.testFlag(Qt::AltModifier) || pressedButton == Qt::MiddleButton) {
-            // Trackball: turn about the screen's vertical and horizontal axes, whatever the
-            // current orientation (no gimbal lock), and keep the matrix orthonormal.
-            orientation =
-                rotation(Vec::UnitY(), delta.x() * .6) * rotation(Vec::UnitX(), delta.y() * .6) * orientation;
-            orientation = Eigen::Quaterniond(orientation).normalized().toRotationMatrix();
+            cam.rotateTrackball(delta);
             emit orientationChanged();
         } else if (pressedButton == Qt::LeftButton) {
-            // The atoms follow the cursor while dragging; the edit itself happens on release. A
-            // drag that includes a fixed atom is refused then, so nothing moves meanwhile either.
-            // The carried atoms are found once; each move then sets only their positions.
-            if (!dragOrigin) {
-                dragOrigin = doc;
+            // Non-destructive drag preview: atoms follow the cursor through MoleculeScene's
+            // preview offset without mutating the underlying Document.
+            const auto &doc = scene.document();
+            if (!dragStartedPreview) {
+                dragStartedPreview = true;
                 dragMoving.clear();
                 for (int i = 0; i < doc.atomCount(); ++i)
                     if (dragAtoms.contains(doc.atomAt(i).id) || doc.atomAt(i).id == pressedAtom)
                         dragMoving << i;
                 dragFixed = std::any_of(dragMoving.begin(), dragMoving.end(),
                                         [&](int i) { return doc.atomAt(i).fixed; });
-            }
-            if (doc.atomCount() != dragOrigin->atomCount()) // Replaced during the drag.
-                doc = *dragOrigin;
-            if (!dragFixed) {
-                const Vec shift = worldPosition(e->position()) - worldPosition(press);
-                for (int i : dragMoving)
-                    doc.setAtomPositionAt(i, dragOrigin->atomAt(i).position + shift);
+                if (!dragFixed && !dragMoving.isEmpty())
+                    scene.setDragPreview(dragMoving, worldPosition(e->position()) - worldPosition(press));
+            } else if (!dragFixed && scene.hasDragPreview()) {
+                scene.updateDragDelta(worldPosition(e->position()) - worldPosition(press));
             }
             positionsDirty = true;
         }
@@ -1041,22 +545,27 @@ void MoleculeView::mouseMoveEvent(QMouseEvent *e) {
     else if (dragging)
         scheduleRender();
 }
+
 void MoleculeView::mouseReleaseEvent(QMouseEvent *e) {
-    auto button = pressedButton;
+    const auto button = pressedButton;
     pressedButton = Qt::NoButton;
-    if (dragOrigin) { // The edit replaces the preview (or the document stays as it was).
-        doc = *dragOrigin;
-        dragOrigin.reset();
+    dragStartedPreview = false;
+    dragMoving.clear();
+    if (scene.clearDragPreview()) {
         positionsDirty = true;
         scheduleRender();
     }
     if (dragging) {
         if (boxing) {
             AtomIds ids;
-            auto box = QRectF(press, e->position()).normalized();
-            for (const auto &a : doc.atoms())
-                if (shown(a) && (showHydrogens || a.element != "H") && box.contains(project(a.position)))
+            const auto box = QRectF(press, e->position()).normalized();
+            const auto &doc = scene.document();
+            for (int i = 0; i < doc.atomCount(); ++i) {
+                const auto &a = doc.atomAt(i);
+                if (scene.shown(a) && (scene.hydrogensShown() || a.element != "H") &&
+                    box.contains(project(scene.atomPosition(i))))
                     ids << a.id;
+            }
             emit rectangleSelected(ids, pressModifiers.testFlag(Qt::ControlModifier));
             boxing = false;
             scheduleOverlay();
@@ -1078,23 +587,21 @@ void MoleculeView::mouseReleaseEvent(QMouseEvent *e) {
             emit terminusClicked(m->residue, m->n);
         return;
     }
-    auto id = hitAtom(e->position());
+    const auto id = hitAtom(e->position());
     if (id.valid())
         emit atomClicked(id, e->modifiers());
-    else if (auto b = hitBond(e->position()))
+    else if (const auto *b = hitBond(e->position()))
         emit bondClicked(b->a, b->b);
     else
         emit blankClicked(worldPosition(e->position()));
 }
+
 void MoleculeView::wheelEvent(QWheelEvent *e) {
-    // Zoom about the cursor: the point under it stays in place.
-    const double next = std::clamp(scale * std::pow(1.0015, e->angleDelta().y()), MinScale, MaxScale);
-    const QPointF cursor = e->position(), middle(width() * .5, height() * .5);
-    pan = cursor - middle - (cursor - middle - pan) * (next / scale);
-    scale = next;
+    cam.zoomAt(e->position(), e->angleDelta().y(), size());
     scheduleRender();
     e->accept();
 }
+
 void MoleculeView::keyPressEvent(QKeyEvent *e) {
     if (QList<int>{Qt::Key_Delete, Qt::Key_Escape, Qt::Key_H, Qt::Key_1, Qt::Key_2, Qt::Key_3}.contains(
             e->key())) {
@@ -1103,12 +610,14 @@ void MoleculeView::keyPressEvent(QKeyEvent *e) {
     } else
         QWidget::keyPressEvent(e);
 }
+
 void MoleculeView::dragEnterEvent(QDragEnterEvent *e) {
     if (e->mimeData()->hasFormat("application/x-molforma-template"))
         e->acceptProposedAction();
 }
+
 void MoleculeView::dropEvent(QDropEvent *e) {
-    QString key = QString::fromUtf8(e->mimeData()->data("application/x-molforma-template"));
+    const QString key = QString::fromUtf8(e->mimeData()->data("application/x-molforma-template"));
     AtomId c;
     ResidueId res;
     int site = -1;

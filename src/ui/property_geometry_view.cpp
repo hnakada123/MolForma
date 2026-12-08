@@ -5,12 +5,14 @@
 #include "results/field_analysis.h"
 #include "results/result_properties.h"
 #include "ui/editor_context.h"
+#include "ui/figure_export.h"
 #include "ui/molecule_view.h"
 #include <QtWidgets>
 #include <cmath>
 #include <numbers>
 namespace mf {
 namespace {
+constexpr double AuToDebye = 2.541746473;
 QColor fieldColor(double value, double low, double high) {
     const double x = std::clamp((value - low) / (high - low), 0., 1.);
     // Low red, midpoint white, high blue; identical scale for the surface and slice.
@@ -32,10 +34,17 @@ class FieldSlice : public QWidget {
         if (image.isNull())
             return;
         const QRect area(8, 8, std::max(1, width() - 90), std::max(1, height() - 40));
-        p.drawImage(area, image);
-        for (int y = 0; y < area.height(); ++y)
-            p.fillRect(QRect(area.right() + 10, area.top() + y, 16, 1),
-                       fieldColor(high - (high - low) * y / std::max(1, area.height() - 1), low, high));
+        const QSize fitted = image.size().scaled(area.size(), Qt::KeepAspectRatio);
+        const QRect target(area.left() + (area.width() - fitted.width()) / 2,
+                           area.top() + (area.height() - fitted.height()) / 2, fitted.width(),
+                           fitted.height());
+        p.drawImage(target, image);
+        const QRect bar(area.right() + 10, area.top(), 16, area.height());
+        QLinearGradient gradient(bar.topLeft(), bar.bottomLeft());
+        gradient.setColorAt(0.0, fieldColor(high, low, high));
+        gradient.setColorAt(0.5, fieldColor(0.5 * (low + high), low, high));
+        gradient.setColorAt(1.0, fieldColor(low, low, high));
+        p.fillRect(bar, gradient);
         p.setPen(palette().text().color());
         p.drawText(area.right() + 30, area.top() + 12, QString::number(high, 'g', 5));
         p.drawText(area.right() + 30, area.bottom(), QString::number(low, 'g', 5));
@@ -107,13 +116,14 @@ PropertyGeometryView::PropertyGeometryView(UiServices &uiServices, QWidget *pare
     layout->addWidget(png);
     connect(png, &QPushButton::clicked, this, [this] {
         uiContext.safe([this] {
-            const auto path = QFileDialog::getSaveFileName(this, tr("画像を保存"), {}, "PNG (*.png)");
-            if (!path.isEmpty()) {
-                uiContext.checkMcpPath(path);
-                view->renderNow();
-                if (!grab().save(path))
-                    fail(tr("画像を保存できません。"));
-            }
+            auto path = QFileDialog::getSaveFileName(this, tr("画像を保存"), {}, "PNG (*.png)");
+            if (path.isEmpty())
+                return;
+            if (!path.endsWith(".png", Qt::CaseInsensitive))
+                path += ".png";
+            uiContext.checkMcpPath(path);
+            view->renderNow();
+            savePngImage(grab().toImage(), path);
         });
     });
     connect(open, &QPushButton::clicked, this, [this] {
@@ -139,7 +149,7 @@ PropertyGeometryView::PropertyGeometryView(UiServices &uiServices, QWidget *pare
         connect(n, &QDoubleSpinBox::valueChanged, this, &PropertyGeometryView::refresh);
     for (auto *b : {dipole, tensor})
         connect(b, &QCheckBox::toggled, this, &PropertyGeometryView::refresh);
-    connect(units, &QComboBox::currentIndexChanged, this, &PropertyGeometryView::refresh);
+    connect(units, &QComboBox::currentIndexChanged, this, &PropertyGeometryView::updateUnitsLabel);
     connect(axis, &QComboBox::currentIndexChanged, this, &PropertyGeometryView::refresh);
     connect(plane, &QSpinBox::valueChanged, this, &PropertyGeometryView::refresh);
 }
@@ -237,9 +247,14 @@ void PropertyGeometryView::refresh() {
         const auto sameGeometry = [](const Document *a, const Document *b) {
             if (a == b)
                 return true;
-            if (!a || !b)
-                return !a && !b;
-            return a->xyz() == b->xyz();
+            if (!a || !b || a->atomCount() != b->atomCount())
+                return false;
+            for (int i = 0; i < a->atomCount(); ++i) {
+                const auto &aa = a->atomAt(i), &bb = b->atomAt(i);
+                if (aa.element != bb.element || (aa.position - bb.position).squaredNorm() > 1e-12)
+                    return false;
+            }
+            return true;
         };
         if (dipole->isChecked() && tensor->isChecked() && d && p && !sameGeometry(dipoleGeom, polarGeom))
             fail(tr("双極子と分極率の座標が異なります。一方だけを選択してください。"));
@@ -255,12 +270,12 @@ void PropertyGeometryView::refresh() {
         QStringList values;
         if (dipole->isChecked() && d) {
             const Vec vector = d->au;
-            arrows.append({center, vector * 2.541746473 * dipoleScale->value()});
-            values << tr("双極子: %1 D").arg(vector.norm() * 2.541746473, 0, 'g', 7);
+            arrows.append({center, vector * AuToDebye * dipoleScale->value()});
+            values << tr("双極子: %1 D").arg(vector.norm() * AuToDebye, 0, 'g', 7);
         }
         if (tensor->isChecked() && p) {
             const auto principal = polarizabilityAxes(p->tensor);
-            const Vec radii = principal.values.cwiseSqrt() * tensorScale->value();
+            const Vec radii = principal.values.cwiseMax(0.0).cwiseSqrt() * tensorScale->value();
             for (int k = 0; k < 3; ++k) {
                 const Vec v = principal.axes.col(k) * radii[k];
                 lines.append({center - v, center + v});
@@ -292,5 +307,13 @@ void PropertyGeometryView::refresh() {
         slice->update();
         message->setText(QString::fromUtf8(e.what()));
     }
+}
+void PropertyGeometryView::updateUnitsLabel() {
+    if (data.format != "CUBE")
+        return;
+    const int k = axis->currentIndex(), i = (k + 1) % 3, j = (k + 2) % 3;
+    slice->label =
+        tr("横: 格子軸%1・縦: 格子軸%2（格子番号） / %3").arg(i + 1).arg(j + 1).arg(units->currentText());
+    slice->update();
 }
 } // namespace mf

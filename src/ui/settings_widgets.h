@@ -127,6 +127,13 @@ QPushButton *linkButton(const QString &text, const QString &objectName = {});
 QPlainTextEdit *logView(const QString &objectName);
 // A flat button with the copy icon.
 QToolButton *copyButton(const QString &objectName, const QString &toolTip);
+// Shared styled labels, toolbar spacers and combo-box fallback synchronization across tabs.
+QLabel *captionLabel(const QString &text, const QString &objectName = {});
+QLabel *mutedLabel(const QString &text = {}, const QString &objectName = {}, bool wrap = true);
+QWidget *expandingGap();
+// Selects `value` in `combo` (whose known entries occupy indices 0..knownCount-1), pruning any stale
+// extra fallback item or appending an unsupported fallback entry ("未対応: %1") when absent.
+void syncComboWithFallback(QComboBox *combo, int knownCount, const QString &value);
 
 // One line of text, shortened with "…" when narrower than the text (the full text in toolTip).
 class ElidedLabel : public QLabel {
@@ -138,4 +145,5 @@ class ElidedLabel : public QLabel {
   protected:
     void paintEvent(QPaintEvent *event) override;
 };
+ElidedLabel *elidedNote(const QString &text = {}, const QString &objectName = {});
 } // namespace mf

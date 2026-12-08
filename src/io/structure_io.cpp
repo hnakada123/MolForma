@@ -99,15 +99,19 @@ Document gaussianStructure(const QString &text) {
     return d;
 }
 StructureImport importStructureWithNotes(const QString &path, const StructureImportOptions &options) {
-    const auto &[selection, xyzFrame, crystal, mmcif] = options;
+    const auto &[selection, xyzFrame, crystal, mmcif, maxBytes] = options;
+    const auto readBytes = [&] {
+        return maxBytes > 0 ? readStructureFile(path, maxBytes) : readStructureFile(path);
+    };
     const auto ext = structureSuffix(path);
     if (ext == "json") {
         if (compressedFile(path))
             fail(tr("圧縮したプロジェクトは開けません。展開してから開いてください。"));
-        return {loadProject(path), {}};
+        return {maxBytes > 0 ? Document::fromProject(parseJson(readFile(path, maxBytes))) : loadProject(path),
+                {}};
     }
     if (ext == "xyz") {
-        const auto frames = xyzFrames(QString::fromUtf8(readStructureFile(path)));
+        const auto frames = xyzFrames(QString::fromUtf8(readBytes()));
         if (frames.size() > 1 && (xyzFrame < 0 || xyzFrame >= frames.size()))
             fail(tr("%1フレームのXYZです。読み込むフレーム（0〜%2）を指定してください。")
                      .arg(frames.size())
@@ -115,18 +119,18 @@ StructureImport importStructureWithNotes(const QString &path, const StructureImp
         return {xyzStructure(frames.value(std::max(0, xyzFrame))), {}};
     }
     if (ext == "nw" || ext == "nwinp") {
-        const auto input = importNwchemInput(QString::fromUtf8(readStructureFile(path)));
+        const auto input = importNwchemInput(QString::fromUtf8(readBytes()));
         return {input.document, input.notes};
     }
     if (ext == "gjf" || ext == "com" || ext == "gau")
-        return {gaussianStructure(QString::fromUtf8(readStructureFile(path))), {}};
+        return {gaussianStructure(QString::fromUtf8(readBytes())), {}};
     StructureImport imported;
     if (ext == "cif" || ext == "mmcif") {
         if (mmcif) {
             imported.document = importMmcif(*mmcif, path, selection, &imported.notes);
             return imported;
         }
-        const auto bytes = readStructureFile(path);
+        const auto bytes = readBytes();
         // A crystal structure of a small molecule, rather than an entry of the PDB.
         if (crystalCif(bytes)) {
             auto d = crystalStructure(readCrystal(bytes), crystal);
@@ -138,7 +142,7 @@ StructureImport importStructureWithNotes(const QString &path, const StructureImp
         imported.document = importMmcif(readMmcif(bytes), path, selection, &imported.notes);
         return imported;
     }
-    imported.document = importBabelStructure(path, selection, &imported.notes);
+    imported.document = importBabelStructure(path, selection, &imported.notes, maxBytes);
     return imported;
 }
 Document importStructure(const QString &path, const StructureImportOptions &options) {
@@ -146,7 +150,7 @@ Document importStructure(const QString &path, const StructureImportOptions &opti
 }
 Document importStructure(const QString &path, const MacromoleculeSelection &selection, int xyzFrame,
                          const CrystalSelection &crystal) {
-    return importStructureWithNotes(path, {selection, xyzFrame, crystal, {}}).document;
+    return importStructureWithNotes(path, {selection, xyzFrame, crystal, {}, 0}).document;
 }
 bool nebEndFileIsLog(const QString &path) {
     const QFileInfo info(path);

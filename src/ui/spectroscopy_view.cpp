@@ -10,6 +10,11 @@
 #include <QtWidgets>
 
 namespace mf {
+namespace {
+double defaultSpectrumWidth(const QString &kind) {
+    return kind == "nmr" ? .05 : kind == "epr" ? .1 : kind == "ecd" ? .2 : 20.;
+}
+} // namespace
 SpectroscopyView::SpectroscopyView(UiServices &uiServices, QWidget *parent)
     : QWidget(parent), uiContext(uiServices) {
     setObjectName("resultsSpectroscopy");
@@ -144,6 +149,17 @@ SpectroscopyView::SpectroscopyView(UiServices &uiServices, QWidget *parent)
     layout->addWidget(message);
     chart = new ChartView;
     chart->setObjectName("spectrumChart");
+    chart->setExport([this] {
+        uiContext.safe([this] {
+            if (spectrum.curve.isEmpty())
+                fail(message->text());
+            const auto path = askFigurePath(this, tr("スペクトルを書き出す"), "spectrum");
+            if (!path.isEmpty()) {
+                uiContext.checkMcpPath(path);
+                saveFigure(chart, path);
+            }
+        });
+    });
     layout->addWidget(chart, 2);
     peaks = new QTableWidget(0, 5);
     peaks->setObjectName("spectrumPeaks");
@@ -217,10 +233,10 @@ SpectroscopyView::SpectroscopyView(UiServices &uiServices, QWidget *parent)
     connect(kind, &QComboBox::currentIndexChanged, this, [this] {
         minimum->clear();
         maximum->clear();
-        width->setValue(kind->currentData() == "nmr"   ? .05
-                        : kind->currentData() == "epr" ? .1
-                        : kind->currentData() == "ecd" ? .2
-                                                       : 20);
+        {
+            const QSignalBlocker blockWidth(width);
+            width->setValue(defaultSpectrumWidth(kind->currentData().toString()));
+        }
         refresh();
     });
     connect(nucleus, &QComboBox::currentIndexChanged, this, [this] {
@@ -326,7 +342,10 @@ QJsonObject SpectroscopyView::parameters() const {
     }
     return p;
 }
-void SpectroscopyView::setParameters(const QJsonObject &p) {
+void SpectroscopyView::applyParameters(const QJsonObject &p) {
+    const int kindIdx = kind->findData(p["kind"].toString());
+    if (kindIdx < 0)
+        fail(tr("この画面では表示できないスペクトル種別です。"));
     calculateSpectrum(result, p); // Validate everything before changing the visible settings.
     const QSignalBlocker blockKind(kind), blockNucleus(nucleus), blockWidth(width), blockNuclei(nuclei),
         blockMicrowave(microwave), blockDerivative(derivative), blockCoupling(coupling),
@@ -336,8 +355,9 @@ void SpectroscopyView::setParameters(const QJsonObject &p) {
     referenceSource.clear();
     referenceStamp.clear();
     automaticWidth->setChecked(false); // Saved parameters carry an explicit width.
-    kind->setCurrentIndex(kind->findData(p["kind"].toString()));
-    nucleus->setCurrentIndex(nucleus->findData(p["nucleus"].toString("1H")));
+    kind->setCurrentIndex(kindIdx);
+    if (const int nucIdx = nucleus->findData(p["nucleus"].toString("1H")); nucIdx >= 0)
+        nucleus->setCurrentIndex(nucIdx);
     width->setValue(p["width"].toDouble());
     coupling->setChecked(p["coupling"].toBool());
     if (p.contains("spectrometer_mhz"))
@@ -359,9 +379,14 @@ void SpectroscopyView::setParameters(const QJsonObject &p) {
                                                     : QString());
     if (p.contains("reference_ppm"))
         references[nucleus->currentData().toString()] = p["reference_ppm"];
+}
+void SpectroscopyView::setParameters(const QJsonObject &p) {
+    applyParameters(p);
     refresh();
 }
 void SpectroscopyView::setResult(const ResultData &r) {
+    const QSignalBlocker blockKind(kind), blockNucleus(nucleus), blockWidth(width), blockCoupling(coupling),
+        blockAutomaticWidth(automaticWidth);
     const bool changed = result.source != r.source || stamp != resultSourceStamp(r.source);
     if (changed) {
         referenceLoader->cancel();
@@ -404,16 +429,20 @@ void SpectroscopyView::setResult(const ResultData &r) {
             }
         }
     }
-    if (!r.shielding.isEmpty())
-        kind->setCurrentIndex(kind->findData("nmr"));
-    else if (!r.raman.isEmpty())
-        kind->setCurrentIndex(kind->findData("raman"));
-    else if (r.epr.gshiftPpt)
-        kind->setCurrentIndex(kind->findData("epr"));
-    else if (!r.ecd.isEmpty())
-        kind->setCurrentIndex(kind->findData("ecd"));
-    else if (!r.ord.isEmpty())
-        kind->setCurrentIndex(kind->findData("ord"));
+    const QString targetKind = !r.shielding.isEmpty() ? "nmr"
+                               : !r.raman.isEmpty()   ? "raman"
+                               : r.epr.gshiftPpt      ? "epr"
+                               : !r.ecd.isEmpty()     ? "ecd"
+                               : !r.ord.isEmpty()     ? "ord"
+                                                      : QString();
+    if (!targetKind.isEmpty()) {
+        if (const int idx = kind->findData(targetKind); idx >= 0 && idx != kind->currentIndex()) {
+            kind->setCurrentIndex(idx);
+            minimum->clear();
+            maximum->clear();
+            width->setValue(defaultSpectrumWidth(targetKind));
+        }
+    }
     stamp = resultSourceStamp(r.source);
     if (changed && !r.shielding.isEmpty()) {
         bool hydrogen = false;
@@ -422,7 +451,7 @@ void SpectroscopyView::setResult(const ResultData &r) {
         nucleus->setCurrentIndex(hydrogen ? 0 : 1);
         coupling->setChecked(!r.spinspin.isEmpty());
         if (const auto display = resultNmrDisplay(r)) {
-            setParameters(display->parameters);
+            applyParameters(display->parameters);
             references = display->references;
             referenceSource = display->referenceName;
             automaticWidth->setChecked(display->automaticWidth);
@@ -432,6 +461,7 @@ void SpectroscopyView::setResult(const ResultData &r) {
     refresh();
 }
 void SpectroscopyView::refresh() {
+    ++refreshes;
     const QSignalBlocker block(peaks);
     const bool nmr = kind->currentData() == "nmr";
     const bool epr = kind->currentData() == "epr";

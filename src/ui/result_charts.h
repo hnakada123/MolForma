@@ -89,6 +89,9 @@ class ScanMap : public QWidget {
                 const QVector<Point> &points);
     void clear();
     void setSelected(int row);
+    void setExport(std::function<void()> save) {
+        exporter = std::move(save);
+    }
     QSize sizeHint() const override {
         return {420, 300};
     }
@@ -102,11 +105,14 @@ class ScanMap : public QWidget {
   protected:
     void paintEvent(QPaintEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
+    void contextMenuEvent(QContextMenuEvent *event) override;
 
   private:
+    std::function<void()> exporter;
     QString title, xLabel, yLabel, unit;
     QVector<Point> points;
-    QVector<double> xs, ys; // The distinct coordinates of the grid, in order.
+    QVector<QPair<int, int>> gridCoords; // Precomputed (column, line) index for each point.
+    QVector<double> xs, ys;              // The distinct coordinates of the grid, in order.
     int selected = -1;
     QRectF plot; // Of the last paint, for clicks.
     QRectF cell(int column, int line) const;
@@ -172,6 +178,7 @@ class OrbitalLevels : public QWidget {
     int levelAt(const QPointF &position) const;
     QVector<ResultOrbital> orbitals;
     QStringList spins;
+    QVector<int> spinHomo, spinLumo;
     QVector<int> shown; // Indices of the orbitals in the window around the frontier orbitals.
     int below = 0, above = 0, selected = -1;
     QVector<std::pair<int, QRectF>> bars; // Orbital index and bar of the last paint, for clicks.

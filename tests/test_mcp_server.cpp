@@ -1022,6 +1022,173 @@ class McpServerTest : public QObject {
         QVERIFY2(!failed(ok), qPrintable(text(ok)));
         QCOMPARE(committed(server).atomAt(0).mass, 13.0);
     }
+    void phase3McpHardening() {
+        QTemporaryDir allowed;
+        QVERIFY(allowed.isValid());
+        McpPolicy policy;
+        policy.allowDirectory(allowed.path());
+        McpServer server({}, policy);
+        QVERIFY(!failed(
+            change(server, "import_document",
+                   {{"format", "xyz"}, {"text", "2\nH2\nH 0 0 0\nH 0 0 0.74\n"}, {"preview", false}})));
+
+        // 1. Tilde (~) path escape rejected in set_advanced and McpPolicy::checkRun.
+        const auto tilde =
+            change(server, "set_advanced",
+                   {{"settings", QJsonObject{{"basis_file", "~/escape.bas"}}}, {"preview", false}});
+        QVERIFY(failed(tilde));
+        bool policyThrew = false;
+        try {
+            Document d = committed(server);
+            setExecutionSetting(d, "job_root", allowed.path());
+            setNwchemSetting(d, "additional_input", "include ~/secret.nw");
+            policy.checkRun(d, allowed.path());
+        } catch (const std::exception &) {
+            policyThrew = true;
+        }
+        QVERIFY(policyThrew);
+
+        // 2. Integer schema rejects floats overflowing int32 (e.g. 1e20).
+        const auto hugeInt =
+            change(server, "set_nwchem", {{"settings", QJsonObject{}}, {"charge", 1e20}, {"preview", false}});
+        QVERIFY(failed(hugeInt));
+        QVERIFY2(text(hugeInt).contains("incorrect value type"), qPrintable(text(hugeInt)));
+
+        // 3. Unknown tasks/* method returns -32601; tasks/update rejects invalid choice and action;
+        //    createTask preserves active tasks beyond 128 entries.
+        int nextWork = 0;
+        McpEditor taskEditor;
+        taskEditor.additionalTools = [] {
+            return QJsonArray{McpToolSpec{.name = "stub_work",
+                                          .title = "Stub work",
+                                          .description = "Start stub work",
+                                          .global = false,
+                                          .mutation = false}
+                                  .definition()};
+        };
+        taskEditor.callAdditionalTool = [&](const QString &, const QJsonObject &) {
+            return QJsonObject{{"workId", "w-" + QString::number(++nextWork)}};
+        };
+        taskEditor.taskWork = [](const QString &, const QJsonObject &res) {
+            return res["workId"].toString();
+        };
+        taskEditor.taskState = [](const QString &) -> std::optional<QJsonObject> {
+            return QJsonObject{{"state", "running"}, {"message", "still working"}};
+        };
+        taskEditor.pendingPrompt = [] {
+            return QJsonObject{
+                {"key", "dlg-1"}, {"message", "Confirm?"}, {"choices", QJsonArray{"Yes", "No"}}};
+        };
+        taskEditor.answerPrompt = [](const QString &, const QString &) {};
+        McpServer taskServer(taskEditor);
+        const auto caps = clientCapabilities(true, true);
+        QCOMPARE(taskServer.receive(capable("tasks/bogus", {}, caps))["error"].toObject()["code"].toInt(),
+                 -32601);
+        QString firstTaskId;
+        for (int i = 0; i < 130; ++i) {
+            const auto created =
+                taskServer
+                    .receive(capable("tools/call", {{"name", "stub_work"}, {"arguments", scoped(taskServer)}},
+                                     caps))["result"]
+                    .toObject();
+            if (i == 0)
+                firstTaskId = created["taskId"].toString();
+        }
+        QVERIFY(!firstTaskId.isEmpty());
+        // First active task must NOT have been evicted when 130 active tasks exist.
+        const auto firstStatus =
+            taskServer.receive(capable("tasks/get", {{"taskId", firstTaskId}}, caps))["result"].toObject();
+        QCOMPARE(firstStatus["status"].toString(), QString("input_required"));
+        // Invalid choice and invalid action are rejected with -32602.
+        const auto badChoice = taskServer.receive(
+            capable("tasks/update",
+                    {{"taskId", firstTaskId},
+                     {"inputResponses",
+                      QJsonObject{{"dlg-1", QJsonObject{{"action", "accept"},
+                                                        {"content", QJsonObject{{"choice", "Bogus"}}}}}}}},
+                    caps));
+        QCOMPARE(badChoice["error"].toObject()["code"].toInt(), -32602);
+        const auto badAction = taskServer.receive(
+            capable("tasks/update",
+                    {{"taskId", firstTaskId},
+                     {"inputResponses", QJsonObject{{"dlg-1", QJsonObject{{"action", "bogus"}}}}}},
+                    caps));
+        QCOMPARE(badAction["error"].toObject()["code"].toInt(), -32602);
+
+        // 5. resultsJson paginates spectrum, mode_displacements and log within McpPageBytes.
+        ResultData res;
+        res.source = "big.out";
+        res.log = QString(120000, QLatin1Char('A'));
+        res.frames.append(
+            ResultFrame{.molecule = Document::fromXyz("2\nH2\nH 0 0 0\nH 0 0 0.74\n"), .label = "1"});
+        res.modes.append(ResultMode{
+            .frequency = 1500.0, .intensity = 50.0, .displacement = {Vec(0, 0, 1), Vec(0, 0, -1)}});
+        const auto logPage = resultsJson(res, {{"section", "log"}, {"offset", 0}, {"limit", 65536}}, {});
+        QVERIFY(logPage["text"].toString().toUtf8().size() <= McpPageBytes);
+        QVERIFY(logPage["nextOffset"].toInt() < res.log.size());
+        const auto dispPage = resultsJson(
+            res, {{"section", "mode_displacements"}, {"index", 0}, {"offset", 0}, {"limit", 1}}, {});
+        QCOMPARE(dispPage["items"].toArray().size(), 1);
+        QCOMPARE(dispPage["total"].toInt(), 2);
+        QCOMPARE(dispPage["nextOffset"].toInt(), 1);
+        const auto specPage = resultsJson(res,
+                                          {{"section", "spectrum"},
+                                           {"parameters", QJsonObject{{"kind", "ir"}, {"width", 10.0}}},
+                                           {"offset", 0},
+                                           {"limit", 5000}},
+                                          {});
+        QVERIFY(specPage.contains("total"));
+        QVERIFY(specPage["items"].toArray().size() > 0);
+        QVERIFY(QJsonDocument(specPage["items"].toArray()).toJson(QJsonDocument::Compact).size() <=
+                McpPageBytes + 1024);
+
+        // 6. McpHeadless: prompts/get does not probe filesystem via isDir() oracle, and result load
+        //    failure reports isError: true via tasks/get.
+        McpHeadless runtime(policy);
+        McpServer headless(runtime.editor(), policy);
+        runtime.attach(headless);
+        const auto pExistingDir =
+            headless.receive(message("prompts/get", {{"name", "frequency_analysis"},
+                                                     {"arguments", QJsonObject{{"path", allowed.path()}}}}));
+        const auto pMissing = headless.receive(
+            message("prompts/get", {{"name", "frequency_analysis"},
+                                    {"arguments", QJsonObject{{"path", "/nonexistent/dir_or_file"}}}}));
+        QVERIFY(pExistingDir.contains("result"));
+        QVERIFY(pMissing.contains("result"));
+        const QString tDir = pExistingDir["result"]
+                                 .toObject()["messages"]
+                                 .toArray()[0]
+                                 .toObject()["content"]
+                                 .toObject()["text"]
+                                 .toString();
+        const QString tMiss = pMissing["result"]
+                                  .toObject()["messages"]
+                                  .toArray()[0]
+                                  .toObject()["content"]
+                                  .toObject()["text"]
+                                  .toString();
+        QVERIFY(tDir.contains("open_file") && tDir.contains("open_directory"));
+        QVERIFY(tMiss.contains("open_file") && tMiss.contains("open_directory"));
+        const QString corruptPath = allowed.filePath("corrupt_result.cube");
+        writeFile(corruptPath, "not a valid cube file\n");
+        const auto openTask =
+            headless
+                .receive(capable(
+                    "tools/call",
+                    {{"name", "results_action"},
+                     {"arguments", scoped(headless, {{"action", "open_file"}, {"path", corruptPath}}, true)}},
+                    caps))["result"]
+                .toObject();
+        QCOMPARE(openTask["resultType"].toString(), QString("task"));
+        const QString openId = openTask["taskId"].toString();
+        QJsonObject polled;
+        QTRY_COMPARE_WITH_TIMEOUT(
+            (polled = headless.receive(capable("tasks/get", {{"taskId", openId}}, caps))["result"]
+                          .toObject())["status"]
+                .toString(),
+            QString("completed"), 10000);
+        QVERIFY(polled["result"].toObject()["isError"].toBool());
+    }
 };
 int main(int argc, char **argv) {
     if (const int code = resultWorkerMain(argc, argv); code >= 0)

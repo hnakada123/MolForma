@@ -4,6 +4,7 @@
 #include <QColor>
 #include <QPalette>
 #include <QString>
+#include <QVariant>
 class QWidget;
 
 namespace mf {
@@ -51,4 +52,6 @@ QString chromeRules(QString rules, const QPalette &palette);
 QString settingsRules();
 // Applies style rules that depend on a dynamic property ("state", "pill") again.
 void repolish(QWidget *widget);
+// Sets a dynamic QSS property and repolishes only when the value actually changed.
+void setStyledProperty(QWidget *widget, const char *name, const QVariant &value);
 } // namespace mf

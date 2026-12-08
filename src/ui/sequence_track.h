@@ -2,6 +2,7 @@
 #pragma once
 #include "model/document.h"
 #include <QFrame>
+#include <QPixmap>
 #include <QSet>
 class QLabel;
 class QToolButton;
@@ -88,6 +89,9 @@ class SequenceStrip : public QWidget {
     int contentWidth = 0, scroll = 0, hover = -1, anchor = -1, dragTo = -1;
     QFont fixed, small, tag;
     int cell1 = 12, cell3 = 34, cellTop = 13, cellHeight = 20, overviewTop = 37;
+    QPixmap overviewCache;
+    qint64 overviewPaletteKey = 0;
+    bool overviewDirty = true;
     void measure();
     void layoutTokens();
     void refreshStates();
@@ -119,6 +123,7 @@ class SequenceTrack : public QFrame {
         return folded;
     }
     void setCollapsed(bool collapsed);
+    void applyChromeStyle();
   signals:
     void selectionRequested(mf::AtomIds atoms);
 

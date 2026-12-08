@@ -7,6 +7,9 @@
 
 namespace mf {
 namespace {
+bool isAbsoluteOrHomePath(const QString &value) {
+    return QDir::isAbsolutePath(value) || value == "~" || value.startsWith("~/") || value.startsWith("~\\");
+}
 // Missing trailing components are kept, so a file that is about to be written resolves too.
 QString resolvedPath(const QString &path, const QString &base) {
     if (path.trimmed().isEmpty())
@@ -55,7 +58,10 @@ void McpPolicy::allowDirectory(const QString &path) {
     const QFileInfo info(path);
     if (!info.isDir())
         fail("Allowed MCP directory does not exist: " + path);
-    directories.append(info.canonicalFilePath());
+    const auto canonical = info.canonicalFilePath();
+    if (canonical.isEmpty())
+        fail("Allowed MCP directory cannot be resolved: " + path);
+    directories.append(canonical);
 }
 void McpPolicy::checkPath(const QString &path, const QString &base) const {
     if (!restricted())
@@ -77,14 +83,14 @@ void McpPolicy::checkRun(const Document &document, const QString &base) const {
     const auto advanced = nwchemAdvanced(document);
     const auto input = advanced["vectors_input"].toString();
     if (advanced["vectors_guess"] == "file" && !input.isEmpty())
-        checkPath(input, reference.isEmpty() ? base : QDir(base).absoluteFilePath(reference));
+        checkPath(input, reference.isEmpty() ? base : absolutePath(reference, base));
     // The job a restart copies its database from.
     if (const auto job = nwchemRestart(nwchemSettings(document)).job; !job.isEmpty())
         checkPath(job);
-    // Relative locations stay inside the job folder, which is under job_root.
+    // Relative locations stay inside the job folder, which is under job_root; absolute and ~ paths escape.
     for (const auto *key : {"scratch_dir", "permanent_dir", "vectors_output"})
-        if (const auto value = advanced[key].toString(); QDir::isAbsolutePath(value))
-            checkPath(value);
+        if (const auto value = advanced[key].toString(); isAbsoluteOrHomePath(value))
+            checkPath(value, base);
 }
 QJsonObject McpPolicy::toJson() const {
     return {{"allowExecutionSettings", allowExecutionSettings},

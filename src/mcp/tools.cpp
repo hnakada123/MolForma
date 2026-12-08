@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "mcp/tools.h"
+#include "mcp/json_schema.h"
 #include "model/setting_target.h"
 #include "model/units.h"
 #include "nwchem/remote_execution.h"
@@ -17,10 +18,8 @@
 #include <cmath>
 
 namespace mf {
+using namespace mcp_detail;
 namespace {
-QJsonObject integer(int lo, int hi) {
-    return {{"type", "integer"}, {"minimum", lo}, {"maximum", hi}};
-}
 int index(int n, int size) {
     if (n < 0 || n >= size)
         fail("Index is outside the available range (indices are zero-based).");
@@ -51,6 +50,7 @@ QString fileTail(const QString &path) {
     return tail(text, skip > 0);
 }
 } // namespace
+
 bool appendPage(QJsonArray &items, const QJsonObject &item, qsizetype &bytes) {
     const auto size = QJsonDocument(item).toJson(QJsonDocument::Compact).size();
     if (size > McpEntryBytes)
@@ -61,17 +61,27 @@ bool appendPage(QJsonArray &items, const QJsonObject &item, qsizetype &bytes) {
     items.append(item);
     return true;
 }
+
+bool appendPageValue(QJsonArray &items, const QJsonValue &item, qsizetype &bytes) {
+    const auto size = QJsonDocument(QJsonArray{item}).toJson(QJsonDocument::Compact).size() - 2;
+    if (size > McpEntryBytes)
+        fail("A UI/result entry exceeds the 2 MiB entry limit.");
+    if (!items.isEmpty() && bytes + size > McpPageBytes)
+        return false;
+    bytes += size;
+    items.append(item);
+    return true;
+}
+
 QJsonObject McpToolSpec::definition() const {
     auto inputs = properties;
     auto needed = required;
     if (!global) {
-        inputs["documentId"] =
-            QJsonObject{{"type", "string"}, {"description", "ID returned by list_documents"}};
+        inputs["documentId"] = type("string", "ID returned by list_documents");
         needed.append("documentId");
     }
     if (mutation) {
-        inputs["expectedRevision"] =
-            QJsonObject{{"type", "string"}, {"description", "Revision from the most recent get_document"}};
+        inputs["expectedRevision"] = type("string", "Revision from the most recent get_document");
         needed.append("expectedRevision");
     }
     // The tools act on MolForma's own workspace and local files only.
@@ -90,6 +100,7 @@ QJsonObject McpToolSpec::definition() const {
         tool["_meta"] = meta;
     return tool;
 }
+
 McpToolSpec resultsTool() {
     return {
         .name = "get_results",
@@ -115,15 +126,11 @@ McpToolSpec resultsTool() {
             "and significant marks imaginary frequencies below -10 cm-1 (smaller ones are often numerical "
             "noise).",
         .properties =
-            {{"section",
-              QJsonObject{{"type", "string"},
-                          {"enum", QJsonArray{"summary", "frames", "energies", "orbitals", "modes",
-                                              "excitations", "steps", "mode_displacements", "spectrum",
-                                              "spectrum_peaks", "energy_profile", "bond_indices", "log"}}}},
+            {{"section", choice({"summary", "frames", "energies", "orbitals", "modes", "excitations", "steps",
+                                 "mode_displacements", "spectrum", "spectrum_peaks", "energy_profile",
+                                 "bond_indices", "log"})},
              {"parameters",
-              QJsonObject{
-                  {"type", "object"},
-                  {"description",
+              type("object",
                    "Spectrum parameters: kind nmr/raman/epr/ecd/ord/ir/uv and width (FWHM), optional "
                    "minimum/maximum. ir is over cm-1 and uv (oscillator strengths, Gaussian) over eV. NMR "
                    "needs nucleus 1H/13C and reference_ppm, optional weights keyed by 1-based atom number; "
@@ -132,63 +139,105 @@ McpToolSpec resultsTool() {
                    "j_hz). "
                    "A .molforma-result.json file supplies saved NMR defaults when parameters are omitted; "
                    "explicit parameters override them, and nucleus selects its saved reference. "
-                   "EPR needs microwave_ghz, nuclei [{atom,isotope}], optional derivative."}}},
+                   "EPR needs microwave_ghz, nuclei [{atom,isotope}], optional derivative.")},
              {"profile",
-              QJsonObject{{"type", "object"},
-                          {"description",
-                           "For energy_profile: molforma-energy-profile v1 specification; records, "
-                           "stages, metric, unit, temperature, standard_state, reference. Optional "
-                           "corrections of NWChem's thermochemistry: frequency_scale (0.5-1.5, default 1), "
-                           "entropy_model rrho/grimme/truhlar with entropy_cutoff (cm-1, default 100), "
-                           "standard_state_correction none/1M (1 mol/L). With metric G the stages hold "
-                           "boltzmann_factor and rate_constant (Eyring, s-1) against the reference."}}},
+              type("object", "For energy_profile: molforma-energy-profile v1 specification; records, "
+                             "stages, metric, unit, temperature, standard_state, reference. Optional "
+                             "corrections of NWChem's thermochemistry: frequency_scale (0.5-1.5, default 1), "
+                             "entropy_model rrho/grimme/truhlar with entropy_cutoff (cm-1, default 100), "
+                             "standard_state_correction none/1M (1 mol/L). With metric G the stages hold "
+                             "boltzmann_factor and rate_constant (Eyring, s-1) against the reference.")},
              {"offset", integer(0, 10000000)},
              {"limit", integer(1, 65536)},
              {"index", integer(0, 1000000)}},
+        .output = QJsonObject{{"type", "object"}, {"minProperties", 1}},
         .meta = {{"anthropic/maxResultSizeChars", McpLargeResultChars}},
     };
 }
+
+McpToolSpec resultsActionTool(bool gui, const QJsonObject &output) {
+    QJsonObject props{
+        {"action", gui ? choice({"open_file", "open_directory", "reload", "cancel", "select_frame",
+                                 "select_mode", "select_orbital", "play_mode", "play_frames", "stop",
+                                 "save_xyz", "apply_structure", "combine_cubes"})
+                       : choice({"open_file", "open_directory", "reload", "cancel", "combine_cubes"})},
+        {"path", type("string")},
+        {"terms", cubeTermsSchema()},
+        {"overwrite", type("boolean")}};
+    if (gui) {
+        props["index"] = integer(0, 1000000);
+        props["amplitude"] = number(.01, 2);
+    }
+    return {
+        .name = "results_action",
+        .title = gui ? "Control result viewer" : "Load results",
+        .description =
+            gui ? "Open/cancel/reload results; select frame/mode/orbital; play/stop vibration or trajectory; "
+                  "export current geometry; combine_cubes writes the sum of CUBE files times their factors "
+                  "(terms; a difference density) to path and shows it (overwrite replaces an existing file). "
+                  "indices are zero-based. These change only the viewer, except apply_structure: it "
+                  "proposes the displayed geometry (same atoms in the same order, fixed atoms unmoved) as a "
+                  "candidate for the document; confirm it with history. See get_results for load errors and "
+                  "status."
+                : "Open a result file or calculation directory, reload it, or cancel loading. combine_cubes "
+                  "writes the sum of CUBE files times their factors (terms; a difference density) to path "
+                  "and "
+                  "loads it (overwrite replaces an existing file). Loading runs in a cancellable process and "
+                  "never changes the document; follow the task or poll get_app_state.",
+        .properties = props,
+        .required = {"action"},
+        .mutation = true,
+        .output = output,
+    };
+}
+
 McpToolSpec calculationTool(const QString &description, const QJsonObject &output, bool confirm) {
     return {
         .name = "calculation",
         .title = "Run NWChem",
         .description = description,
         .properties =
-            {{"action",
-              QJsonObject{{"type", "string"},
-                          {"enum", QJsonArray{"start", "stop", "save_bundle", "enqueue", "queue_resume",
-                                              "queue_pause", "queue_cancel", "queue_move", "queue_policy"}}}},
-             {"id", QJsonObject{{"type", "string"}}},
+            {{"action", choice({"start", "stop", "save_bundle", "enqueue", "queue_resume", "queue_pause",
+                                "queue_cancel", "queue_move", "queue_policy"})},
+             {"id", type("string")},
              {"position", integer(0, 999)},
-             {"stopOnFailure", QJsonObject{{"type", "boolean"}}},
+             {"stopOnFailure", type("boolean")},
              {"chainFrom",
-              QJsonObject{{"type", "string"},
-                          {"description",
-                           "enqueue: the queue ID of an earlier entry whose structure this calculation "
-                           "takes when that entry has finished (its bundle is saved then)."}}},
+              type("string", "enqueue: the queue ID of an earlier entry whose structure this calculation "
+                             "takes when that entry has finished (its bundle is saved then).")},
              {"chainStructure",
-              QJsonObject{{"type", "string"},
-                          {"enum", QJsonArray{"final", "highest", "irc_forward", "irc_backward"}},
-                          {"description",
-                           "Which structure of chainFrom: final, the highest point of a scan/IRC/NEB "
-                           "path (NEB ends excluded), or the last point of an IRC direction."}}},
+              choice({"final", "highest", "irc_forward", "irc_backward"},
+                     "Which structure of chainFrom: final, the highest point of a scan/IRC/NEB "
+                     "path (NEB ends excluded), or the last point of an IRC direction.")},
              {"chainSteps",
-              QJsonObject{
-                  {"type", "array"},
-                  {"items", QJsonObject{{"type", "string"}, {"enum", QJsonArray{"saddle", "irc", "ends"}}}},
-                  {"uniqueItems", true},
-                  {"description", "enqueue with chainFrom: register a reaction-path chain instead of the "
-                                  "current task: saddle (TS search + frequencies), irc (both directions), "
-                                  "ends (optimize both IRC ends), each with the current method and basis."}}},
+              QJsonObject{{"type", "array"},
+                          {"items", choice({"saddle", "irc", "ends"})},
+                          {"uniqueItems", true},
+                          {"description",
+                           "enqueue with chainFrom: register a reaction-path chain instead of the "
+                           "current task: saddle (TS search + frequencies), irc (both directions), "
+                           "ends (optimize both IRC ends), each with the current method and basis."}}},
              {"endFrequencies",
-              QJsonObject{{"type", "boolean"},
-                          {"description", "chainSteps ends: also compute frequencies (default true)."}}}},
+              type("boolean", "chainSteps ends: also compute frequencies (default true).")}},
         .required = {"action"},
         .mutation = true,
         .output = output,
         .meta = confirm ? QJsonObject{{"anthropic/requiresUserInteraction", true}} : QJsonObject{},
     };
 }
+
+ChainArgs parseChainArgs(const QJsonObject &args) {
+    ChainArgs parsed;
+    parsed.from = args["chainFrom"].toString();
+    parsed.structure = args["chainStructure"].toString("final");
+    for (const auto &step : args["chainSteps"].toArray())
+        parsed.steps << step.toString();
+    if (parsed.steps.isEmpty())
+        parsed.steps << "current";
+    parsed.endFrequencies = args["endFrequencies"].toBool(true);
+    return parsed;
+}
+
 bool calculationQueueAction(NwchemQueue &queue, const QJsonObject &args) {
     const auto action = args["action"].toString();
     if (action == "queue_resume")
@@ -209,6 +258,7 @@ bool calculationQueueAction(NwchemQueue &queue, const QJsonObject &args) {
         return false;
     return true;
 }
+
 QJsonObject calculationJson(const NwchemRun &run, const QString &savedBundle, const NwchemQueue *queue) {
     QJsonObject result{{"active", run.active()},     {"state", runStateKey(run.state())},
                        {"message", run.message()},   {"directory", run.plan().directory},
@@ -242,6 +292,7 @@ QJsonObject calculationJson(const NwchemRun &run, const QString &savedBundle, co
     }
     return result;
 }
+
 QJsonObject cubeTermsSchema() {
     return {{"type", "array"},
             {"minItems", 2},
@@ -251,12 +302,13 @@ QJsonObject cubeTermsSchema() {
              "factors, summed into the CUBE named by path. A difference density rho(AB) - rho(A) - rho(B) "
              "is [{path: AB, factor: 1}, {path: A, factor: -1}, {path: B, factor: -1}]; the atoms written "
              "are those of the first file."},
-            {"items", QJsonObject{{"type", "object"},
-                                  {"properties", QJsonObject{{"path", QJsonObject{{"type", "string"}}},
-                                                             {"factor", QJsonObject{{"type", "number"}}}}},
-                                  {"required", QJsonArray{"path", "factor"}},
-                                  {"additionalProperties", false}}}};
+            {"items",
+             QJsonObject{{"type", "object"},
+                         {"properties", QJsonObject{{"path", type("string")}, {"factor", type("number")}}},
+                         {"required", QJsonArray{"path", "factor"}},
+                         {"additionalProperties", false}}}};
 }
+
 QVector<CubeTerm> cubeTerms(const QJsonValue &value) {
     const auto list = value.toArray();
     if (list.size() < 2 || list.size() > 16)
@@ -264,12 +316,14 @@ QVector<CubeTerm> cubeTerms(const QJsonValue &value) {
     QVector<CubeTerm> terms;
     for (const auto &item : list) {
         const auto term = item.toObject();
-        if (term["path"].toString().isEmpty() || !term["factor"].isDouble())
-            fail("Each term needs a path and a numeric factor.");
-        terms.append({term["path"].toString(), term["factor"].toDouble(), 0});
+        const double factor = term["factor"].toDouble();
+        if (term["path"].toString().isEmpty() || !term["factor"].isDouble() || !std::isfinite(factor))
+            fail("Each term needs a path and a finite numeric factor.");
+        terms.append({term["path"].toString(), factor, 0});
     }
     return terms;
 }
+
 QJsonObject resultsJson(const ResultData &r, const QJsonObject &args, QJsonObject out) {
     if (args["section"] == "energy_profile")
         return evaluateEnergyProfile(args["profile"].toObject());
@@ -302,7 +356,8 @@ QJsonObject resultsJson(const ResultData &r, const QJsonObject &args, QJsonObjec
     }
     out["properties"] = properties;
     const auto section = args["section"].toString("summary");
-    int offset = args["offset"].toInt(), limit = std::min(args["limit"].toInt(100), 1000);
+    const int offset = std::max(0, args["offset"].toInt());
+    const int limit = std::clamp(args["limit"].toInt(100), 1, 1000);
     QJsonArray rows;
     qsizetype bytes = 0;
     if (section == "spectrum" || section == "spectrum_peaks") {
@@ -313,31 +368,44 @@ QJsonObject resultsJson(const ResultData &r, const QJsonObject &args, QJsonObjec
         out["yUnit"] = spectrum.yUnit;
         out["reversed"] = spectrum.reversed;
         const int count = section == "spectrum" ? spectrum.curve.size() : spectrum.peaks.size();
-        for (int i = std::max(0, offset); i < std::min(count, offset + limit); ++i)
-            rows.append(section == "spectrum"
-                            ? QJsonValue(QJsonArray{spectrum.curve[i].x(), spectrum.curve[i].y()})
-                            : spectrum.peaks[i]);
+        for (int i = offset; i < std::min(count, offset + limit); ++i) {
+            const QJsonValue entry =
+                section == "spectrum" ? QJsonValue(QJsonArray{spectrum.curve[i].x(), spectrum.curve[i].y()})
+                                      : QJsonValue(spectrum.peaks[i]);
+            if (!appendPageValue(rows, entry, bytes))
+                break;
+        }
         out["total"] = count;
-        out["offset"] = std::max(0, offset);
-        out["nextOffset"] = std::max(0, offset) + rows.size();
+        out["offset"] = offset;
+        out["nextOffset"] = offset + rows.size();
     } else if (section == "mode_displacements") {
-        int i = index(args["index"].toInt(-1), r.modes.size());
+        const int i = index(args["index"].toInt(-1), r.modes.size());
+        const auto &disp = r.modes[i].displacement;
+        const int modeLimit = std::clamp(args["limit"].toInt(1000), 1, 1000);
         out["frequency"] = r.modes[i].frequency;
         out["geometry"] = r.vibrationGeometry.xyz();
-        for (const auto &v : r.modes[i].displacement)
-            rows.append(vectorToJson(v));
+        for (int k = offset; k < std::min(int(disp.size()), offset + modeLimit); ++k)
+            if (!appendPageValue(rows, vectorToJson(disp[k]), bytes))
+                break;
+        out["total"] = int(disp.size());
+        out["offset"] = offset;
+        out["nextOffset"] = offset + rows.size();
     } else if (section == "log") {
-        out["text"] = r.log.mid(offset, args["limit"].toInt(4096));
+        const int logLimit = std::clamp(args["limit"].toInt(4096), 1, int(McpPageBytes));
+        const QString slice = r.log.mid(offset, logLimit);
+        out["text"] = slice;
         out["total"] = r.log.size();
+        out["offset"] = offset;
+        out["nextOffset"] = std::min(int(r.log.size()), offset + int(slice.size()));
     } else {
-        int count = section == "frames"         ? r.frames.size()
-                    : section == "energies"     ? r.energies.size()
-                    : section == "orbitals"     ? r.orbitals.size()
-                    : section == "modes"        ? r.modes.size()
-                    : section == "excitations"  ? r.excitations.size()
-                    : section == "steps"        ? r.steps.size()
-                    : section == "bond_indices" ? bondIndices.size()
-                                                : 0;
+        const int count = section == "frames"         ? r.frames.size()
+                          : section == "energies"     ? r.energies.size()
+                          : section == "orbitals"     ? r.orbitals.size()
+                          : section == "modes"        ? r.modes.size()
+                          : section == "excitations"  ? r.excitations.size()
+                          : section == "steps"        ? r.steps.size()
+                          : section == "bond_indices" ? bondIndices.size()
+                                                      : 0;
         // Distances of atom pairs in the last structure, which a Mulliken analysis is of.
         const Document *molecule = r.frames.isEmpty() ? nullptr : &r.frames.last().molecule;
         for (int i = offset; i < std::min(count, offset + limit); ++i) {
@@ -426,6 +494,7 @@ QJsonObject resultsJson(const ResultData &r, const QJsonObject &args, QJsonObjec
         out["items"] = rows;
     return out;
 }
+
 QJsonArray runtimeResources() {
     const auto resource = [](const QString &uri, const QString &name, const QString &title,
                              const QString &description, const QString &mimeType) {
@@ -447,6 +516,7 @@ QJsonArray runtimeResources() {
             resource("molforma://results/log", "results-log", "Result log", "End of the loaded result's log.",
                      "text/plain")};
 }
+
 std::optional<QJsonObject> runtimeResource(const QString &uri, const QJsonObject &state,
                                            const ResultData &result, const ExecutionPlan &run) {
     QString text, mimeType = "text/plain";
@@ -455,12 +525,13 @@ std::optional<QJsonObject> runtimeResource(const QString &uri, const QJsonObject
         mimeType = "application/json";
     } else if (uri == "molforma://calculation/output" || uri == "molforma://calculation/stderr") {
         const auto file = QString(uri.endsWith("stderr") ? JobFile::errors : JobFile::output);
+        const auto path = run.directory.isEmpty() ? QString() : jobFile(run.directory, file);
         if (run.directory.isEmpty())
             text = "No calculation has been started in this MolForma process.";
-        else if (!QFile::exists(QDir(run.directory).filePath(file)))
+        else if (!QFile::exists(path))
             text = file + " has not been written yet: " + run.directory;
         else
-            text = fileTail(QDir(run.directory).filePath(file));
+            text = fileTail(path);
     } else if (uri == "molforma://results/summary") {
         text = json(resultsJson(result, {{"section", "summary"}}, state["results"].toObject()));
         mimeType = "application/json";

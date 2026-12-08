@@ -1714,6 +1714,134 @@ class McpTest : public QObject {
         QCOMPARE(headless.exitCode(), 0);
 #endif
     }
+    void phase3McpGuiHardening() {
+        QTemporaryDir jobs;
+        QVERIFY(jobs.isValid());
+        MainWindow w;
+        Document water;
+        placeTemplate(water, findTemplate("skeleton:water"), Vec::Zero());
+        w.loadDocument(water);
+        w.show();
+        {
+            McpGui gui(w);
+            McpServer s(gui.editor());
+
+            // 1. Destroyed opaque handle returns "destroyed" error via tombstone registry.
+            auto *tempBtn = new QPushButton("Temp", &w);
+            tempBtn->setObjectName("tempDestroyBtn");
+            tempBtn->show();
+            const auto foundTemp =
+                data(call(s, "get_ui", scoped(s, {{"query", "tempDestroyBtn"}})))["items"].toArray();
+            QCOMPARE(foundTemp.size(), 1);
+            const QString tempHandle = foundTemp[0].toObject()["target"].toString();
+            delete tempBtn;
+            QCoreApplication::processEvents();
+            const auto afterDelete = call(s, "get_ui_item", scoped(s, {{"target", tempHandle}}));
+            QVERIFY(failed(afterDelete));
+            QVERIFY2(text(afterDelete).contains("destroyed"), qPrintable(text(afterDelete)));
+
+            // 2. get_ui_item slices long text within McpPageBytes and sets accurate
+            // nextOffset/textNextOffset.
+            auto *bigEdit = new QPlainTextEdit(&w);
+            bigEdit->setObjectName("bigTextControl");
+            bigEdit->setPlainText(QString(60000, QLatin1Char('Z')));
+            bigEdit->show();
+            const auto textPage =
+                data(call(s, "get_ui_item",
+                          scoped(s, {{"target", "bigTextControl"}, {"offset", 0}, {"limit", 60000}})));
+            QVERIFY(textPage["text"].toString().toUtf8().size() <= McpPageBytes);
+            QCOMPARE(textPage["textLength"].toInt(), 60000);
+            QCOMPARE(textPage["nextOffset"].toInt(), textPage["textNextOffset"].toInt());
+            QVERIFY(textPage["nextOffset"].toInt() > 0 && textPage["nextOffset"].toInt() < 60000);
+            delete bigEdit;
+
+            // 3. mcpProtected dialogs are completely hidden from get_ui, get_ui_item and capture_screenshot,
+            //    refused with protected reason on ui_activate, and unwound cleanly by closeActiveModals().
+            QMessageBox box(QMessageBox::Warning, "Protected", "User only",
+                            QMessageBox::Yes | QMessageBox::No, &w);
+            box.setProperty("mcpProtected", true);
+            box.button(QMessageBox::Yes)->setObjectName("secretProtectedBtn");
+            bool checkedModal = false;
+            QTimer::singleShot(30, &w, [&] {
+                const auto ui = data(
+                    call(s, "get_ui", scoped(s, {{"query", "secretProtectedBtn"}, {"includeHidden", true}})));
+                QCOMPARE(ui["items"].toArray().size(), 0);
+                QVERIFY(ui["activeModal"].toString().isEmpty());
+                const auto itemResp = call(s, "get_ui_item", scoped(s, {{"target", "secretProtectedBtn"}}));
+                QVERIFY(failed(itemResp));
+                QVERIFY2(text(itemResp).contains("Unknown UI target"), qPrintable(text(itemResp)));
+                const auto shotResp =
+                    call(s, "capture_screenshot", scoped(s, {{"target", "secretProtectedBtn"}}));
+                QVERIFY(failed(shotResp));
+                const auto actResp = change(s, "ui_activate", {{"target", "secretProtectedBtn"}});
+                QVERIFY(failed(actResp));
+                QVERIFY2(text(actResp).contains("cannot operate"), qPrintable(text(actResp)));
+                checkedModal = true;
+                gui.closeActiveModals();
+            });
+            box.exec();
+            QVERIFY(checkedModal);
+        }
+
+        // 4. Task generation correlation: a completed calculation task neither reverts to working nor
+        //    cancels a newer running calculation.
+        {
+            McpPolicy allowExec;
+            allowExec.allowExecutionSettings = true;
+            McpGui gui2(w, allowExec);
+            McpServer s2(gui2.editor(), allowExec);
+            const QString fake = QCoreApplication::applicationDirPath() + "/fake_nwchem" EXE;
+            QVERIFY(!failed(
+                change(s2, "set_execution",
+                       {{"settings",
+                         QJsonObject{{"mode", "direct"}, {"executable", fake}, {"job_root", jobs.path()}}},
+                        {"preview", false}})));
+            const auto caps = clientCapabilities(false, true);
+            const auto t1 = s2.receive(capable(
+                "tools/call",
+                {{"name", "calculation"}, {"arguments", scoped(s2, {{"action", "start"}}, true)}},
+                caps))["result"]
+                                .toObject();
+            const QString t1Id = t1["taskId"].toString();
+            QTRY_COMPARE_WITH_TIMEOUT(s2.receive(capable("tasks/get", {{"taskId", t1Id}}, caps))["result"]
+                                          .toObject()["status"]
+                                          .toString(),
+                                      QString("completed"), 10000);
+            // Start a second slow calculation while t1 is already completed.
+            QVERIFY(!failed(
+                change(s2, "set_execution",
+                       {{"settings",
+                         QJsonObject{{"environment", QJsonArray{QJsonObject{{"enabled", true},
+                                                                            {"name", "MOLFORMA_FAKE_MODE"},
+                                                                            {"value", "slow"}}}}}},
+                        {"preview", false}})));
+            const auto t2 = s2.receive(capable(
+                "tools/call",
+                {{"name", "calculation"}, {"arguments", scoped(s2, {{"action", "start"}}, true)}},
+                caps))["result"]
+                                .toObject();
+            const QString t2Id = t2["taskId"].toString();
+            QTRY_VERIFY(w.runSession().run().active());
+            // t1 must remain completed and cancelling t1 must NOT cancel t2!
+            QCOMPARE(s2.receive(capable("tasks/get", {{"taskId", t1Id}}, caps))["result"]
+                         .toObject()["status"]
+                         .toString(),
+                     QString("completed"));
+            s2.receive(capable("tasks/cancel", {{"taskId", t1Id}}, caps));
+            QTest::qWait(50);
+            QVERIFY(w.runSession().run().active());
+            QCOMPARE(s2.receive(capable("tasks/get", {{"taskId", t2Id}}, caps))["result"]
+                         .toObject()["status"]
+                         .toString(),
+                     QString("working"));
+            // Cancelling t2 stops the slow calculation cleanly.
+            s2.receive(capable("tasks/cancel", {{"taskId", t2Id}}, caps));
+            QTRY_COMPARE_WITH_TIMEOUT(s2.receive(capable("tasks/get", {{"taskId", t2Id}}, caps))["result"]
+                                          .toObject()["status"]
+                                          .toString(),
+                                      QString("cancelled"), 10000);
+        }
+    }
 };
 int main(int argc, char **argv) {
     if (const int code = resultWorkerMain(argc, argv); code >= 0)

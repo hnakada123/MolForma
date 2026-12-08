@@ -4,8 +4,11 @@
 #include "mcp/policy.h"
 #include "mcp/tools.h"
 #include <QDateTime>
+#include <QElapsedTimer>
+#include <QHash>
 #include <QMap>
 #include <QObject>
+#include <QSet>
 #include <functional>
 #include <optional>
 
@@ -63,20 +66,24 @@ class McpServer : public QObject {
     EditorSession session;
     enum class LegacyState { None, Initializing, Ready };
     LegacyState legacy = LegacyState::None;
-    // Per-request input of the request being dispatched (multi round-trip requests).
+    // Per-request input of the request being dispatched (multi round-trip requests),
+    // restored automatically via QScopedValueRollback for reentrancy safety.
     struct Request {
         bool modern = false;
         QJsonObject capabilities, inputResponses;
         QString requestState;
     } incoming;
     struct Task {
-        QString work, state;
+        QString tool, work, state;
         QDateTime created, updated;
         bool cancelRequested = false;
+        bool active = true;
+        std::optional<QJsonObject> terminalResult;
     };
     QMap<QString, Task> tasks;
     QStringList taskOrder;
     QByteArray stateKey = newId().toLatin1();
+    QElapsedTimer clock;
     bool elicitation() const;
     QString sealState(const QJsonObject &state) const;
     std::optional<QJsonObject> openState() const;
@@ -91,12 +98,32 @@ class McpServer : public QObject {
         McpToolSpec spec;
         std::function<QJsonObject(const QJsonObject &args)> call;
     };
+    struct CachedSchema {
+        QJsonObject input;
+        QJsonObject output;
+    };
     QVector<Tool> builtIn;
+    QHash<QString, int> builtInIndex;
+    QJsonArray cachedTools;
+    QSet<QString> cachedToolNames;
+    QSet<QString> cachedAdditionalNames;
+    QHash<QString, CachedSchema> cachedSchemas;
+    void addTool(McpToolSpec spec, std::function<QJsonObject(const QJsonObject &args)> call);
+    void addEditTool(McpToolSpec spec, std::function<void(Document &, const QJsonObject &)> operation);
+    void addLoadTool(McpToolSpec spec, std::function<QStringList(Document &, const QJsonObject &)> operation);
     void registerTools();
+    void registerStructureTools();
+    void registerIoTools();
+    void registerNwchemTools();
+    void buildToolCache();
     QJsonObject saveFile(const QJsonObject &args);
     QString baseDirectory() const;
-    QJsonArray toolList() const;
-    QSet<QString> toolNames() const;
+    const QJsonArray &toolList() const {
+        return cachedTools;
+    }
+    const QSet<QString> &toolNames() const {
+        return cachedToolNames;
+    }
     QJsonArray resourceList() const;
     QJsonObject callTool(const QString &name, const QJsonObject &args);
 };

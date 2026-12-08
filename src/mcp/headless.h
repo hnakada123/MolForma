@@ -22,6 +22,11 @@ class McpHeadless : public QObject {
     void attach(const McpServer &owner);
 
   private:
+    struct FinishedWork {
+        QString state; // "done", "failed", "cancelled"
+        QJsonObject result;
+        QString error;
+    };
     McpPolicy policy;
     const McpServer *server = nullptr;
     RunSession session;
@@ -34,7 +39,7 @@ class McpHeadless : public QObject {
     ResultData data;
     ResultLoader loader;
     QString loadMessage, loadAction, runWork, loadWork;
-    QMap<QString, QJsonObject> finished;
+    QMap<QString, FinishedWork> finished;
     QStringList finishedOrder;
     quint64 nextWork = 0;
     QJsonArray tools() const;
@@ -42,7 +47,8 @@ class McpHeadless : public QObject {
     QJsonObject state() const;
     void load(const QString &path, const QString &action);
     void cancelLoad(const QString &message);
-    void finish(const QString &work, const QString &tool, const QString &action, const QString &section);
+    void finish(const QString &work, const QString &tool, const QString &action, const QString &section,
+                const QString &outcome = "done", const QString &error = {});
     std::optional<QJsonObject> task(const QString &work) const;
     bool cancel(const QString &work);
 };

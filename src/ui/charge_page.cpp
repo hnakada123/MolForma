@@ -4,6 +4,7 @@
 #include "foundation/files.h"
 #include "foundation/i18n.h"
 #include "nwchem/nwchem.h"
+#include "nwchem/nwchem_config.h"
 #include "ui/chrome_layouts.h"
 #include "ui/settings_widgets.h"
 #include "ui/theme.h"
@@ -187,10 +188,9 @@ void ChargePage::refresh() {
     pointList->setVisible(index > 0);
     pointEmpty->setVisible(index == 0);
     chargeState->setText(tr("%1 · 多重度 %2").arg(d.charge()).arg(d.multiplicity()));
-    pointChargeState->setText(nwchemSettings(d)["include_point_charges"].toBool()
-                                  ? tr("NWChem入力に含める")
-                                  : tr("NWChem入力に含めない"));
-    widget()->setEnabled(!editorContext.hasCandidate() && !editorContext.chemistryRunning());
+    pointChargeState->setText(nwchemConfig(d).includePointCharges ? tr("NWChem入力に含める")
+                                                                  : tr("NWChem入力に含めない"));
+    widget()->setEnabled(editorContext.editable());
     if (auto *apply = findChild<QPushButton *>("applyMoleculeFormalCharge"))
         apply->setText(d.hasCenters()
                            ? tr("酸化数と形式電荷の合計（%1）を全電荷に適用").arg(d.expectedCharge())

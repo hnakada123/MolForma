@@ -353,4 +353,41 @@ void ElidedLabel::paintEvent(QPaintEvent *) {
     const auto shown = fontMetrics().elidedText(text(), Qt::ElideRight, contentsRect().width());
     p.drawText(contentsRect(), int(alignment()) | Qt::TextSingleLine, shown);
 }
+QLabel *captionLabel(const QString &text, const QString &objectName) {
+    auto *l = new QLabel(text);
+    l->setProperty("caption", true);
+    if (!objectName.isEmpty())
+        l->setObjectName(objectName);
+    return l;
+}
+QLabel *mutedLabel(const QString &text, const QString &objectName, bool wrap) {
+    auto *l = new QLabel(text);
+    l->setProperty("muted", true);
+    l->setWordWrap(wrap);
+    if (!objectName.isEmpty())
+        l->setObjectName(objectName);
+    return l;
+}
+QWidget *expandingGap() {
+    auto *w = new QWidget;
+    w->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    return w;
+}
+void syncComboWithFallback(QComboBox *combo, int knownCount, const QString &value) {
+    while (combo->count() > knownCount)
+        combo->removeItem(combo->count() - 1);
+    int i = combo->findData(value);
+    if (i < 0) {
+        combo->addItem(tr("未対応: %1").arg(value), value);
+        i = combo->count() - 1;
+    }
+    combo->setCurrentIndex(i);
+}
+ElidedLabel *elidedNote(const QString &text, const QString &objectName) {
+    auto *l = new ElidedLabel(text);
+    l->setProperty("muted", true);
+    if (!objectName.isEmpty())
+        l->setObjectName(objectName);
+    return l;
+}
 } // namespace mf

@@ -336,6 +336,17 @@ ConformerSpectrumDialog::ConformerSpectrumDialog(UiServices &uiServices, QWidget
     layout->addWidget(message);
     chart = new ChartView;
     chart->setObjectName("conformerSpectrumChart");
+    chart->setExport([this] {
+        uiContext.safe([this] {
+            if (spectrum.curve.isEmpty())
+                fail(message->text());
+            const auto path = askFigurePath(this, tr("スペクトルを書き出す"), "spectrum");
+            if (!path.isEmpty()) {
+                uiContext.checkMcpPath(path);
+                saveFigure(chart, path);
+            }
+        });
+    });
     layout->addWidget(chart, 1);
     auto *buttons = new QHBoxLayout;
     layout->addLayout(buttons);
@@ -402,7 +413,7 @@ QJsonObject ConformerSpectrumDialog::parameters() const {
     if (p["kind"] == "nmr") {
         p["nucleus"] = nucleus->currentData().toString();
         bool ok = false;
-        const double shielding = reference->text().toDouble(&ok);
+        const double shielding = reference->text().replace(QChar(0x2212), QChar('-')).toDouble(&ok);
         if (!reference->text().trimmed().isEmpty())
             p["reference_ppm"] = ok ? QJsonValue(shielding) : QJsonValue();
     }

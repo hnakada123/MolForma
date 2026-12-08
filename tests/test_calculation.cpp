@@ -775,6 +775,17 @@ class CalculationTest : public QObject {
         QCoreApplication::processEvents();
         QVERIFY(w.grab().save(path + "/calculation.png"));
     }
+    void phase3DecomposedCalculationPanel() {
+        MainWindow w;
+        w.loadDocument(water());
+        w.show();
+        // Verify decomposed presets, details view and showSetting navigation keep working end-to-end.
+        w.showSetting(SettingTarget::Calculation, "basis", "basis");
+        QCOMPARE(w.currentPanelIndex(), 1);
+        QVERIFY(w.findChild<QWidget *>("nwchem_basis") != nullptr);
+        QVERIFY(w.findChild<QWidget *>("nwchem_method") != nullptr);
+        QVERIFY(w.findChild<QWidget *>("nwchem_task") != nullptr);
+    }
 };
 int main(int argc, char **argv) {
     if (const int code = resultWorkerMain(argc, argv); code >= 0)

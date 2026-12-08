@@ -9,46 +9,30 @@
 #include "nwchem/run_session.h"
 #include "ui/editor_context.h"
 #include "ui/molecule_view.h"
-#include <QHash>
 #include <QMainWindow>
 #include <QScopedValueRollback>
+#include <QSet>
 #include <QSettings>
 #include <QUndoStack>
 #include <functional>
 #include <optional>
-class QComboBox;
-class QLineEdit;
-class QListWidget;
-class QTabWidget;
+class QAction;
 class QLabel;
-class QCheckBox;
-class QDoubleSpinBox;
-class QSpinBox;
-class QFormLayout;
-class QPushButton;
-class QTableWidget;
 class QMenu;
-class QTimer;
-class QButtonGroup;
-class QSplitter;
-class QStackedWidget;
-class QToolButton;
-class QActionGroup;
-class QFrame;
-class QVBoxLayout;
+class QTabWidget;
 namespace mf {
-class MoleculePanel;
-class CandidateControls;
-class HeaderBar;
-class SettingsCard;
-class ViewControls;
-class CoordinatesPanel;
 class CalculationPanel;
-class ExecutionPanel;
-class InputPreviewPanel;
-class ResultsPanel;
-class HistoryPanel;
+class CandidateControls;
 class ConformerSetDialog;
+class CoordinatesPanel;
+class ExecutionPanel;
+class HistoryPanel;
+class InputPreviewPanel;
+class MoleculePanel;
+class ProjectController;
+class ResultsPanel;
+class WorkspaceHeader;
+
 class MainWindow : public QMainWindow,
                    public EditorContext,
                    public UiServices,
@@ -208,6 +192,7 @@ class MainWindow : public QMainWindow,
     void xtbDialog();
   signals:
     void panelChanged();
+    void chemistryError(const QString &error);
 
   protected:
     void changeEvent(QEvent *) override;
@@ -226,7 +211,6 @@ class MainWindow : public QMainWindow,
     // without asking (mcp/execution_trust.h): the window tells it of every change of the document and
     // of what the user confirmed before a run.
     ExecutionTrust executionTrust;
-    QMenu *recentMenu = nullptr;
     QUndoStack &undo = session.history();
     QSettings settings;
     DocumentStorage storage;
@@ -244,53 +228,32 @@ class MainWindow : public QMainWindow,
     ResultsPanel *results = nullptr;
     HistoryPanel *calculationHistory = nullptr;
     QTabWidget *workspaceTabs = nullptr;
-    HeaderBar *header = nullptr;
-    QWidget *workflowSteps = nullptr;
-    QButtonGroup *stepGroup = nullptr;
-    QToolButton *documentButton = nullptr, *runButton = nullptr, *headerStop = nullptr, *runPill = nullptr;
+    WorkspaceHeader *workspaceHeader = nullptr;
+    ProjectController *projects = nullptr;
     QLabel *summary = nullptr;
     CandidateControls *candidateBar = nullptr;
-    QPushButton *undoButton = nullptr, *redoButton = nullptr;
     QAction *undoAction = nullptr, *redoAction = nullptr, *confirmAction = nullptr, *stopAction = nullptr,
             *runPanelAction = nullptr;
     bool stylingChrome = false;
     QSet<QWidget *> stalePanels;
     void buildUi();
-    void buildHeader();
     void buildMenus();
     // What the panels ask of the window by their signals (connected in buildUi).
-    // The header while a run is active: the elapsed time, and stop instead of run.
     void showRun(bool active, const QString &text, bool stoppable);
-    // "計算 → 実行状況とログ" follows the run panel.
     void setRunPanelShown(bool shown);
-    // The error color and tool tip of a panel's tab and of its step in the header.
     void setPanelDiagnostics(QWidget *panel, bool error, const QString &tip);
-    // Takes in what is being typed in the settings, before the input is exported.
     void commitPendingSettings();
     void applyChromeStyle();
-    void syncWorkflowSteps();
     void refresh();
     void refreshTitle();
     void refreshSummary();
     QList<QWidget *> workspacePanels() const;
     void refreshPanels();
     void announceHistory(const QString &verb, const QString &name, const Document &from, const Document &to);
-    void newDocument();
-    void open();
-    // Downloads a PDB entry by its ID from RCSB PDB into the cache folder and opens it.
-    void downloadPdb();
-    // "PubChemから取得…": a compound by its name or CID, as a new molecule.
-    void downloadPubchem();
-    bool save(bool as = false);
-    void exportFile();
     void chemistryReady(const ChemistryResult &result);
     void chemistryFailed(const ChemistryRequest &request, const QString &message, bool starting);
     void showManual();
     void showShortcuts();
-    void addRecent(const QString &path);
-    void refreshRecent();
-    void removeAutosave();
-    void openDropped(const QString &path);
     void preferences();
 };
 } // namespace mf

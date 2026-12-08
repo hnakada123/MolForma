@@ -2169,6 +2169,51 @@ class ResultsTest : public QObject, ResultFiles {
         QCoreApplication::processEvents();
         QVERIFY(w.grab().save(QDir(root).filePath("viewer-vibration.png")));
     }
+    void phase3ResultsViewsAndSpectroscopy() {
+        MainWindow w;
+        // 1. SpectroscopyView coalesces setResult() into a single refresh and handles "ir" cleanly.
+        SpectroscopyView spec(w);
+        ResultData data;
+        data.source = "synthetic.out";
+        data.frames.append(
+            ResultFrame{.molecule = Document::fromXyz("2\nH2\nH 0 0 0\nH 0 0 0.74\n"), .label = "frame 1"});
+        data.modes.append(ResultMode{
+            .frequency = 4160.0, .intensity = 12.5, .displacement = {Vec(0, 0, 1), Vec(0, 0, -1)}});
+        data.raman.append(ResultRaman{.ramanIndex = 1, .frequency = 4160.0, .activity = 25.0, .mode = 0});
+        const quint64 before = spec.refreshCount();
+        spec.setResult(data);
+        QCOMPARE(spec.refreshCount(), before + 1);
+        bool rejectedIr = false;
+        try {
+            spec.setParameters({{"kind", "ir"}, {"width", 20.0}});
+        } catch (const std::exception &) {
+            rejectedIr = true;
+        }
+        QVERIFY(rejectedIr);
+        spec.setParameters({{"kind", "raman"}, {"width", 20.0}});
+        QCOMPARE(spec.parameters()["kind"].toString(), QString("raman"));
+
+        // 2. PropertyGeometryView handles negative polarizability eigenvalues without NaN/crash.
+        PropertyGeometryView prop(w);
+        prop.resize(400, 300);
+        ResultData negPol = data;
+        negPol.polarizability = ResultPolarizability{
+            .isotropic = -1.0,
+            .anisotropy = 2.0,
+            .tensor = {-5.0, 0.0, 0.0, 0.0, -2.0, 0.0, 0.0, 0.0, 1.0},
+        };
+        prop.setResult(negPol);
+        QVERIFY(!prop.grab().isNull());
+
+        // 3. ResultExcitationsView handles zero-energy excitations without divide-by-zero.
+        ResultExcitationsView exc(w, [] { return QString(); });
+        exc.resize(400, 300);
+        ResultData zeroExc = data;
+        zeroExc.excitations.append(
+            ResultExcitation{.root = 1, .spin = {}, .symmetry = "A", .ev = 0.0, .oscillator = 0.5});
+        exc.setResult(zeroExc);
+        QVERIFY(!exc.grab().isNull());
+    }
 };
 int main(int argc, char **argv) {
     if (const int code = resultWorkerMain(argc, argv); code >= 0)

@@ -185,8 +185,10 @@ by responsibility, with paired headers and implementations in the same directory
   the path with frame, energy and place, and the reference energy) and its highest point with the ends
   counted or not; the result viewer's path table and `chainedDocumentFromResult` take the points of a
   path from it, not from `ResultData::properties` or from table cells.
-- `src/ui/`: `main_window.*` owns project lifecycle, editor context and the session's `RunSession`
-  (supervise/restore/end runs; `main.cpp` asks the window). Dialogs take capabilities and a parent,
+- `src/ui/`: `main_window.*` composes the workspace window, editor context and session `RunSession`
+  (supervise/restore/end runs; `main.cpp` asks the window), delegating header chrome/step pills to
+  `workspace_header.*` (`WorkspaceHeader`) and file open/save/export/recovery/recent-files to
+  `project_controller.*` (`ProjectController`). Dialogs take capabilities and a parent,
   never MainWindow: `preferences_dialog.*` ("環境設定", document execution settings via callback),
   `xtb_dialog.*` (`chooseXtbOptions` returns `XtbOptions` for the window to run), `help_dialogs.*`
   (manual/practice-file callback, shortcuts, `initManualResources`). Menu wrappers stay thin:
@@ -212,14 +214,14 @@ by responsibility, with paired headers and implementations in the same directory
   Widgets, including `figure_export.*`, use `UiServices::preference`/`setPreference` with
   `model/settings.h` keys, never their own `QSettings`. Panels pass `RendererChoice` (Preferences
   `view/renderer`) to each `MoleculeView` constructor. `translations.*` reads language before the window.
-  `molecule_panel.*` composes 3D tools/overlays, selection, coordinate layouts and tool options in
-  `molecule_properties.cpp` ("編集", "配位", "残基": element, bond, ligand and amino-acid fields).
+  `molecule_panel.*` composes 3D tools/overlays, selection, coordinate layouts and tool-option pages.
   Components take `EditorContext`/`UiServices`, never include panels (`cmake/CheckLayers.cmake`):
   `part_palette.*` (`PartPalette`) owns search/categories/elements and "マイ部品" (selection/file
   imports persisted in Preferences), emits `chosen`, `choiceChanged`, `refreshed`, `showRequested`,
   never places parts; `property_page.*` (`PropertyPage`) provides form cards, `UiServices::safe`
-  button rows and selection-dependent `selection_controls.*`; `transform_page.*`, `attributes_page.*`,
-  `charge_page.*` need only editor context/selection; `molecule_dialogs.*` returns choices for SMILES,
+  button rows and selection-dependent `selection_controls.*`; `edit_page.*`, `coordination_page.*`,
+  `residue_page.*`, `transform_page.*`, `attributes_page.*`, `charge_page.*` each inherit `PropertyPage`
+  and need only editor context/selection; `molecule_dialogs.*` returns choices for SMILES,
   reports/comparison, Z-matrix, point group, solvation shell and PDB diagnostics. The panel opens dialogs
   and edits through `EditorContext` (backed by the window's `EditorSession`). `candidate_controls.*`
   shares candidate UI; `structure_import.*` shares XYZ frame and PDB MODEL/ALTLOC choices.
@@ -230,9 +232,12 @@ by responsibility, with paired headers and implementations in the same directory
   `InputPreviewPanel::badgeChanged`, `settingsCommitRequested`; input preview gets calculation-section
   titles by callback). The molecule panel connects its table's `CoordinatesPanel::sortRequested`,
   `tableRequested`, `fitRequested` and reports when the table replaces 3D via `setViewHidden`.
-  `molecule_view.*` owns camera/input, Qt annotations and QPainter fallback; `vtk_molecule_renderer.*`
-  provides optional retained VTK/OpenGL rendering. Both use `molecule_style.h` for visibility,
-  sphere/bond/backbone sizes, background, bond/isosurface colors; keep drawing rules there.
+  `molecule_view.*` owns Qt widget interaction and coordinates the rendering subsystems:
+  `view_camera.*` (`ViewCamera`) owns orthographic projection, angles, trackball rotation and zoom;
+  `molecule_scene.*` (`MoleculeScene`) owns retained visibility, colors, topology/position fast paths
+  and non-destructive move-drag preview; `molecule_painter.*` owns QPainter fallback drawing and Qt
+  annotations; `vtk_molecule_renderer.*` provides optional retained VTK/OpenGL rendering. All share
+  `molecule_style.h` for visibility, sphere/bond/backbone sizes, background, bond/isosurface colors.
   Compute `MoleculeView::markerList` from document/camera, never cache handles from painting.
   `editor_chrome.*` owns `HeaderBar`, `ToolRailButton`, `OverlayHost`. Shared helpers use direct
   includes, no re-export headers: `theme.*` owns colors/styles (`QColor`, palette-derived colors,
@@ -242,23 +247,25 @@ by responsibility, with paired headers and implementations in the same directory
   `StatusCard`, `ElidedLabel`, link/log/copy buttons; `calculation_summary.*` owns
   `CalculationSummary`/`calculationBrief` (the sole NWChem-validation caller among these helpers);
   `view_controls.*` binds `ViewControls` to `MoleculeView`. `run_progress.*` owns run labels/colors
-  (`pillColors`, `pillRules`). `template_delegate.*` renders/caches palette thumbnails/tiles;
-  `periodic_table.*` supplies the element picker.
-  Numbered tabs: `coordinates_panel.*` supplies "1 分子"'s `CoordinateModel` over the displayed
-  document, below/in place of 3D (3D / 3D＋表 / 表); `calculation_panel.*` supplies "2 計算条件",
-  with each section's `nwchem_advanced.*` overrides under "詳細設定". Log-based NEB endpoints use
-  cancellable `ResultLoader` and check revision before applying. `execution_panel.*` supplies
-  "3 実行設定" and the below-tabs run panel (state, `run_progress.*`, log), opened by the header
-  run pill; `execution_form.*` is shared with Preferences. It displays the window's `RunSession`,
-  owns neither run nor queue, and calls it only after `ExecutionAccess` checks no candidate,
-  user-confirmed programs and MCP folders for MCP requests. `setting_navigation.h` maps owners to
-  tabs (`workspaceTab`): the window navigates; panels use numbers only in link labels.
-  `RunDiagnostic::owner` adapts old job diagnostics. `input_preview_panel.*` supplies read-only
-  "4 入力プレビュー" through the shared input generator/execution plan.
+  (`pillColors`, `pillRules`). `template_delegate.*` renders/caches palette thumbnails/tiles (invalidating
+  cache on palette/DPR changes); `periodic_table.*` supplies the element picker.
+  Numbered tabs: `coordinates_panel.*` composes "1 分子"'s table over `coordinate_model.*`
+  (`CoordinateModel`, `CoordinateDelegate`) and `coordinate_atom_dialog.*` (`askCoordinateAtom`), below/in
+  place of 3D (3D / 3D＋表 / 表); `calculation_panel.*` composes "2 計算条件" with `calculation_presets.*`,
+  `calculation_details_view.*`, `calculation_basis_dialog.*` and `calculation_neb_controller.*` (cancellable
+  `ResultLoader` with revision checks); `execution_panel.*` composes "3 実行設定" with `execution_form.*`
+  (shared with Preferences), `run_dock.*` (`RunDockPanel`), `queue_dialog.*` (`CalculationQueueDialog`)
+  and `chain_dialog.*` (`CalculationChainDialog`). It displays the window's `RunSession`, owns neither run
+  nor queue, and calls it only after `ExecutionAccess` checks no candidate, user-confirmed programs and MCP
+  folders for MCP requests. `setting_navigation.h` maps owners to tabs (`workspaceTab`): the window
+  navigates; panels use numbers only in link labels. `RunDiagnostic::owner` adapts old job diagnostics.
+  `input_preview_panel.*` composes read-only "4 入力プレビュー" with `input_editor.*` (`InputEditor`)
+  through the shared input generator/execution plan.
   `results_panel.*` composes the independent result viewer: files/jobs loaded by cancellable
-  `ResultLoader`, dataset/structure/mode/orbital selection and `results/result_presentation.*` playback,
-  3D view, exports and bound tabs (概要, 軌道, 振動, CUBE / 等値面, 元ファイル), each built by a named
-  function. Read-only `ResultData` tabs live in separate files, expose `setResult` and emit requests:
+  `ResultLoader`, dataset/structure/mode/orbital selection, `results/result_presentation.*` playback,
+  `result_export.*` (view/animation/XYZ/path exports), 3D view and bound tabs (`result_overview_view.*`,
+  `result_orbitals_view.*`, `result_vibrations_view.*`, `result_surface_view.*`, plus raw-file view).
+  Read-only `ResultData` tabs live in separate files, expose `setResult` and emit requests:
   `result_energies_view.*`, `result_optimization_view.*`, `result_excitations_view.*` (`orbitalRequested`,
   job MOLDEN file via callback), `result_path_view.*` (`frameRequested`, `saddleSearchRequested`,
   path from `results/result_path.*`), `result_properties_view.*` (`atomPairSelected`),
@@ -268,27 +275,35 @@ by responsibility, with paired headers and implementations in the same directory
   export helpers. UV/IR curves use `results/spectrum.*`; IR panel and UV view own axis limits/units.
   `figure_export.*` exports 3D pictures (`MoleculeView::renderImage`: scale/background, tiled VTK),
   animations (own GIF encoder, MP4 via PATH `ffmpeg`, PNG files) and charts (PNG/PDF, optional Qt SVG).
-  `history_panel.*` shows `HistoryModel`, logs, reuse and result navigation. `mcp_gui.*` exposes
-  GUI/execution/results through public editor/panel operations and snapshots; no MainWindow or sibling
-  friendship. Playback kind is explicit, independent of timer intervals.
+  `history_panel.*` composes `history_model.*` (`HistoryModel`), `history_files_view.*` and
+  `history_detail_view.*` for logs, reuse and result navigation. `mcp_gui.*` is the thin GUI MCP
+  composition adapter over `mcp_ui_guard.*` (ownership, `mcpProtected`, path checks, atomic writes),
+  `mcp_ui_introspection.*` (`McpWidgetRegistry` O(1) handle/tombstone map, `get_ui`/`get_ui_item`/
+  `capture_screenshot`), `mcp_ui_driver.*` (`executeUiAction` for `ui_*` input tools) and
+  `mcp_command_queue.*` (`McpCommandQueue` with generation-correlated Tasks, elicitation and clean EOF
+  modal unwinding); no MainWindow or sibling friendship. Playback kind is explicit, independent of timer
+  intervals.
 - `src/mcp/`: `server.*` implements the MCP JSON-RPC server (protocols 2026-07-28
-  and legacy 2025-11-25) with document tools, candidates and undo; editor hooks
-  let it operate a GUI document, otherwise it owns a headless one. `server.cpp` keeps the protocol,
-  the Tasks extension, resources and dispatch; the other parts of `McpServer` are
-  `document_adapter.cpp` (the document behind the tools: the editor's or its own session, summaries,
-  edits with MCP's size limit) and `document_tools.cpp` (the registrations of the tools with their
-  handlers), with `json_schema.*` (the schemas of tools and their validator), `prompts.*` (the prompt
-  catalogue) and `server_detail.h` (what those files share) internal to this folder. `headless.*`
+  and legacy 2025-11-25) with cached tool definitions/schemas, document tools, candidates and undo;
+  editor hooks let it operate a GUI document, otherwise it owns a headless one. `server.cpp` keeps the
+  protocol, the Tasks extension (protecting active tasks from eviction and validating terminal output),
+  constant-time MAC + monotonic-expiry `requestState`, resources and dispatch; the other parts of
+  `McpServer` are `document_adapter.cpp` (the document behind the tools: the editor's or its own session,
+  summaries, edits with MCP's size limit keyed by external IDs) and the split tool registrations
+  `document_tools_structure.cpp`, `document_tools_io.cpp` (single-pass bounded structure reads) and
+  `document_tools_nwchem.cpp`, with `json_schema.*` (shared 2020-12 schema builders and validator),
+  `prompts.*` (the prompt catalogue) and `server_detail.h` internal to this folder. `headless.*`
   adds NWChem runs (a `RunSession` of its own) and result loading to `--mcp`; `tools.*` holds tool
-  definitions and result views shared with `mcp_gui.*`; `policy.*` holds the
-  command-line access policy (protected execution settings, allowed directories).
+  definitions and byte-bounded paginated result views shared with `mcp_gui.*`; `policy.*` holds the
+  command-line access policy (protected execution settings, allowed directories, tilde/symlink checks).
   `execution_trust.*` owns the trust of those protected settings (`ExecutionTrust`, no widgets and no
   preference read): the values a run may use without asking are those the user entered in MolForma or
   confirmed before a run, and those saved in Preferences, which the caller hands it; values of loads,
   undo/redo and MCP count only once confirmed. The window keeps one for its session; `McpHeadless`,
   where nothing is entered or confirmed, asks one that stays empty (`test_mcp_server
   executionTrustCountsWhatTheUserEnteredOrConfirmed`).
-  `stdio_transport.*` provides newline-delimited stdio transport. See `docs/mcp.md`.
+  `stdio_transport.*` provides reentrancy-guarded, cursor-buffered newline-delimited stdio transport.
+  See `docs/mcp.md`.
 
 `src/main.cpp` is the entry point; `--mcp` runs the headless MCP server and
 `--mcp-gui` runs it with the editor window. Include project headers relative to

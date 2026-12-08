@@ -6,9 +6,7 @@
 #include "ui/theme.h"
 #include <QApplication>
 #include <QCryptographicHash>
-#include <QDataStream>
 #include <QFontMetrics>
-#include <QIODevice>
 #include <QListView>
 #include <QPainter>
 #include <QSet>
@@ -21,9 +19,11 @@ const QSize thumbnailSize(60, 44);
 constexpr int minimumTile = 70;
 
 bool fullWidth(const QModelIndex &index) {
-    return index.data(TemplateDelegate::HeadingRole).toBool() ||
-           (index.data(TemplateDelegate::ElementRole).toString().isEmpty() &&
-            index.data(TemplateDelegate::TemplateRole).value<Template>().isEmpty());
+    if (index.data(TemplateDelegate::HeadingRole).toBool() ||
+        !index.data(TemplateDelegate::ElementRole).toString().isEmpty())
+        return index.data(TemplateDelegate::HeadingRole).toBool();
+    const auto v = index.data(TemplateDelegate::TemplateRole);
+    return !v.isValid() || v.value<Template>().isEmpty();
 }
 // The width a row of tiles may use: the list's viewport less the spacing at both ends, and less
 // the room QListView keeps for a vertical scroll bar when it wraps items into rows.
@@ -68,16 +68,31 @@ QByteArray templateIconKey(const Template &t, qreal ratio) {
         return t.id.toUtf8() + '/' + QByteArray::number(ratio);
     // Include contents so reloading a custom part with the same ID updates its icon.
     QCryptographicHash hash(QCryptographicHash::Sha256);
-    QByteArray buf;
-    QDataStream out(&buf, QIODevice::WriteOnly);
-    out << t.id << qint32(t.atoms.size()) << qint32(t.bonds.size()) << qint32(t.connections.size());
-    for (const auto &a : t.atoms)
-        out << a.element << a.position.x() << a.position.y();
-    for (const auto &b : t.bonds)
-        out << qint32(b.a) << qint32(b.b);
-    for (int c : t.connections)
-        out << qint32(c);
-    hash.addData(buf);
+    const auto feed = [&](const auto &value) {
+        hash.addData(QByteArrayView(reinterpret_cast<const char *>(&value), sizeof(value)));
+    };
+    const auto idBytes = t.id.toUtf8();
+    hash.addData(idBytes);
+    const qint32 na = int(t.atoms.size()), nb = int(t.bonds.size()), nc = int(t.connections.size());
+    feed(na);
+    feed(nb);
+    feed(nc);
+    for (const auto &a : t.atoms) {
+        const auto el = a.element.toUtf8();
+        const qint32 len = int(el.size());
+        feed(len);
+        hash.addData(el);
+        const double coords[3] = {a.position.x(), a.position.y(), a.position.z()};
+        feed(coords);
+    }
+    for (const auto &b : t.bonds) {
+        const qint32 ends[2] = {b.a, b.b};
+        feed(ends);
+    }
+    for (int c : t.connections) {
+        const qint32 idx = c;
+        feed(idx);
+    }
     return "custom/" + hash.result().toHex() + '/' + QByteArray::number(ratio);
 }
 
@@ -87,23 +102,36 @@ QIcon thumbnail(const Template &t, qreal ratio) {
     pixmap.fill(Qt::transparent);
     if (t.atoms.isEmpty())
         return QIcon(pixmap);
+    // Pick the two most informative coordinate axes when the template lies in an XZ or YZ plane.
+    double lo[3] = {t.atoms.first().position.x(), t.atoms.first().position.y(), t.atoms.first().position.z()};
+    double hi[3] = {lo[0], lo[1], lo[2]};
+    for (const auto &a : t.atoms) {
+        for (int k = 0; k < 3; ++k) {
+            lo[k] = std::min(lo[k], a.position[k]);
+            hi[k] = std::max(hi[k], a.position[k]);
+        }
+    }
+    const double span[3] = {hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]};
+    int axisA = 0, axisB = 1;
+    if (span[2] > 1e-3 && std::min(span[0], span[1]) < 0.25 * span[2]) {
+        if (span[0] < span[1]) {
+            axisA = 1;
+            axisB = 2;
+        } else {
+            axisA = 0;
+            axisB = 2;
+        }
+    }
     QVector<QPointF> points;
     points.reserve(t.atoms.size());
     QPointF center;
     for (const auto &a : t.atoms) {
-        const QPointF point(a.position.x(), a.position.y());
+        const QPointF point(a.position[axisA], a.position[axisB]);
         points << point;
         center += point;
     }
     center /= points.size();
-    qreal minX = points.first().x(), maxX = minX, minY = points.first().y(), maxY = minY;
-    for (const auto &point : points) {
-        minX = std::min(minX, point.x());
-        maxX = std::max(maxX, point.x());
-        minY = std::min(minY, point.y());
-        maxY = std::max(maxY, point.y());
-    }
-    const qreal scale = 35. / std::max({maxX - minX, maxY - minY, 1.});
+    const qreal scale = 35. / std::max({span[axisA], span[axisB], 1.});
     for (auto &point : points)
         point = (point - center) * scale + QPointF(30, 22);
     QPainter painter(&pixmap);
@@ -124,7 +152,7 @@ QIcon thumbnail(const Template &t, qreal ratio) {
 }
 } // namespace
 
-TemplateDelegate::TemplateDelegate(QObject *parent) : QStyledItemDelegate(parent), icons(128) {}
+TemplateDelegate::TemplateDelegate(QObject *parent) : QStyledItemDelegate(parent), icons(512) {}
 
 void TemplateDelegate::initStyleOption(QStyleOptionViewItem *option, const QModelIndex &index) const {
     QStyledItemDelegate::initStyleOption(option, index);
@@ -238,11 +266,7 @@ void TemplateDelegate::paint(QPainter *painter, const QStyleOptionViewItem &opti
     auto detail = index.data(ElementDetailRole).toString();
     if (detail.isEmpty())
         detail = tr("原子番号 %1").arg(e.number);
-    QFont detailFont(styled.font);
-    if (detailFont.pointSizeF() > 0)
-        detailFont.setPointSizeF(detailFont.pointSizeF() * .8);
-    else
-        detailFont.setPixelSize(std::max(1, qRound(detailFont.pixelSize() * .8)));
+    const QFont detailFont = smaller(styled.font, .8);
     const QFontMetrics detailMetrics(detailFont);
     const int height = styled.fontMetrics.height() + detailMetrics.height() + 2;
     const int top = textRect.top() + (textRect.height() - height) / 2;

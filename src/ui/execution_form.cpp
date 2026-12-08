@@ -11,21 +11,12 @@
 namespace mf {
 namespace {
 QLabel *caption(const QString &text) {
-    auto *label = new QLabel(text);
-    label->setProperty("caption", true);
+    auto *label = captionLabel(text);
     label->setWordWrap(true);
     return label;
 }
-QLabel *muted(const QString &text) {
-    auto *label = new QLabel(text);
-    label->setProperty("muted", true);
-    label->setWordWrap(true);
-    return label;
-}
-// A note beside a card title, shortened with "…" when the card is narrow.
 QLabel *note(const QString &text) {
-    auto *label = new ElidedLabel(text);
-    label->setProperty("muted", true);
+    auto *label = elidedNote(text);
     label->setToolTip(text);
     return label;
 }
@@ -133,7 +124,7 @@ ExecutionForm::ExecutionForm(Scope scope, const QString &name, QWidget *parent)
         auto *pathsHelp = new Disclosure(tr("パスの扱いについて"));
         pathsHelp->button()->setObjectName(prefix + "PathHelp");
         files->body()->addWidget(pathsHelp, 0, Qt::AlignLeft);
-        auto *pathHint = muted(
+        auto *pathHint = mutedLabel(
             tr("実行ファイルは名前またはパスで指定します。MPIはmpirun/mpiexecの -np を使用します。"
                "入力movecsの相対パスは参照基準から解決します。scratch・permanentは新しいジョブ"
                "フォルダーが基準です。出力movecs・CUBE・MOLDENはpermanent（未指定ならジョブ）に保存します。"
@@ -203,7 +194,8 @@ ExecutionForm::ExecutionForm(Scope scope, const QString &name, QWidget *parent)
     environment->setMinimumHeight(110);
     environment->setMaximumHeight(200);
     environmentCard->body()->addWidget(environment);
-    environmentEmpty = muted(tr("なし。有効な行だけを起動環境へ上書きします（例: NWCHEM_BASIS_LIBRARY）。"));
+    environmentEmpty =
+        mutedLabel(tr("なし。有効な行だけを起動環境へ上書きします（例: NWCHEM_BASIS_LIBRARY）。"));
     environmentEmpty->setObjectName(prefix + "EnvironmentEmpty");
     environmentCard->body()->addWidget(environmentEmpty);
     environmentCard->body()->addWidget(
@@ -315,15 +307,7 @@ void ExecutionForm::setSettings(const QJsonObject &s, const ExecutionEnvironment
             spin->setValue(s[it.key()].toInt());
         else if (auto *combo = qobject_cast<QComboBox *>(it.value())) {
             // After its own choices, a value of a newer version shows as it is.
-            const int choices = combo == jobScript ? 4 : 2;
-            while (combo->count() > choices)
-                combo->removeItem(choices);
-            int index = combo->findData(s[it.key()].toString());
-            if (index < 0) {
-                combo->addItem(tr("未対応: %1").arg(s[it.key()].toVariant().toString()), s[it.key()]);
-                index = choices;
-            }
-            combo->setCurrentIndex(index);
+            syncComboWithFallback(combo, combo == jobScript ? 4 : 2, s[it.key()].toVariant().toString());
         }
     }
     modes->sync();
@@ -338,8 +322,7 @@ void ExecutionForm::setSettings(const QJsonObject &s, const ExecutionEnvironment
                                    : tr("実行先の設定（空欄は下の欄）"))
         : s["remote"].toString().isEmpty() ? QString()
                                            : tr("この実行先は環境設定に登録されていません。"));
-    remoteNote->setProperty("bad", !s["remote"].toString().isEmpty() && !destination);
-    repolish(remoteNote);
+    setStyledProperty(remoteNote, "bad", !s["remote"].toString().isEmpty() && !destination);
     remoteNote->setVisible(!remoteNote->text().isEmpty());
     mpi = s["mode"] == "mpi";
     fields["launcher"]->setEnabled(mpi);

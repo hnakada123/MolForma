@@ -40,7 +40,7 @@ QString resultPropertyLines(const ResultData &data) {
         text += s + '\n';
     if (data.polarizability) {
         const auto &p = *data.polarizability;
-        constexpr double BohrCubed = 0.1481847; // Å³ per a.u. of polarizability volume.
+        constexpr double BohrCubed = BohrToAngstrom * BohrToAngstrom * BohrToAngstrom;
         text += tr("静的分極率: 等方 %1 a.u.（%2 Å³）、異方性 %3 a.u.\n")
                     .arg(fixed(p.isotropic, 4), fixed(p.isotropic * BohrCubed, 4),
                          fixed(p.anisotropy.value_or(0), 4));
@@ -118,7 +118,8 @@ ResultPropertiesView::ResultPropertiesView(QWidget *parent) : QWidget(parent) {
             return;
         // The last structure, which the analysis is of, with the two atoms picked as for a measurement.
         const auto pair = item->data(Qt::UserRole).toPoint();
-        if (pair.x() < 0 || pair.y() >= data.frames.last().molecule.atomCount())
+        const int count = data.frames.last().molecule.atomCount();
+        if (pair.x() < 0 || pair.y() < 0 || pair.x() >= count || pair.y() >= count)
             return;
         emit atomPairSelected(pair.x(), pair.y());
     });
@@ -145,7 +146,8 @@ ResultPropertiesView::ResultPropertiesView(QWidget *parent) : QWidget(parent) {
         if (!item || data.frames.isEmpty())
             return;
         const auto pair = item->data(Qt::UserRole).toPoint();
-        if (pair.x() < 0 || pair.y() >= data.frames.last().molecule.atomCount())
+        const int count = data.frames.last().molecule.atomCount();
+        if (pair.x() < 0 || pair.y() < 0 || pair.x() >= count || pair.y() >= count)
             return;
         emit atomPairSelected(pair.x(), pair.y());
     });

@@ -7,7 +7,9 @@
 #include <QCryptographicHash>
 #include <QJsonDocument>
 #include <QMessageAuthenticationCode>
+#include <QScopedValueRollback>
 #include <cmath>
+#include <cstdio>
 
 namespace mf {
 namespace mcp_detail {
@@ -19,6 +21,27 @@ QJsonObject elicit(const QString &message, const QString &field, const QJsonObje
                                {"requestedSchema", QJsonObject{{"type", "object"},
                                                                {"properties", QJsonObject{{field, schema}}},
                                                                {"required", QJsonArray{field}}}}}}};
+}
+QJsonObject summarySchema() {
+    const auto text = type("string");
+    return object({{"documentId", text},
+                   {"revision", text},
+                   {"formula", text},
+                   {"atomCount", type("integer")},
+                   {"candidate", QJsonObject{{"type", QJsonArray{"object", "null"}}}}},
+                  {"documentId", "revision", "formula", "atomCount", "candidate"});
+}
+void failOnAddedErrors(const ValidationReport &before, const ValidationReport &after) {
+    QSet<QString> existing;
+    for (const auto &d : before.diagnostics)
+        if (d.severity == DiagnosticSeverity::Error)
+            existing.insert(d.identity());
+    QStringList added;
+    for (const auto &d : after.diagnostics)
+        if (d.severity == DiagnosticSeverity::Error && !existing.contains(d.identity()))
+            added << d.message;
+    if (!added.isEmpty())
+        fail(added.join('\n'));
 }
 } // namespace mcp_detail
 using namespace mcp_detail;
@@ -88,56 +111,158 @@ QJsonObject toolResult(QJsonObject value) {
         content.append(image);
     return {{"content", content}, {"structuredContent", value}, {"isError", false}};
 }
+bool constantTimeEquals(const QByteArray &a, const QByteArray &b) {
+    if (a.size() != b.size())
+        return false;
+    unsigned char diff = 0;
+    for (qsizetype i = 0; i < a.size(); ++i)
+        diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    return diff == 0;
+}
 } // namespace
 
 McpServer::McpServer(McpEditor hooks, McpPolicy rules, QObject *parent)
     : QObject(parent), editor(std::move(hooks)), policy(std::move(rules)) {
-    if (editor.document && (!editor.candidate || !editor.edit || !editor.history))
+    const bool anyDocHook =
+        editor.document || editor.candidate || editor.revision || editor.edit || editor.history;
+    if (anyDocHook &&
+        (!editor.document || !editor.candidate || !editor.revision || !editor.edit || !editor.history))
         fail("Incomplete MCP editor hooks");
     if (bool(editor.additionalTools) != bool(editor.callAdditionalTool))
         fail("Incomplete MCP additional tool hooks");
     if (bool(editor.taskState) != bool(editor.taskWork))
         fail("Incomplete MCP task hooks");
+    if (bool(editor.pendingPrompt) != bool(editor.answerPrompt))
+        fail("Incomplete MCP prompt hooks");
+    if (bool(editor.additionalResources) != bool(editor.readResource))
+        fail("Incomplete MCP resource hooks");
+    clock.start();
     registerTools();
+    buildToolCache();
 }
+
+void McpServer::addTool(McpToolSpec spec, std::function<QJsonObject(const QJsonObject &)> call) {
+    if (spec.output.isEmpty())
+        spec.output = summarySchema();
+    builtInIndex.insert(spec.name, int(builtIn.size()));
+    builtIn.append({std::move(spec), std::move(call)});
+}
+
+void McpServer::addEditTool(McpToolSpec spec,
+                            std::function<void(Document &, const QJsonObject &)> operation) {
+    spec.properties["preview"] = QJsonObject{{"type", "boolean"}, {"default", true}};
+    spec.mutation = true;
+    const auto name = spec.name;
+    addTool(std::move(spec), [this, name, operation = std::move(operation)](const QJsonObject &args) {
+        this->edit(
+            "MCP: " + name, [&](Document &next) { operation(next, args); }, args["preview"].toBool(true));
+        return summary();
+    });
+}
+
+void McpServer::addLoadTool(McpToolSpec spec,
+                            std::function<QStringList(Document &, const QJsonObject &)> operation) {
+    spec.properties["preview"] = QJsonObject{{"type", "boolean"}, {"default", true}};
+    spec.mutation = true;
+    spec.output = summarySchema();
+    auto properties = spec.output["properties"].toObject();
+    properties["notes"] = strings();
+    spec.output["properties"] = properties;
+    spec.output["required"] = spec.output["required"].toArray() + "notes";
+    const auto name = spec.name;
+    addTool(std::move(spec), [this, name, operation = std::move(operation)](const QJsonObject &args) {
+        QStringList notes;
+        this->edit(
+            "MCP: " + name, [&](Document &next) { notes = operation(next, args); },
+            args["preview"].toBool(true));
+        auto out = summary();
+        out["notes"] = QJsonArray::fromStringList(notes);
+        return out;
+    });
+}
+
+void McpServer::registerTools() {
+    registerStructureTools();
+    registerIoTools();
+    registerNwchemTools();
+}
+
+void McpServer::buildToolCache() {
+    cachedTools = {};
+    cachedToolNames.clear();
+    cachedAdditionalNames.clear();
+    cachedSchemas.clear();
+    for (const auto &tool : builtIn) {
+        const auto def = tool.spec.definition();
+        cachedTools.append(def);
+        cachedToolNames.insert(tool.spec.name);
+        cachedSchemas.insert(tool.spec.name, {def["inputSchema"].toObject(), def["outputSchema"].toObject()});
+    }
+    if (editor.additionalTools) {
+        for (const auto &entry : editor.additionalTools()) {
+            const auto def = entry.toObject();
+            const auto name = def["name"].toString();
+            cachedTools.append(def);
+            cachedToolNames.insert(name);
+            cachedAdditionalNames.insert(name);
+            cachedSchemas.insert(name, {def["inputSchema"].toObject(), def["outputSchema"].toObject()});
+        }
+    }
+}
+
 bool McpServer::elicitation() const {
     const auto e = incoming.capabilities["elicitation"];
     return incoming.modern && e.isObject() && (e.toObject().isEmpty() || e.toObject().contains("form"));
 }
-// requestState is client-held: authenticate it and bind it to a short expiry.
+
+// requestState is client-held: authenticate it and bind it to a short monotonic expiry.
 QString McpServer::sealState(const QJsonObject &state) const {
     auto payload = state;
-    payload["expires"] = QDateTime::currentSecsSinceEpoch() + 600;
+    payload["expiresMs"] = qint64(clock.elapsed() + 600000);
     const auto bytes = QJsonDocument(payload).toJson(QJsonDocument::Compact);
     const auto mac = QMessageAuthenticationCode::hash(bytes, stateKey, QCryptographicHash::Sha256);
     return QString::fromLatin1(bytes.toBase64(QByteArray::Base64UrlEncoding) + '.' + mac.toHex());
 }
+
 std::optional<QJsonObject> McpServer::openState() const {
     const auto parts = incoming.requestState.toLatin1().split('.');
     if (parts.size() != 2)
         return std::nullopt;
     const auto bytes = QByteArray::fromBase64(parts[0], QByteArray::Base64UrlEncoding);
     const auto mac = QMessageAuthenticationCode::hash(bytes, stateKey, QCryptographicHash::Sha256).toHex();
-    auto state = QJsonDocument::fromJson(bytes).object();
-    if (mac != parts[1] || state["expires"].toInteger() < QDateTime::currentSecsSinceEpoch())
+    if (!constantTimeEquals(mac, parts[1]))
         return std::nullopt;
-    state.remove("expires");
+    auto state = QJsonDocument::fromJson(bytes).object();
+    if (!state.contains("expiresMs") || state["expiresMs"].toInteger() < clock.elapsed())
+        return std::nullopt;
+    state.remove("expiresMs");
     return state;
 }
+
 QJsonObject McpServer::createTask(const QString &tool, const QString &work) {
     const auto taskId = newId();
     const auto now = QDateTime::currentDateTimeUtc();
-    tasks[taskId] = {work, "working", now, now};
+    tasks[taskId] = Task{tool, work, "working", now, now, false, true, std::nullopt};
     taskOrder.append(taskId);
-    while (taskOrder.size() > 128)
-        tasks.remove(taskOrder.takeFirst());
+    // Evict only completed or cancelled tasks; never drop active working/input_required tasks.
+    while (taskOrder.size() > 128) {
+        auto it = std::find_if(taskOrder.begin(), taskOrder.end(),
+                               [&](const QString &key) { return !tasks.value(key).active; });
+        if (it == taskOrder.end())
+            break;
+        tasks.remove(*it);
+        taskOrder.erase(it);
+    }
     return {{"resultType", "task"},        {"taskId", taskId},
             {"status", "working"},         {"statusMessage", "Queued " + tool},
             {"createdAt", timestamp(now)}, {"lastUpdatedAt", timestamp(now)},
             {"ttlMs", QJsonValue()},       {"pollIntervalMs", 500}};
 }
+
 QJsonObject McpServer::taskResult(const QString &taskId) {
     auto &task = tasks[taskId];
+    if (task.terminalResult)
+        return *task.terminalResult;
     const auto work = editor.taskState(task.work);
     if (!work) {
         tasks.remove(taskId);
@@ -155,9 +280,15 @@ QJsonObject McpServer::taskResult(const QString &taskId) {
             message = "Cancelled by tasks/cancel.";
     } else if (state == "done") {
         status = "completed";
-        out["result"] = toolResult((*work)["result"].toObject());
+        auto value = (*work)["result"].toObject();
+        if (const auto schema = cachedSchemas.value(task.tool).output; !schema.isEmpty()) {
+            auto structured = value;
+            structured.remove("_mcpImage");
+            validateValue(structured, schema, "result");
+        }
+        out["result"] = toolResult(std::move(value));
     } else if (state == "failed") {
-        // A failed GUI command is a tool execution error, not a JSON-RPC failure.
+        // A failed GUI/headless command is a tool execution error, not a JSON-RPC failure.
         status = "completed";
         out["result"] = QJsonObject{
             {"isError", true},
@@ -186,23 +317,13 @@ QJsonObject McpServer::taskResult(const QString &taskId) {
     out["lastUpdatedAt"] = timestamp(task.updated);
     out["ttlMs"] = QJsonValue();
     out["pollIntervalMs"] = 500;
+    if (status == "completed" || status == "cancelled") {
+        task.active = false;
+        task.terminalResult = out;
+    }
     return out;
 }
-QJsonArray McpServer::toolList() const {
-    QJsonArray list;
-    for (const auto &tool : builtIn)
-        list.append(tool.spec.definition());
-    if (editor.additionalTools)
-        for (auto tool : editor.additionalTools())
-            list.append(tool);
-    return list;
-}
-QSet<QString> McpServer::toolNames() const {
-    QSet<QString> names;
-    for (const auto &tool : toolList())
-        names.insert(tool.toObject()["name"].toString());
-    return names;
-}
+
 QJsonArray McpServer::resourceList() const {
     const auto uri = "molforma://documents/" + id;
     QJsonArray list{
@@ -226,23 +347,22 @@ QJsonArray McpServer::resourceList() const {
             list.append(resource);
     return list;
 }
+
 QJsonObject McpServer::callTool(const QString &name, const QJsonObject &args) {
-    const auto tool =
-        std::find_if(builtIn.cbegin(), builtIn.cend(), [&](const Tool &t) { return t.spec.name == name; });
-    if (tool != builtIn.cend() && tool->spec.global)
-        return tool->call(args);
+    const int idx = builtInIndex.value(name, -1);
+    if (idx >= 0 && builtIn[idx].spec.global)
+        return builtIn[idx].call(args);
     if (args["documentId"] != id)
         fail("Unknown documentId; call list_documents to discover this process's workspace.");
     if (args.contains("expectedRevision") && args["expectedRevision"] != revision())
         fail("Document or candidate changed. Read get_document and review before retrying.");
-    if (editor.additionalTools)
-        for (const auto &additional : editor.additionalTools())
-            if (additional.toObject()["name"] == name)
-                return editor.callAdditionalTool(name, args);
-    if (tool == builtIn.cend())
+    if (cachedAdditionalNames.contains(name))
+        return editor.callAdditionalTool(name, args);
+    if (idx < 0)
         fail("Unknown tool: " + name);
-    return tool->call(args);
+    return builtIn[idx].call(args);
 }
+
 QJsonObject McpServer::receive(const QByteArray &line) {
     QJsonParseError parseError;
     const auto json = QJsonDocument::fromJson(line, &parseError);
@@ -254,8 +374,9 @@ QJsonObject McpServer::receive(const QByteArray &line) {
     const auto request = json.object();
     const auto requestId = request.value("id");
     const auto method = request["method"].toString();
-    bool validId = requestId.isString() || (requestId.isDouble() && std::isfinite(requestId.toDouble()) &&
-                                            std::floor(requestId.toDouble()) == requestId.toDouble());
+    const bool validId =
+        requestId.isString() || (requestId.isDouble() && std::isfinite(requestId.toDouble()) &&
+                                 std::floor(requestId.toDouble()) == requestId.toDouble());
     if (request["jsonrpc"] != "2.0" || method.isEmpty() || request.contains("result") ||
         request.contains("error") || (request.contains("id") && !validId))
         return error(validId ? requestId : QJsonValue(), -32600, "Invalid JSON-RPC request", {},
@@ -311,8 +432,9 @@ QJsonObject McpServer::receive(const QByteArray &line) {
     if ((params.contains("inputResponses") && !params["inputResponses"].isObject()) ||
         (params.contains("requestState") && !params["requestState"].isString()))
         return error(requestId, -32602, "inputResponses must be an object and requestState a string");
-    incoming = {modern, meta["io.modelcontextprotocol/clientCapabilities"].toObject(),
-                params["inputResponses"].toObject(), params["requestState"].toString()};
+    QScopedValueRollback incomingGuard(
+        incoming, Request{modern, meta["io.modelcontextprotocol/clientCapabilities"].toObject(),
+                          params["inputResponses"].toObject(), params["requestState"].toString()});
     const bool taskClient = modern && editor.taskState &&
                             incoming.capabilities["extensions"].toObject()[McpTasksExtension].isObject();
     try {
@@ -329,6 +451,8 @@ QJsonObject McpServer::receive(const QByteArray &line) {
                                     true),
                           true);
         if (method.startsWith("tasks/") && modern) {
+            if (method != "tasks/get" && method != "tasks/update" && method != "tasks/cancel")
+                return error(requestId, -32601, "Method not found: " + method);
             if (!taskClient)
                 return error(
                     requestId, -32021, "Missing required client capability",
@@ -349,24 +473,34 @@ QJsonObject McpServer::receive(const QByteArray &line) {
                     return error(requestId, -32602, "tasks/update requires inputResponses");
                 const auto prompt = editor.pendingPrompt ? editor.pendingPrompt() : QJsonObject{};
                 const auto key = prompt["key"].toString();
-                // Unknown, answered or superseded keys are ignored.
+                // Unknown, answered or superseded keys are ignored; invalid choices for an active prompt
+                // fail.
                 if (!key.isEmpty() && incoming.inputResponses.contains(key)) {
                     const auto answer = incoming.inputResponses[key].toObject();
-                    const auto choice = answer["content"].toObject()["choice"].toString();
-                    if (answer["action"] != "accept")
-                        editor.answerPrompt(key, {});
-                    else if (prompt["choices"].toArray().contains(choice))
+                    const auto action = answer["action"].toString();
+                    if (action == "accept") {
+                        const QJsonValue choiceValue = answer["content"].toObject().value("choice");
+                        const auto choice = choiceValue.toString();
+                        if (!choiceValue.isString() || !prompt["choices"].toArray().contains(choice))
+                            return error(requestId, -32602, "Invalid choice for prompt");
                         editor.answerPrompt(key, choice);
+                    } else if (action == "decline" || action == "cancel" || action.isEmpty()) {
+                        editor.answerPrompt(key, {});
+                    } else {
+                        return error(requestId, -32602, "Invalid elicitation action: " + action);
+                    }
                 }
                 return result(requestId, {}, true);
             }
             if (method == "tasks/cancel") {
                 // Cooperative: only work that can still be stopped is marked; finished work keeps its result.
                 auto &task = tasks[taskId];
-                const auto work = editor.taskState(task.work);
-                if (work && ((*work)["state"] == "queued" || (*work)["state"] == "running") &&
-                    editor.cancelTask && editor.cancelTask(task.work))
-                    task.cancelRequested = true;
+                if (!task.terminalResult) {
+                    const auto work = editor.taskState(task.work);
+                    if (work && ((*work)["state"] == "queued" || (*work)["state"] == "running") &&
+                        editor.cancelTask && editor.cancelTask(task.work))
+                        task.cancelRequested = true;
+                }
                 return result(requestId, {}, true);
             }
         }
@@ -375,7 +509,7 @@ QJsonObject McpServer::receive(const QByteArray &line) {
         if (method == "prompts/get") {
             const auto name = params["name"].toString();
             QJsonObject prompt;
-            const auto tools = toolNames();
+            const auto &tools = toolNames();
             for (const auto &p : promptList(tools))
                 if (p.toObject()["name"] == name)
                     prompt = p.toObject();
@@ -439,14 +573,11 @@ QJsonObject McpServer::receive(const QByteArray &line) {
                 (params.contains("arguments") && !params["arguments"].isObject()))
                 return error(requestId, -32602, "Expected tool name and an arguments object");
             const auto name = params["name"].toString();
-            QJsonObject schema, output;
-            for (const auto &t : toolList())
-                if (t.toObject()["name"] == name) {
-                    schema = t.toObject()["inputSchema"].toObject();
-                    output = t.toObject()["outputSchema"].toObject();
-                }
-            if (schema.isEmpty())
+            const auto schemaIt = cachedSchemas.constFind(name);
+            if (schemaIt == cachedSchemas.constEnd())
                 return error(requestId, -32602, "Unknown tool: " + name);
+            const auto &schema = schemaIt->input;
+            const auto &output = schemaIt->output;
             QJsonObject value;
             try {
                 const auto args = params["arguments"].toObject();
@@ -476,7 +607,8 @@ QJsonObject McpServer::receive(const QByteArray &line) {
             return result(requestId, toolResult(value), modern);
         }
         return error(requestId, -32601, "Method not found: " + method);
-    } catch (const std::exception &) {
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "MolForma MCP internal error (%s): %s\n", qPrintable(method), e.what());
         return error(requestId, -32603, "Internal server error");
     }
 }

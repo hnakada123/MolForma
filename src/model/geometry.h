@@ -20,6 +20,9 @@ struct UniformGrid {
 UniformGrid uniformGrid(const Vec &low, const Vec &high, int divisions);
 // Geometric center (unweighted mean position) of the atoms.
 Vec centroid(const Document &d, const AtomIds &ids);
+// True when the atoms span all three spatial dimensions (smallest principal variance > 0.1 Å²),
+// so an angled view separates atoms better than a flat front projection.
+bool isThreeDimensional(const Document &d);
 // Hydrogen bonds X–H···Y (X, Y = N, O, F) by geometry: the hydrogen has X as its only bond (dative bonds
 // aside), Y is 1.5–2.6 Å from it and the angle X–H···Y is at least 120°. Ghosts take no part. The
 // (hydrogen, acceptor) atom IDs in the order of the hydrogens; none for more than 5000 atoms.

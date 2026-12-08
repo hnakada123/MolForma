@@ -9,10 +9,8 @@ class QFrame;
 class QLabel;
 class QLineEdit;
 class QListWidget;
-class QPlainTextEdit;
 class QPushButton;
 class QTextBrowser;
-class QToolButton;
 namespace mf {
 class CalculationSummary;
 class ChoiceButtons;
@@ -51,20 +49,24 @@ class InputPreviewPanel : public QWidget {
     UiServices &uiContext;
     WorkspaceActions &workspace;
     SectionTitle sectionTitle;
-    QComboBox *mode;
-    ChoiceButtons *modes;
-    QLineEdit *search;
-    InputEditor *input;
-    QListWidget *outlineList;
-    QTextBrowser *diagnostics;
-    QFrame *banner, *sourceChip;
-    CalculationSummary *summaryCard;
-    StatusCard *checkCard;
-    QLabel *hint, *position, *stats, *searchStatus, *paths, *sourceTitle;
-    SettingsCard *pathCard; // "書き出し後のパス" or "実行時のパス", folded with a summary.
-    QWidget *sourceLinks;
-    QPushButton *copy, *save;
+    QComboBox *mode = nullptr;
+    ChoiceButtons *modes = nullptr;
+    QLineEdit *search = nullptr;
+    InputEditor *input = nullptr;
+    QListWidget *outlineList = nullptr;
+    QTextBrowser *diagnostics = nullptr;
+    QFrame *banner = nullptr, *sourceChip = nullptr;
+    CalculationSummary *summaryCard = nullptr;
+    StatusCard *checkCard = nullptr;
+    QLabel *hint = nullptr, *position = nullptr, *stats = nullptr, *searchStatus = nullptr, *paths = nullptr,
+           *sourceTitle = nullptr;
+    SettingsCard *pathCard = nullptr; // "書き出し後のパス" or "実行時のパス", folded with a summary.
+    QWidget *sourceLinks = nullptr;
+    QPushButton *copy = nullptr, *save = nullptr;
     QString contents;
+    qsizetype contentsBytes = 0;
+    int contentsLines = 0;
+    int currentOutlineBlock = -2;
     NwchemInputOutline outline;
     QString prepareExport();
     void findText(bool backwards);

@@ -193,10 +193,10 @@ void SequenceStrip::measure() {
     updateGeometry();
 }
 QSize SequenceStrip::sizeHint() const {
-    return {240, overviewTop + 8};
+    return {240, overview() ? overviewTop + 8 : cellTop + cellHeight + 2};
 }
 QSize SequenceStrip::minimumSizeHint() const {
-    return {60, overviewTop + 8};
+    return {60, overview() ? overviewTop + 8 : cellTop + cellHeight + 2};
 }
 void SequenceStrip::setTokens(const QVector<SequenceToken> &tokens) {
     list = tokens;
@@ -209,38 +209,55 @@ void SequenceStrip::setTokens(const QVector<SequenceToken> &tokens) {
 }
 void SequenceStrip::layoutTokens() {
     const QFontMetrics f(fixed), t(tag);
-    const auto widthOf = [&](const SequenceToken &token, bool threeLetters) {
+    const bool hadOverview = overview();
+    const int n = int(list.size());
+    QVector<int> w1(n), w3(n);
+    int whole3 = 0;
+    for (int i = 0; i < n; ++i) {
+        const auto &token = list[i];
         switch (token.kind) {
         case SequenceToken::Residue:
-            if (!token.letter.isNull())
-                return threeLetters ? std::max(cell3, f.horizontalAdvance(token.code) + 10) : cell1;
-            return std::max(threeLetters ? cell3 : 2 * cell1, t.horizontalAdvance(token.code) + 12);
-        case SequenceToken::Waters:
-            return t.horizontalAdvance(token.label) + 14;
-        case SequenceToken::Gap:
-            return std::max(16, 2 * cell1);
-        case SequenceToken::Chain:
-            return std::max(2 * cell1, t.horizontalAdvance(token.label) + 12);
+            if (!token.letter.isNull()) {
+                w1[i] = cell1;
+                w3[i] = std::max(cell3, f.horizontalAdvance(token.code) + 10);
+            } else {
+                const int adv = t.horizontalAdvance(token.code) + 12;
+                w1[i] = std::max(2 * cell1, adv);
+                w3[i] = std::max(cell3, adv);
+            }
+            break;
+        case SequenceToken::Waters: {
+            const int adv = t.horizontalAdvance(token.label) + 14;
+            w1[i] = w3[i] = adv;
+            break;
         }
-        return cell1;
-    };
-    int whole = 0;
-    for (const auto &token : std::as_const(list))
-        whole += widthOf(token, true);
-    three = letters == Three || (letters == Automatic && whole <= width());
-    xs.resize(list.size());
-    widths.resize(list.size());
+        case SequenceToken::Gap:
+            w1[i] = w3[i] = std::max(16, 2 * cell1);
+            break;
+        case SequenceToken::Chain: {
+            const int adv = std::max(2 * cell1, t.horizontalAdvance(token.label) + 12);
+            w1[i] = w3[i] = adv;
+            break;
+        }
+        }
+        whole3 += w3[i];
+    }
+    three = letters == Three || (letters == Automatic && whole3 <= width());
+    widths = three ? std::move(w3) : std::move(w1);
+    xs.resize(n);
     chainExtents.clear();
     int x = 0;
-    for (int i = 0; i < list.size(); ++i) {
+    for (int i = 0; i < n; ++i) {
         xs[i] = x;
-        widths[i] = widthOf(list[i], three);
         if (!i || list[i].chainIndex != list[i - 1].chainIndex)
             chainExtents.append({x, x});
         x += widths[i];
         chainExtents.last().second = x;
     }
     contentWidth = x;
+    overviewDirty = true;
+    if (overview() != hadOverview)
+        updateGeometry();
     const int before = scroll;
     setScroll(scroll);
     if (scroll == before)
@@ -256,6 +273,7 @@ void SequenceStrip::refreshStates() {
             std::count_if(atoms.begin(), atoms.end(), [&](AtomId id) { return chosen.contains(id); });
         states[i] = !count ? 0 : count == atoms.size() ? 2 : 1;
     }
+    overviewDirty = true;
 }
 void SequenceStrip::setSelection(const AtomIds &atoms) {
     const bool changed = atoms != selectedAtoms;
@@ -427,29 +445,41 @@ void SequenceStrip::paintEvent(QPaintEvent *) {
     if (!overview())
         return;
     // The whole sequence: its chains in grays, ligands in amber, the selection in the accent and
-    // the part in sight framed.
+    // the part in sight framed. The static bar is cached across scroll ticks.
     const double scale = double(width()) / contentWidth;
-    const QRectF bar(0, overviewTop, width(), 6);
-    QPainterPath shape;
-    shape.addRoundedRect(bar, 3, 3);
-    p.save();
-    p.setClipPath(shape);
-    p.fillRect(bar, c.segment);
-    for (int k = 0; k < chainExtents.size(); ++k) {
-        const auto [from, to] = chainExtents[k];
-        p.fillRect(QRectF(from * scale, bar.top(), (to - from) * scale, bar.height()),
-                   mix(c.text, c.base, k % 2 ? .32 : .22));
+    const qreal dpr = devicePixelRatioF();
+    const QSize cachePixels(std::max(1, qRound(width() * dpr)), std::max(1, qRound(6 * dpr)));
+    const qint64 key = palette().cacheKey();
+    if (overviewDirty || overviewCache.isNull() || overviewCache.size() != cachePixels ||
+        overviewPaletteKey != key) {
+        overviewCache = QPixmap(cachePixels);
+        overviewCache.setDevicePixelRatio(dpr);
+        overviewCache.fill(Qt::transparent);
+        QPainter cp(&overviewCache);
+        cp.setRenderHint(QPainter::Antialiasing);
+        const QRectF localBar(0, 0, width(), 6);
+        QPainterPath shape;
+        shape.addRoundedRect(localBar, 3, 3);
+        cp.setClipPath(shape);
+        cp.fillRect(localBar, c.segment);
+        for (int k = 0; k < chainExtents.size(); ++k) {
+            const auto [from, to] = chainExtents[k];
+            cp.fillRect(QRectF(from * scale, 0, (to - from) * scale, localBar.height()),
+                        mix(c.text, c.base, k % 2 ? .32 : .22));
+        }
+        const auto mark = [&](int i, const QColor &color) {
+            cp.fillRect(QRectF(xs[i] * scale, 0, std::max(2.0, widths[i] * scale), localBar.height()), color);
+        };
+        for (int i = 0; i < list.size(); ++i)
+            if (list[i].kind == SequenceToken::Residue && list[i].letter.isNull() && !list[i].polymer)
+                mark(i, c.candidateLine);
+        for (int i = 0; i < list.size(); ++i)
+            if (states[i])
+                mark(i, c.accent);
+        overviewPaletteKey = key;
+        overviewDirty = false;
     }
-    const auto mark = [&](int i, const QColor &color) {
-        p.fillRect(QRectF(xs[i] * scale, bar.top(), std::max(2.0, widths[i] * scale), bar.height()), color);
-    };
-    for (int i = 0; i < list.size(); ++i)
-        if (list[i].kind == SequenceToken::Residue && list[i].letter.isNull() && !list[i].polymer)
-            mark(i, c.candidateLine);
-    for (int i = 0; i < list.size(); ++i)
-        if (states[i])
-            mark(i, c.accent);
-    p.restore();
+    p.drawPixmap(0, overviewTop, overviewCache);
     const double frame = std::max(12.0, width() * scale);
     const double left = std::clamp(scroll * scale + width() * scale / 2 - frame / 2, 0.0, width() - frame);
     auto shade = c.text;
@@ -460,6 +490,7 @@ void SequenceStrip::paintEvent(QPaintEvent *) {
 }
 void SequenceStrip::resizeEvent(QResizeEvent *event) {
     QWidget::resizeEvent(event);
+    overviewDirty = true;
     layoutTokens();
 }
 void SequenceStrip::changeEvent(QEvent *event) {
@@ -467,8 +498,10 @@ void SequenceStrip::changeEvent(QEvent *event) {
     if (event->type() == QEvent::FontChange) {
         measure();
         layoutTokens();
-    } else if (event->type() == QEvent::PaletteChange)
+    } else if (event->type() == QEvent::PaletteChange) {
+        overviewDirty = true;
         update();
+    }
 }
 bool SequenceStrip::event(QEvent *event) {
     if (event->type() == QEvent::ToolTip) {
@@ -703,5 +736,19 @@ void SequenceTrack::refreshSummary() {
     }
     summary->setText(parts.join(" · "));
     summary->setToolTip(summary->text());
+}
+void SequenceTrack::applyChromeStyle() {
+    setStyleSheet(chromeRules(R"(
+        #sequenceTrack { background: @base; border-bottom: 1px solid @line; }
+        QLabel { color: @muted; }
+        QLabel#sequenceSummary { color: @text; }
+        QToolButton { border: none; border-radius: 5px; padding: 3px 6px; color: @text; }
+        QToolButton:hover { background: @hover; }
+        QToolButton:checked { background: @tint; color: @accentText; font-weight: bold; }
+        QToolButton#sequenceChain { border: 1px solid @line; padding: 2px 18px 2px 7px; }
+        QToolButton#sequenceChain::menu-indicator { subcontrol-origin: padding; subcontrol-position: center right;
+                                                    right: 5px; }
+    )",
+                              palette()));
 }
 } // namespace mf

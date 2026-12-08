@@ -6,43 +6,38 @@
 #include "ui/selection_controls.h"
 #include <QHash>
 #include <QWidget>
-class QStatusBar;
-class QComboBox;
-class QLineEdit;
-class QListWidget;
-class QTabWidget;
-class QLabel;
-class QCheckBox;
-class QDoubleSpinBox;
-class QSpinBox;
-class QPushButton;
-class QTableWidget;
-class QMenu;
-class QTimer;
+class QAction;
+class QActionGroup;
 class QButtonGroup;
+class QCheckBox;
+class QComboBox;
+class QDoubleSpinBox;
+class QFrame;
+class QLabel;
+class QMenu;
+class QPushButton;
 class QSplitter;
 class QStackedWidget;
+class QTabWidget;
 class QToolButton;
-class QActionGroup;
-class QFrame;
 namespace mf {
+class AttributesPage;
 class CandidateControls;
-class SettingsCard;
-class ViewControls;
+class ChargePage;
+class CoordinationPage;
 class CoordinatesPanel;
-class SequenceTrack;
+class EditPage;
 class PartPalette;
 class PropertyPage;
+class ResiduePage;
+class SequenceTrack;
 class TransformPage;
-class AttributesPage;
-class ChargePage;
+class ViewControls;
 
 // Owns the molecular workspace as the composer of its parts: the 3D view with the tools and overlays,
-// the selection, the layouts with the coordinate table (CoordinatesPanel), and the pages of properties
-// that hold the options of its tools ("編集", "配位", "残基": molecule_properties.cpp). It connects the
-// parts that are widgets of their own: the palette with the user's parts (PartPalette), the pages
-// that need only the editor context and the selection (TransformPage, AttributesPage, ChargePage on
-// the PropertyPage they share) and the dialogs of the tools (molecule_dialogs.h).
+// the selection, the layouts with the coordinate table (CoordinatesPanel), the palette with the user's
+// parts (PartPalette), the six PropertyPage subclasses ("編集", "変形", "属性", "配位", "残基", "電荷")
+// and the tool dialogs (molecule_dialogs.h).
 // Document transactions stay in the application session, which this panel does not see: it reads the
 // document and its candidate through the editor context and asks that for edits.
 class MoleculePanel : public QWidget {
@@ -93,51 +88,42 @@ class MoleculePanel : public QWidget {
     WorkspaceActions &workspace;
     AtomIds selected;
     QVector<AtomIds> monitors;
-    bool refreshing = false;
     MoleculeView *view = nullptr;
     CoordinatesPanel *coordinates = nullptr;
     QWidget *propertyColumn = nullptr;
     QButtonGroup *toolGroup = nullptr; // The editing tools in the rail at the left of "1 分子".
-    QComboBox *toolBondKind = nullptr; // In the option bar of the bond and place tools; mirrors bondKind.
+    QComboBox *toolBondKind = nullptr; // In the option bar of the bond and place tools; mirrors editPage's.
     QButtonGroup *unitGroup = nullptr; // Selection unit.
-    QComboBox *elementBox = nullptr, *bondKind = nullptr;
-    QListWidget *residueList = nullptr;
     // The pages at the right of "1 分子"; segments above them switch the hidden tab bar.
     QTabWidget *properties = nullptr;
     QButtonGroup *propertyGroup = nullptr;
     QList<PropertyPage *> propertyPages; // In the order of their tabs.
+    EditPage *editPage = nullptr;
     TransformPage *transformPage = nullptr;
     AttributesPage *attributesPage = nullptr;
+    CoordinationPage *coordinationPage = nullptr;
+    ResiduePage *residuePage = nullptr;
     ChargePage *chargePage = nullptr;
     ViewControls *viewControls = nullptr;
     QLabel *measurement = nullptr, *mouseHint = nullptr, *measureTitle = nullptr, *dimensionLabel = nullptr,
-           *selectionTitle = nullptr, *selectionList = nullptr, *candidateChanges = nullptr,
            *toolPart = nullptr;
-    QCheckBox *deleteTerminate = nullptr;      // "削除後に水素で終端化" in the edit panel,
-    QCheckBox *toolDeleteTerminate = nullptr;  // and the same in the option bar of the delete tool.
-    QDoubleSpinBox *toolChargeValue = nullptr; // The point-charge tool's charge; mirrors the charge page's.
+    QCheckBox *toolDeleteTerminate = nullptr;  // In the option bar of the delete tool; mirrors editPage's.
+    QDoubleSpinBox *toolChargeValue = nullptr; // The point-charge tool's charge; mirrors chargePage's.
     CandidateControls *banner = nullptr;
     // Above the 3D view: the options of the current tool, or the candidate in their place.
     QStackedWidget *topRow = nullptr;
     QSplitter *moleculeSplit = nullptr;         // The 3D view over the coordinate table.
     QComboBox *moleculeLayout = nullptr;        // "view", "both" or "table", behind the segments under them.
-    SettingsCard *positionCard = nullptr;       // "座標（1原子）", hidden while the table is shown.
     PartPalette *partPalette = nullptr;         // The palette of parts, folded with
     QToolButton *paletteToggle = nullptr;       // "パレット" at the bottom of the tool rail.
     QHash<QString, QWidget *> toolOptionGroups; // Option bar groups by object name.
     SequenceTrack *sequence = nullptr;          // The residues between the options and the 3D view.
-    QWidget *measureCard = nullptr, *candidateCard = nullptr;
+    QWidget *measureCard = nullptr;
     QAction *showHydrogens = nullptr, *showIndices = nullptr;
     QActionGroup *labelModes = nullptr;
-    QCheckBox *autoH = nullptr, *keepSelection = nullptr, *keepTool = nullptr;
+    QCheckBox *autoH = nullptr, *keepTool = nullptr;
     QPushButton *cancelWorkerButton = nullptr;
     QDoubleSpinBox *dimension = nullptr;
-    QDoubleSpinBox *positionFields[3]{};
-    QDoubleSpinBox *distance = nullptr;
-    QSpinBox *oxidation = nullptr;
-    QLineEdit *siteInput = nullptr, *sequenceInput = nullptr;
-    QComboBox *geometryBox = nullptr, *aminoState = nullptr, *chiralityBox = nullptr, *nTerm = nullptr,
-              *cTerm = nullptr;
     ResidueId growthResidue;
     bool growthN = false;
     int ligandCandidate = 0; // The candidate serial of the ligand proposed last (proposeLigand).
@@ -152,12 +138,6 @@ class MoleculePanel : public QWidget {
     void buildViewActions();
     void connectTools();
     void connectView();
-    // The pages of properties the workspace fills itself (molecule_properties.cpp), each a page added
-    // with addPage().
-    PropertyPage *addPage(const QString &title);
-    void buildEditPanel();
-    void buildCoordinationPanel();
-    void buildResiduePanel();
     // The controls outside the pages that need atoms selected (the measurement over the view).
     SelectionControls selectionControls;
     void refreshSelectionControls();
@@ -165,11 +145,6 @@ class MoleculePanel : public QWidget {
     bool hasSelection(int count = 0);
     void showProperties(const QString &title);
     AtomIds requireSelection(int count = 0) const;
-    ResidueId selectedResidue() const;
-    AtomId selectedCenter() const;
-    PartId selectedPart() const;
-    QList<int> sites() const;
-    Template currentTemplate() const; // The part chosen in the palette.
     // The palette's part was chosen: takes the tool that places it and shows the page of its options.
     void paletteChosen(const PaletteEntry &entry);
     void place(AtomId atom, const Vec &position);
@@ -192,29 +167,7 @@ class MoleculePanel : public QWidget {
     void pasteFragment();
     EditorTool tool() const;
     void setTool(EditorTool tool);
-    PaletteEntry paletteChoice() const; // What the palette row chosen places.
     void refreshToolHint();
     void addAmino(ResidueId rid, bool n);
-
-    const Document &document() const {
-        return editorContext.document();
-    }
-    const Document &displayDocument() const {
-        return editorContext.displayDocument();
-    }
-    bool hasCandidate() const {
-        return editorContext.hasCandidate();
-    }
-    void edit(const QString &name, const std::function<void(Document &)> &operation, bool preview = false);
-    void safe(const std::function<void()> &operation);
-    void showMessage(const QString &message, int timeout = 0) const;
-    bool chemistryRunning() const;
-    void runWorker(const QString &mode, const QString &smiles = {}, const AtomIds &moving = {},
-                   int count = 10);
-    void cancelWorker();
-    void confirmCandidate();
-    void cancelCandidate();
-    bool resolveCandidate();
-    void checkMcpPath(const QString &path) const;
 };
 } // namespace mf

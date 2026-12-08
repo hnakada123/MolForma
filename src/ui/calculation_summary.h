@@ -5,6 +5,7 @@
 
 namespace mf {
 struct Document;
+struct NwchemValidation;
 // The calculation in brief, the same card at the top of the right column of "2 計算条件" and
 // "4 入力プレビュー": method / basis, the task, then composition, electrons, charge and memory.
 // The memory is set in "3 実行設定": its row links there (openLink receives "memory").
@@ -13,7 +14,7 @@ class CalculationSummary : public SettingsCard {
     // prefix: of the object names ("calculation" → calculationSummary, calculationSummaryTask, …).
     CalculationSummary(const QString &prefix, const QString &caption,
                        const std::function<void(const QString &)> &openLink, QWidget *parent = nullptr);
-    void update(const Document &document);
+    void update(const Document &document, const NwchemValidation *validation = nullptr);
 
   private:
     QLabel *title, *task, *formula, *electrons, *charge, *memory;

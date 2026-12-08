@@ -8,31 +8,24 @@
 #include <QWidget>
 #include <optional>
 class QAction;
-class QCheckBox;
 class QComboBox;
 class QFrame;
-class QGridLayout;
 class QLabel;
 class QLineEdit;
-class QPlainTextEdit;
 class QPushButton;
 class QSplitter;
 class QStackedWidget;
 class QToolButton;
 class QTreeView;
-class QVBoxLayout;
 namespace mf {
 class NwchemRun;
 class ChoiceButtons;
-class ElidedLabel;
+class HistoryDetailView;
+class HistoryFilesView;
 class HistoryModel;
-class RunProgress;
-class SettingsCard;
 class ToolbarFit;
-// "履歴": the jobs of a job folder at the left, by day while sorted by their time, with the files of
-// the selected job below them; at the right the selected job (its energy, or the progress of the run
-// of this window, the facts of its record, a memo and the actions). Comparing adds a column of ΔE
-// against a reference job, for the jobs of the same composition, method, basis and kind of energy.
+// "履歴": orchestrates the job list (HistoryModel + HistoryJobDelegate), collapsible file viewer
+// (HistoryFilesView), right-rail details (HistoryDetailView), root switching, scanning, and job actions.
 class HistoryPanel : public QWidget {
     Q_OBJECT
   public:
@@ -50,14 +43,11 @@ class HistoryPanel : public QWidget {
         return scan.active();
     }
     void reuseSelected();
-    // Prepares a calculation that goes on from the selected job (restartRequested).
     void restartSelected(const QString &mode);
-    // The listed jobs in their order, as the CSV export writes them.
     QVector<HistoryEntry> visibleEntries() const;
     void exportCsv(const QString &path) const;
     void setComparing(bool on);
     void applyChromeStyle();
-
     void cancelScan() {
         scan.cancel();
     }
@@ -66,18 +56,13 @@ class HistoryPanel : public QWidget {
         return entries.size();
     }
     QString message() const;
-
     void openResult();
     void trashSelected();
     void repairSelected();
-    // Makes a calculation that ran outside MolForma a job of this list (importExternalRun): the output
-    // of NWChem, or a job folder; the selected job saved without running when path is empty.
     void importRun(const QString &path = {});
 
   signals:
     void reuseRequested(QString directory);
-    // A calculation that goes on from the selected job: "continue", "hessian", "reuse" (see
-    // NwchemRestart) or "orbitals" (its molecular orbitals as the initial guess).
     void restartRequested(QString directory, QString mode);
     void resultsRequested(QString directory);
     void executionCommitRequested();
@@ -87,75 +72,47 @@ class HistoryPanel : public QWidget {
   protected:
     void showEvent(QShowEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
-    bool eventFilter(QObject *watched, QEvent *event) override;
 
   private:
     EditorContext &editorContext;
     UiServices &uiContext;
     const NwchemRun &run;
     HistoryScan scan;
-    QTimer timer, memoTimer;
+    QTimer timer;
     QVector<HistoryEntry> entries;
-    QStringList listed; // The job folders in the list, in their order.
+    QStringList listed;
     QString root, pendingSelection;
-    QString reference;               // The job folder whose energy ΔE refers to.
-    QString resumeKey, resumeReason; // The job and state "続きから実行を準備" was looked up for.
-    QString memoDirectory;           // The job whose memo is in the memo field.
+    QString reference;
     QSet<QString> changedJobs;
     QHash<QString, std::optional<HistoryMolecule>> molecules;
-    struct LogStamp {
-        QString directory;
-        qint64 size = -1, modifiedMs = -1;
-        bool exists = false;
-        bool operator==(const LogStamp &) const = default;
-    };
-    LogStamp logStamps[2]; // 0: output.out, 1: stderr.err
-    bool followsExecution = true, scanned = false, comparing = false, loadingMemo = false;
-    bool filesOpen = true, filesOpenBeforeComparing = true, grouped = true;
-    bool compactToolbar = false; // Narrow: the folder without its note, icons without names.
-    bool narrowList = false;     // Narrow: the task under the method, the detail column narrower.
-    ToolbarFit *toolbarFit;
+    bool followsExecution = true, scanned = false, comparing = false;
+    bool filesOpenBeforeComparing = true, grouped = true;
+    bool compactToolbar = false;
+    bool narrowList = false;
+    ToolbarFit *toolbarFit = nullptr;
     int sortColumn = 4;
-    int filesHeight = 240;
     Qt::SortOrder sortOrder = Qt::DescendingOrder;
     // Toolbar and banner.
-    QToolButton *rootButton;
-    QAction *browseAction, *executionRootAction;
-    QLineEdit *search;
-    QComboBox *filter, *energyUnit, *fileChoice;
-    ChoiceButtons *filterButtons, *unitButtons;
-    QPushButton *compare, *cancel, *refreshButton, *repairAll;
-    QAction *csv;
-    QFrame *orphanBanner;
-    QLabel *orphanText, *repairNote;
-    // The list and the files.
-    QStackedWidget *pages, *fileStack;
-    QSplitter *listSplit;
-    QTreeView *table;
-    HistoryModel *model;
-    QLabel *status, *note;
-    SettingsCard *filesCard;
-    QLabel *fileName;
-    QCheckBox *follow;
-    QToolButton *copyFile, *filesToggle;
-    QPlainTextEdit *input, *output, *errors, *record;
-    // The selected job.
-    QWidget *detail;
-    QLabel *detailEmpty, *statePill, *level, *facts;
-    ElidedLabel *title;
-    QFrame *energyBox, *progressBox, *repairBox, *trashRow;
-    QLabel *energyCaption, *energyValue, *energySuffix, *energyNote, *progressTiming;
-    RunProgress *progress;
-    QGridLayout *factGrid, *actionGrid;
-    QWidget *memoBox;
-    QPlainTextEdit *memo;
-    QLabel *memoStatus, *trashNote;
-    QPushButton *resume, *next, *registerRun;
-    QPushButton *viewer, *reuse, *folder, *stop, *repair, *trash, *setReference, *showExecution,
-        *stopComparing;
-    // The empty folder.
-    QLabel *emptyTitle, *emptyText, *emptyExecution;
-    QPushButton *emptyBack;
+    QToolButton *rootButton = nullptr;
+    QAction *browseAction = nullptr, *executionRootAction = nullptr, *csv = nullptr;
+    QLineEdit *search = nullptr;
+    QComboBox *filter = nullptr, *energyUnit = nullptr;
+    ChoiceButtons *filterButtons = nullptr, *unitButtons = nullptr;
+    QPushButton *compare = nullptr, *cancel = nullptr, *refreshButton = nullptr, *repairAll = nullptr;
+    QFrame *orphanBanner = nullptr;
+    QLabel *orphanText = nullptr;
+    // List, files, and detail subviews.
+    QStackedWidget *pages = nullptr;
+    QSplitter *listSplit = nullptr;
+    QTreeView *table = nullptr;
+    HistoryModel *model = nullptr;
+    QLabel *status = nullptr, *note = nullptr;
+    HistoryFilesView *filesView = nullptr;
+    HistoryDetailView *detailView = nullptr;
+    // Empty folder page.
+    QLabel *emptyTitle = nullptr, *emptyText = nullptr, *emptyExecution = nullptr;
+    QPushButton *emptyBack = nullptr;
+
     const HistoryEntry *entry(const QString &directory) const;
     const HistoryEntry *selectedEntry() const;
     QString activeDirectory() const;
@@ -165,18 +122,12 @@ class HistoryPanel : public QWidget {
     void updateToolbar();
     void showEmptyPage();
     void showDetails();
-    void showEnergy(const HistoryEntry &e, bool owned);
-    void showFacts(const HistoryEntry &e, bool owned);
-    void arrangeActions(const HistoryEntry *e, bool owned);
     void updateLive();
     void updateActions();
-    void updateLogs(bool force = false);
     void setFilesOpen(bool open, bool remember = true);
     void fitDetail();
-    void saveMemo();
-
+    void saveMemo(const QString &directory, const QString &text);
     void repairOrphans();
-    // Marks an orphaned record "interrupted", or starts a supervisor again for a remote run.
     void repairOrReconnect(const QString &directory);
 };
 } // namespace mf

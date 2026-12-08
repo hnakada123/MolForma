@@ -234,15 +234,18 @@ int main(int argc, char **argv) {
                     });
                 });
         }
-        std::unique_ptr<mf::McpServer> server;
         std::unique_ptr<mf::McpGui> gui;
+        std::unique_ptr<mf::McpServer> server;
         std::unique_ptr<mf::McpStdioTransport> transport;
         if (parser.isSet("mcp-gui")) {
             gui = std::make_unique<mf::McpGui>(window, policy);
             server = std::make_unique<mf::McpServer>(gui->editor(), policy);
             transport = std::make_unique<mf::McpStdioTransport>(server.get());
             QObject::connect(transport.get(), &mf::McpStdioTransport::finished, &app,
-                             [&window, keep = policy.keepRuns](int code) {
+                             [&window, gui = gui.get(), keep = policy.keepRuns](int code) {
+                                 // Unwind any modal dialog waiting on MCP before exiting the event loop.
+                                 if (gui)
+                                     gui->closeActiveModals();
                                  // The session ends: its calculation ends with it unless it is to go on.
                                  if (keep)
                                      window.runSession().shutdown(true);

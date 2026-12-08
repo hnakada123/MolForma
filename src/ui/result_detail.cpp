@@ -113,7 +113,10 @@ QWidget *summaryTile(const QString &title, const QString &value, const QString &
         label->setWordWrap(QString(role) != "value");
         if (QString(role) == "value") {
             auto font = label->font();
-            font.setPointSizeF(font.pointSizeF() * 1.35);
+            if (font.pointSizeF() > 0)
+                font.setPointSizeF(font.pointSizeF() * 1.35);
+            else if (font.pixelSize() > 0)
+                font.setPixelSize(std::max(1, qRound(font.pixelSize() * 1.35)));
             font.setBold(true);
             label->setFont(font);
         }
@@ -144,6 +147,17 @@ void setFigureExport(ChartView *chart, UiServices &ui, QWidget *parent) {
                 return;
             ui.checkMcpPath(path);
             saveFigure(chart, path);
+        });
+    });
+}
+void setFigureExport(ScanMap *map, UiServices &ui, QWidget *parent) {
+    map->setExport([map, &ui, parent] {
+        ui.safe([&] {
+            const auto path = askFigurePath(parent, tr("グラフを保存"), map->objectName().mid(7).toLower());
+            if (path.isEmpty())
+                return;
+            ui.checkMcpPath(path);
+            saveFigure(map, path);
         });
     });
 }
