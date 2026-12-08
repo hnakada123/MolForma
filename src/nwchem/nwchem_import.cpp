@@ -113,8 +113,13 @@ NwchemImport importNwchemInput(const QString &text) {
     // The SCF thresholds of the scf block (thresh) and of the dft block (convergence energy, density
     // and gradient), read once the method is known.
     QStringList scfThresholds, dftThresholds;
-    QVector<std::pair<QString, Vec>> nebEnd; // The end of an NEB path ("geometry endgeom"), in Å.
-    int tddftRoot = 0;                       // The excited state of a TDDFT gradient ("grad; root n").
+    struct NebEndAtom {
+        QString element;
+        bool ghost = false;
+        Vec position;
+    };
+    QVector<NebEndAtom> nebEnd; // The end of an NEB path ("geometry endgeom"), in Å.
+    int tddftRoot = 0;          // The excited state of a TDDFT gradient ("grad; root n").
     for (int i = 0; i < lines.size(); ++i) {
         auto w = words(lines[i]);
         const auto keyword = w.value(0).toLower();
@@ -183,9 +188,9 @@ NwchemImport importNwchemInput(const QString &text) {
             for (const auto &line : body) {
                 const auto row = words(line);
                 double x, y, z;
-                bool ghost;
+                bool ghost = false;
                 if (row.size() >= 4 && number(row[1], x) && number(row[2], y) && number(row[3], z))
-                    nebEnd.append({tagElement(row[0], ghost), Vec(x, y, z) * scale});
+                    nebEnd.append({tagElement(row[0], ghost), ghost, Vec(x, y, z) * scale});
             }
         } else if (keyword == "geometry") {
             if (haveGeometry) {
@@ -327,6 +332,7 @@ NwchemImport importNwchemInput(const QString &text) {
                     scfThresholds << row.value(1);
             }
         } else if (keyword == "dft") {
+            bool hasCam = false;
             for (const auto &line : body) {
                 const auto row = words(line);
                 const auto option = row.value(0).toLower();
@@ -339,7 +345,9 @@ NwchemImport importNwchemInput(const QString &text) {
                     settings["functional"] = match;
                     if (match == "custom")
                         settings["xc_custom"] = row.mid(1).join(' ');
-                } else if (option == "mult")
+                } else if (option == "cam")
+                    hasCam = true;
+                else if (option == "mult")
                     multiplicity = row.value(1).toInt();
                 else if (option == "odft")
                     settings["reference"] = "uhf";
@@ -361,8 +369,7 @@ NwchemImport importNwchemInput(const QString &text) {
                                                      : row[k + 1] == "4" ? "d3bj"
                                                                          : "none";
             }
-            if (settings["functional"] == "cam-b3lyp" &&
-                !body.join('\n').contains("cam", Qt::CaseInsensitive))
+            if (settings["functional"] == "cam-b3lyp" && !hasCam)
                 notes << tr(
                     "CAM-B3LYPの交換項に対応するcamパラメータがありません。汎関数を確認してください。");
         } else if (keyword == "mp2" || keyword == "ccsd") {
@@ -383,6 +390,7 @@ NwchemImport importNwchemInput(const QString &text) {
             }
         } else if (keyword == "tddft") {
             settings["tddft"] = true;
+            bool triplets = true;
             for (const auto &line : body) {
                 const auto row = words(line);
                 const auto option = row.value(0).toLower();
@@ -393,12 +401,13 @@ NwchemImport importNwchemInput(const QString &text) {
                 else if (option == "cis")
                     settings["tddft_tda"] = true;
                 else if (option == "notriplet" || option == "singlet")
-                    settings["tddft_triplets"] = false;
+                    triplets = false;
+                else if (option == "triplet")
+                    triplets = true;
                 else if (option == "root" && row.value(1).toInt() > 0)
                     tddftRoot = row.value(1).toInt();
             }
-            if (!body.join('\n').contains("notriplet", Qt::CaseInsensitive))
-                settings["tddft_triplets"] = true;
+            settings["tddft_triplets"] = triplets;
         } else if (keyword == "cosmo") {
             settings["solvent"] = "cosmo";
             for (const auto &line : body) {
@@ -413,11 +422,31 @@ NwchemImport importNwchemInput(const QString &text) {
                     settings["solvent"] = "smd";
             }
         } else if (keyword == "relativistic") {
-            const auto block = body.join('\n').toLower();
-            settings["relativistic"] = block.contains("zora")            ? "zora"
-                                       : block.contains("douglas-kroll") ? "dkh"
-                                       : block.contains("x2c")           ? "x2c"
-                                                                         : "none";
+            QString mode = "none";
+            for (const auto &line : body) {
+                const auto row = words(line);
+                const auto option = row.value(0).toLower();
+                QString kind;
+                if (option == "zora")
+                    kind = "zora";
+                else if (option == "douglas-kroll")
+                    kind = "dkh";
+                else if (option == "x2c")
+                    kind = "x2c";
+                else
+                    continue;
+                const auto rest = row.mid(1);
+                const bool disabled = std::any_of(rest.cbegin(), rest.cend(), [](const QString &w) {
+                    const auto low = w.toLower();
+                    return low == "off" || low == "false";
+                });
+                if (disabled) {
+                    if (mode == kind)
+                        mode = "none";
+                } else
+                    mode = kind;
+            }
+            settings["relativistic"] = mode;
         } else if (keyword == "driver") {
             for (const auto &line : body) {
                 const auto row = words(line);
@@ -666,8 +695,8 @@ NwchemImport importNwchemInput(const QString &text) {
         bool same = nebEnd.size() == d.atoms.size();
         QJsonObject end;
         for (int i = 0; same && i < d.atoms.size(); ++i) {
-            same = nebEnd[i].first == d.atoms[i].element;
-            end[d.atoms[i].id] = vectorToJson(nebEnd[i].second);
+            same = nebEnd[i].element == d.atoms[i].element && nebEnd[i].ghost == d.atoms[i].ghost;
+            end[d.atoms[i].id] = vectorToJson(nebEnd[i].position);
         }
         if (same) {
             auto stored = d.data["nwchem"].toObject();

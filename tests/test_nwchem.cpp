@@ -2187,6 +2187,75 @@ class NwchemTest : public QObject {
         QVERIFY(!nwchemInput(next).contains("property"));
         QCOMPARE(nwchemAdvanced(next)["vectors_output"].toString(), "orbitals.movecs");
     }
+    void phase0NwchemRegressions() {
+        // 1. CAM-B3LYP missing-cam warning fires when the cam directive is absent (xcamb88 alone does not
+        // mask
+        //    it) and does not fire when cam is present.
+        const auto camWithoutDirective = importNwchemInput(
+            "geometry\n H 0 0 0\n H 0 0 0.74\nend\n"
+            "dft\n xc xcamb88 1.00 lyp 0.81 vwn_5 0.19 hfexch 1.00\nend\ntask dft energy\n");
+        QCOMPARE(nwchemSettings(camWithoutDirective.document)["functional"].toString(), QString("cam-b3lyp"));
+        QVERIFY2(camWithoutDirective.notes.join('\n').contains("camパラメータ"),
+                 qPrintable(camWithoutDirective.notes.join('\n')));
+        const auto camWithDirective = importNwchemInput(
+            "geometry\n H 0 0 0\n H 0 0 0.74\nend\n"
+            "dft\n xc xcamb88 1.00 lyp 0.81 vwn_5 0.19 hfexch 1.00\n cam 0.33 cam_alpha 0.19 cam_beta 0.46\n"
+            "end\ntask dft energy\n");
+        QVERIFY2(!camWithDirective.notes.join('\n').contains("camパラメータ"),
+                 qPrintable(camWithDirective.notes.join('\n')));
+
+        // 2. TDDFT "singlet" disables triplets instead of being clobbered by !contains("notriplet").
+        const auto tddftSinglet =
+            importNwchemInput("geometry\n H 0 0 0\n H 0 0 0.74\nend\ndft\n xc b3lyp\nend\n"
+                              "tddft\n nroots 5\n singlet\nend\ntask tddft energy\n");
+        QCOMPARE(nwchemSettings(tddftSinglet.document)["tddft_triplets"].toBool(), false);
+        const auto tddftTriplet =
+            importNwchemInput("geometry\n H 0 0 0\n H 0 0 0.74\nend\ndft\n xc b3lyp\nend\n"
+                              "tddft\n nroots 5\n triplet\nend\ntask tddft energy\n");
+        QCOMPARE(nwchemSettings(tddftTriplet.document)["tddft_triplets"].toBool(), true);
+
+        // 3. Relativistic "off" / "false" is not imported as enabled.
+        const auto relOff = importNwchemInput(
+            "geometry\n H 0 0 0\n H 0 0 0.74\nend\nrelativistic\n zora off\nend\ntask dft energy\n");
+        QCOMPARE(nwchemSettings(relOff.document)["relativistic"].toString(), QString("none"));
+        const auto relOn = importNwchemInput(
+            "geometry\n H 0 0 0\n H 0 0 0.74\nend\nrelativistic\n zora on\nend\ntask dft energy\n");
+        QCOMPARE(nwchemSettings(relOn.document)["relativistic"].toString(), QString("zora"));
+
+        // 4. NEB endgeom rejects real vs ghost atom mismatch and accepts matching ghosts.
+        const auto nebMismatch =
+            importNwchemInput("geometry\n H 0 0 0\n H 0 0 0.74\nend\n"
+                              "geometry endgeom\n bqH 0 0 0\n H 0 0 0.80\nend\ntask dft neb\n");
+        QVERIFY(nwchemSettings(nebMismatch.document)["neb_end"].toObject().isEmpty());
+        QVERIFY(nebMismatch.notes.join('\n').contains("NEBの終点"));
+        const auto nebMatch =
+            importNwchemInput("geometry\n bqH 0 0 0\n H 0 0 0.74\n H 0 0 1.48\nend\n"
+                              "geometry endgeom\n bqH 0 0 0\n H 0 0 0.80\n H 0 0 1.60\nend\ntask dft neb\n");
+        QCOMPARE(nwchemSettings(nebMatch.document)["neb_end"].toObject().size(), 3);
+
+        // 5. followupDocument clears restart and fragment_guess so restart + followup validates cleanly.
+        auto d = water();
+        setNwchemSetting(d, "task", "saddle");
+        setNwchemSetting(d, "method", "dft");
+        setNwchemSetting(d, "followup", true);
+        setNwchemSetting(d, "followup_method", "dft");
+        setNwchemSetting(d, "followup_basis", "def2-tzvp");
+        setNwchemSetting(d, "restart",
+                         QJsonObject{{"mode", "hessian"},
+                                     {"job", "/tmp/prev-freq"},
+                                     {"geometry", nwchemRestartDigest(d, true)}});
+        const auto report = validateNwchem(d);
+        QVERIFY2(report.errors.isEmpty(), qPrintable(report.errors.join('\n')));
+        // Continued optimization + followup also validates without spurious followup.restart.tasks errors.
+        setNwchemSetting(d, "task", "optimize");
+        setNwchemSetting(d, "restart",
+                         QJsonObject{{"mode", "continue"},
+                                     {"job", "/tmp/prev-opt"},
+                                     {"geometry", nwchemRestartDigest(d, true)},
+                                     {"done", QJsonArray{"task dft optimize"}}});
+        const auto contReport = validateNwchem(d);
+        QVERIFY2(contReport.errors.isEmpty(), qPrintable(contReport.errors.join('\n')));
+    }
 };
 int main(int argc, char **argv) {
     if (const int code = resultWorkerMain(argc, argv); code >= 0)

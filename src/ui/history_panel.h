@@ -103,6 +103,13 @@ class HistoryPanel : public QWidget {
     QString memoDirectory;           // The job whose memo is in the memo field.
     QSet<QString> changedJobs;
     QHash<QString, std::optional<HistoryMolecule>> molecules;
+    struct LogStamp {
+        QString directory;
+        qint64 size = -1, modifiedMs = -1;
+        bool exists = false;
+        bool operator==(const LogStamp &) const = default;
+    };
+    LogStamp logStamps[2]; // 0: output.out, 1: stderr.err
     bool followsExecution = true, scanned = false, comparing = false, loadingMemo = false;
     bool filesOpen = true, filesOpenBeforeComparing = true, grouped = true;
     bool compactToolbar = false; // Narrow: the folder without its note, icons without names.
@@ -163,7 +170,7 @@ class HistoryPanel : public QWidget {
     void arrangeActions(const HistoryEntry *e, bool owned);
     void updateLive();
     void updateActions();
-    void updateLogs();
+    void updateLogs(bool force = false);
     void setFilesOpen(bool open, bool remember = true);
     void fitDetail();
     void saveMemo();

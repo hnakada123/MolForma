@@ -44,7 +44,9 @@ void validateValue(const QJsonValue &value, const QJsonObject &schema, const QSt
         fail(path + ": incorrect value type");
     if (value.isDouble() &&
         ((schema.contains("minimum") && value.toDouble() < schema["minimum"].toDouble()) ||
-         (schema.contains("maximum") && value.toDouble() > schema["maximum"].toDouble())))
+         (schema.contains("maximum") && value.toDouble() > schema["maximum"].toDouble()) ||
+         (schema.contains("exclusiveMinimum") && value.toDouble() <= schema["exclusiveMinimum"].toDouble()) ||
+         (schema.contains("exclusiveMaximum") && value.toDouble() >= schema["exclusiveMaximum"].toDouble())))
         fail(path + ": value out of range");
     if (schema.contains("enum") && !schema["enum"].toArray().contains(value))
         fail(path + ": unsupported value");
@@ -65,13 +67,16 @@ void validateValue(const QJsonValue &value, const QJsonObject &schema, const QSt
         if (a.size() < schema["minItems"].toInt() ||
             (schema.contains("maxItems") && a.size() > schema["maxItems"].toInt()))
             fail(path + ": invalid array length");
+        const bool unique = schema["uniqueItems"].toBool();
         QSet<QByteArray> seen;
         for (const auto &v : a) {
             validateValue(v, schema["items"].toObject(), path + "[]");
-            const auto key = QJsonDocument(QJsonArray{v}).toJson(QJsonDocument::Compact);
-            if (schema["uniqueItems"].toBool() && seen.contains(key))
-                fail(path + ": duplicate item");
-            seen.insert(key);
+            if (unique) {
+                const auto key = QJsonDocument(QJsonArray{v}).toJson(QJsonDocument::Compact);
+                if (seen.contains(key))
+                    fail(path + ": duplicate item");
+                seen.insert(key);
+            }
         }
     }
 }

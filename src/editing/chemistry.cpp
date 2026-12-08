@@ -176,6 +176,9 @@ Document fromOB(OBMol &mol, bool readResidues, const QHash<OBResidue *, QString>
                 residue.code = QString::fromStdString(r->GetName()).trimmed();
                 residue.chain = chains[chain];
                 residue.number = r->GetNum();
+                const char insertion = r->GetInsertionCode();
+                if (insertion && insertion != ' ')
+                    residue.insertionCode = QString(QChar::fromLatin1(insertion));
                 residue.matched = false;
                 residue.metadata = {{"pdb_chain", chain}};
                 residues[r] = residue;

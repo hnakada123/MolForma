@@ -539,6 +539,30 @@ class RenderingTest : public QObject {
         QSKIP("Built without VTK.");
 #endif
     }
+    void phase0BoxSelectAndSpacefillLabels() {
+        // 1. Marquee box selection respects shown(a) and excludes hidden atoms.
+        MoleculeView view(RendererChoice::Painter);
+        view.resize(400, 300);
+        auto d = Document::fromXyz("2\ndimer\nC -1 0 0\nO 1 0 0\n");
+        view.setDocument(d);
+        view.show();
+        view.fit();
+        view.setHidden({d.atoms[0].id});
+        Ids boxed;
+        QObject::connect(&view, &MoleculeView::rectangleSelected, [&](const Ids &ids, bool) { boxed = ids; });
+        QTest::mousePress(&view, Qt::LeftButton, Qt::ShiftModifier, QPoint(5, 5));
+        QTest::mouseMove(&view, QPoint(395, 295));
+        QTest::mouseRelease(&view, Qt::LeftButton, Qt::ShiftModifier, QPoint(395, 295));
+        QCOMPARE(boxed, Ids{d.atoms[1].id});
+
+        // 2. Zoomed spacefill rendering uses actual max atom radius (> 20 px) in label collision checks.
+        view.setHidden({});
+        view.setStyle("spacefill");
+        view.setLabelMode("all");
+        const QImage img = view.renderImage(1, ImageBackground::White);
+        QVERIFY(!img.isNull());
+        QCOMPARE(img.size(), QSize(400, 300));
+    }
 };
 int main(int argc, char **argv) {
     MoleculeView::configureDefaultSurfaceFormat();

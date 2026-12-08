@@ -8,6 +8,8 @@
 #include "nwchem/nwchem_plan.h"
 #include "nwchem/nwchem_queue.h"
 #include "nwchem/nwchem_restart.h"
+#include "nwchem/result_files.h"
+#include "nwchem/run_record.h"
 #include "results/nwchem_log.h"
 #include "results/results.h"
 #include "run_support.h"
@@ -1131,6 +1133,60 @@ class RunsTest : public QObject, RunFixture {
         const auto files = QDir(data + "/Trash/files").entryList(QDir::Dirs | QDir::NoDotAndDotDot);
         QCOMPARE(files.size(), 1);
         QCOMPARE(readFile(data + "/Trash/files/" + files.first() + "/input.nw"), p.input.toUtf8());
+#endif
+    }
+    void phase0ResultFilesAndTrashRegressions() {
+        // 1. nwchemResultFiles returns all 4 visualization_files (MOLDEN, CUBE, ESP, EFIELD), not only 2.
+        QTemporaryDir tmp;
+        auto p = saveExecutionBundle(water(tmp.path()), tmp.path());
+        const QStringList vis{"molforma.molden", "molforma.cube", "molforma_esp_grid.cube",
+                              "molforma_efield_grid.cube"};
+        for (const auto &name : vis)
+            writeFile(p.directory + '/' + name, "data\n");
+        auto rec = readRunRecord(p.directory, RecordCheck::Json);
+        rec["visualization_files"] = QJsonArray::fromStringList(vis);
+        writeRunRecord(p.directory, rec);
+        const auto found = nwchemResultFiles(p.directory);
+        for (const auto &name : vis)
+            QVERIFY2(found.contains(name), qPrintable("missing " + name + " in " + found.join(", ")));
+
+#ifdef Q_OS_LINUX
+        // 2. trashHistoryEntry uses executionRunGone (handles remote runs & live supervisors accurately).
+        const auto saved = qgetenv("XDG_DATA_HOME");
+        struct Restore {
+            QByteArray value;
+            ~Restore() {
+                if (value.isNull())
+                    qunsetenv("XDG_DATA_HOME");
+                else
+                    qputenv("XDG_DATA_HOME", value);
+            }
+        } restore{saved};
+        const auto data = tmp.filePath("trash-data");
+        QVERIFY(QDir().mkpath(data));
+        qputenv("XDG_DATA_HOME", data.toUtf8());
+        const auto jobsRoot = tmp.filePath("remote-jobs");
+        // Live supervisor (this process), no top-level pid: must NOT be trashable.
+        const auto live = saveExecutionBundle(water(jobsRoot), tmp.path());
+        auto liveRec = readRunRecord(live.directory, RecordCheck::Json);
+        liveRec["status"] = "running";
+        liveRec["supervisor"] = executionProcessIdentity(QCoreApplication::applicationPid());
+        liveRec["remote"] = QJsonObject{{"host", QJsonObject{{"name", "cluster"}, {"scheduler", "slurm"}}}};
+        writeRunRecord(live.directory, liveRec);
+        QVERIFY_THROWS_EXCEPTION(std::runtime_error, trashHistoryEntry(live.directory, jobsRoot, {}));
+        QVERIFY(QFileInfo::exists(live.directory));
+
+        // Orphaned remote run (dead supervisor pid, no top-level pid): MUST be trashable.
+        const auto orphan = saveExecutionBundle(water(jobsRoot), tmp.path());
+        auto orphanRec = readRunRecord(orphan.directory, RecordCheck::Json);
+        orphanRec["status"] = "running";
+        orphanRec["supervisor"] =
+            QJsonObject{{"host", QSysInfo::machineHostName()}, {"pid", 99999999}, {"started", "0"}};
+        orphanRec["remote"] = QJsonObject{{"host", QJsonObject{{"name", "cluster"}, {"scheduler", "slurm"}}}};
+        writeRunRecord(orphan.directory, orphanRec);
+        QVERIFY(readHistoryEntry(orphan.directory).orphaned);
+        trashHistoryEntry(orphan.directory, jobsRoot, {});
+        QVERIFY(!QFileInfo::exists(orphan.directory));
 #endif
     }
 };

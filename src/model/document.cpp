@@ -55,9 +55,14 @@ QJsonObject Atom::toJson() const {
         o["metadata"] = QJsonObject();
     return o;
 }
+// The fields of an object that MolForma does not read, kept on round trips.
+static QJsonObject unknownFields(QJsonObject o, std::initializer_list<const char *> known) {
+    for (const auto *key : known)
+        o.remove(key);
+    return o;
+}
 Atom Atom::fromJson(const QJsonObject &o) {
     Atom a;
-    a.extra = o;
     a.id = o["id"].toString(a.id);
     a.element = o["element"].toString();
     a.position = vectorFromJson(o["position"]);
@@ -71,13 +76,12 @@ Atom Atom::fromJson(const QJsonObject &o) {
     a.automaticH = o["auto_hydrogen"].toBool();
     a.stereo = o["stereo"].toString();
     mf::element(a.element);
+    a.extra =
+        unknownFields(o, {"id", "element", "position", "formal_charge", "radical", "isotope_mass_number",
+                          "mass_amu", "ghost", "fixed", "auto_hydrogen", "name", "stereo"});
+    if (a.extra["metadata"].isObject() && a.extra["metadata"].toObject().isEmpty())
+        a.extra.remove("metadata");
     return a;
-}
-// The fields of an object that MolForma does not read, kept on round trips.
-static QJsonObject unknownFields(QJsonObject o, std::initializer_list<const char *> known) {
-    for (const auto *key : known)
-        o.remove(key);
-    return o;
 }
 QJsonObject Residue::toJson() const {
     auto o = extra;
@@ -566,11 +570,11 @@ QStringList validateStructure(const Document &d) {
                 errors << tr("配位サイトの方向・距離が不正です。");
         }
     }
-    QSet<QString> pairs;
+    QSet<QPair<QString, QString>> pairs;
     for (const auto &b : bonds) {
         if (!seen.contains(b.a) || !seen.contains(b.b) || b.a == b.b)
             errors << tr("結合の参照が不正です。");
-        QString pair = b.a < b.b ? b.a + b.b : b.b + b.a;
+        const auto pair = b.a < b.b ? qMakePair(b.a, b.b) : qMakePair(b.b, b.a);
         if (pairs.contains(pair))
             errors << tr("結合が重複しています。");
         pairs.insert(pair);
@@ -722,7 +726,7 @@ Document Document::fromProject(const QJsonObject &o) {
     if (o["format"] != "molforma-project" || o["version"].toInt() != 1 || o["coordinate_units"] != "angstrom")
         fail(tr("MolFormaプロジェクト（.molforma.json、version 1）を指定してください。"));
     Document d = fromJson(o["document"].toObject());
-    d.envelope = o;
+    d.envelope = unknownFields(o, {"format", "version", "coordinate_units", "document"});
     return d;
 }
 } // namespace mf

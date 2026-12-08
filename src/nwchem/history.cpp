@@ -290,7 +290,7 @@ void trashHistoryEntry(const QString &directory, const QString &root, const QStr
         QFileInfo(info.absolutePath()).canonicalFilePath() != QFileInfo(root).canonicalFilePath())
         fail(tr("このジョブフォルダーはごみ箱へ移動できません。"));
     const auto m = manifest(directory);
-    if (runStateActive(RunRecord(m).state()) && !executionProcessGone(m))
+    if (runStateActive(RunRecord(m).state()) && !executionRunGone(m))
         fail(tr("稼働未確認・実行中のジョブは移動できません。"));
     if (!QFile::moveToTrash(directory))
         fail(tr("ごみ箱へ移動できません。保存先を確認してください。"));

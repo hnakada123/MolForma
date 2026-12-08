@@ -1146,11 +1146,13 @@ HistoryPanel::HistoryPanel(EditorContext &editorServices, UiServices &uiServices
         follow->setEnabled(index == 1 || index == 2);
         if (!filesOpen)
             setFilesOpen(true);
+        else if (index == 1 || index == 2)
+            updateLogs(false);
     });
     fileChoice->setCurrentIndex(1);
     connect(follow, &QCheckBox::toggled, this, [this](bool on) {
         if (on)
-            updateLogs();
+            updateLogs(true);
     });
     connect(copyFile, &QToolButton::clicked, this, [this] {
         QApplication::clipboard()->setText(
@@ -1224,9 +1226,11 @@ HistoryPanel::HistoryPanel(EditorContext &editorServices, UiServices &uiServices
         const auto active = activeDirectory();
         if (!active.isEmpty())
             notifyJob(active);
-        if (follow->isChecked())
-            updateLogs();
-        updateActions();
+        if (filesOpen && follow->isChecked())
+            updateLogs(false);
+        const auto *selected = selectedEntry();
+        if (!active.isEmpty() || (selected && runStateActive(selected->status)))
+            updateActions();
         updateLive();
     });
     timer.start();
@@ -1566,6 +1570,8 @@ void HistoryPanel::setFilesOpen(bool open, bool remember) {
     const int total = listSplit->height() > 0 ? listSplit->height() : 600;
     const int files = open ? filesHeight : closed;
     listSplit->setSizes({std::max(160, total - files - listSplit->handleWidth()), files});
+    if (open)
+        updateLogs(false);
 }
 void HistoryPanel::showDetails() {
     saveMemo(); // The memo of the job selected before.
@@ -1581,6 +1587,7 @@ void HistoryPanel::showDetails() {
     fitDetail();
     if (!e) {
         memoDirectory.clear();
+        logStamps[0] = logStamps[1] = {};
         for (auto *p : {input, output, errors, record})
             p->clear();
         progress->clear();
@@ -1638,7 +1645,7 @@ void HistoryPanel::showDetails() {
             showText(pair.first, QString::fromUtf8(error.what()));
         }
     }
-    updateLogs();
+    updateLogs(true);
     arrangeActions(e, owned);
     updateActions();
     updateLive();
@@ -1879,15 +1886,27 @@ void HistoryPanel::updateLive() {
     if (auto *elapsed = findChild<QLabel *>("historyFact_elapsed"))
         elapsed->setText(elapsedClock(seconds));
 }
-void HistoryPanel::updateLogs() {
+void HistoryPanel::updateLogs(bool force) {
     const auto directory = selectedDirectory();
     if (directory.isEmpty() || !detail->isVisible())
         return;
-    for (auto pair : {std::pair{output, JobFile::output}, std::pair{errors, JobFile::errors}}) {
+    const int currentTab = fileChoice->currentIndex();
+    const std::pair<QPlainTextEdit *, const char *> panes[2] = {{output, JobFile::output},
+                                                                {errors, JobFile::errors}};
+    for (int i = 0; i < 2; ++i) {
+        // Periodic timer updates only the visible log tab (1: output, 2: errors) when changed on disk.
+        if (!force && currentTab != i + 1)
+            continue;
+        const QFileInfo info(jobFile(directory, panes[i].second));
+        const LogStamp stamp{directory, info.exists() ? info.size() : -1,
+                             info.exists() ? info.lastModified().toMSecsSinceEpoch() : -1, info.exists()};
+        if (!force && logStamps[i] == stamp)
+            continue;
+        logStamps[i] = stamp;
         try {
-            showText(pair.first, historyText(directory, pair.second, true), follow->isChecked());
+            showText(panes[i].first, historyText(directory, panes[i].second, true), follow->isChecked());
         } catch (const std::exception &error) {
-            showText(pair.first, QString::fromUtf8(error.what()));
+            showText(panes[i].first, QString::fromUtf8(error.what()));
         }
     }
 }

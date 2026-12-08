@@ -83,8 +83,12 @@ bool isTag(const Token &t) {
 bool reserved(const Token &t) {
     if (t.quoted || t.text.size() < 5 || !QByteArrayView("dlsgDLSG").contains(t.text.front()))
         return false;
-    for (const QByteArrayView word : {"data_", "loop_", "save_", "global_", "stop_"})
-        if (t.text.size() >= word.size() && t.text.first(word.size()).compare(word, Qt::CaseInsensitive) == 0)
+    for (const QByteArrayView prefix : {"data_", "save_"})
+        if (t.text.size() >= prefix.size() &&
+            t.text.first(prefix.size()).compare(prefix, Qt::CaseInsensitive) == 0)
+            return true;
+    for (const QByteArrayView exact : {"loop_", "global_", "stop_"})
+        if (t.text.compare(exact, Qt::CaseInsensitive) == 0)
             return true;
     return false;
 }
@@ -114,7 +118,7 @@ template <class Reader> void readBlock(const QByteArray &text, Reader &reader) {
             more = tokens.next(token);
         } else if (!reserved(token)) {
             fail(tr("CIFの%1行目の値に項目名がありません。").arg(token.line));
-        } else if (lower(token.text).startsWith("loop_")) {
+        } else if (token.text.compare("loop_", Qt::CaseInsensitive) == 0) {
             const int line = token.line;
             QList<QByteArray> tags;
             while ((more = tokens.next(token)) && isTag(token))

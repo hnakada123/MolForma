@@ -604,7 +604,10 @@
     "%1 を読み込んでいます…": "Reading %1…",
     "元素の分からない原子（PDBのUNX: 未知の原子・イオンなど）は読み込みませんでした:\n%1": "Atoms of unknown elements (such as UNX, an unknown atom or ion in the PDB) were not read:\n%1",
     "選んだ鎖・成分に原子がありません。": "The chosen chains and components have no atoms.",
+    "%1 は %2 MiB を超えるため読み込めません。": "%1 exceeds %2 MiB and cannot be read.",
+    "%1 は読込上限（%2 バイト）を超えるため読み込めません。": "%1 exceeds the read limit (%2 bytes) and cannot be read.",
     "%1 は展開すると %2 MiB を超えるため読み込めません。": "%1 exceeds %2 MiB when decompressed and cannot be read.",
+    "%1 は展開すると読込上限（%2 バイト）を超えるため読み込めません。": "%1 exceeds the read limit (%2 bytes) when decompressed and cannot be read.",
     "%1 をgzipの圧縮データとして読めません（壊れているか、途中で切れています）。": "%1 cannot be read as gzip-compressed data (it is damaged or cut short).",
     "圧縮したプロジェクトは開けません。展開してから開いてください。": "Compressed projects cannot be opened. Decompress the file first.",
     "QPainter（CPU）": "QPainter (CPU)",
@@ -3615,5 +3618,6 @@
     "1ファイルへの結果保存はNWChemの出力に対応しています。": "Single-file result saving supports NWChem output.",
     "元のログとは別のファイル名で保存してください。": "Save with a different filename from the original logs.",
     "結果を1ファイルに保存…": "Save results in one file…",
-    "結果を1ファイルに保存": "Save results in one file"
+    "結果を1ファイルに保存": "Save results in one file",
+    "回収したファイルを保存できません。": "Could not save the retrieved files."
 }

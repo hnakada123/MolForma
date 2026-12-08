@@ -18,6 +18,7 @@
 #include "ui/main_window.h"
 #include "ui/remote_hosts_dialog.h"
 #include "ui/setting_navigation.h"
+#include <QScopeGuard>
 #include <QtTest>
 #include <QtWidgets>
 #ifdef Q_OS_UNIX
@@ -1358,6 +1359,105 @@ class ExecutionTest : public QObject, RunFixture {
             return true;
         };
         QTRY_VERIFY_WITH_TIMEOUT(childrenGone(), 10000);
+#endif
+    }
+    void phase0RemoteSupervisorRegressions() {
+#ifndef Q_OS_UNIX
+        QSKIP("The stand-in ssh runs its commands with /bin/sh.");
+#else
+        if (!fakeRemote())
+            QSKIP("No stand-in ssh.");
+        const auto bin = files.filePath("fake bin");
+        // 1. Array job ID containing brackets ("42[1]") is quoted in PBS qstat/qdel and never glob-expanded.
+        const QMap<QString, QByteArray> pbsScripts{
+            {"qsub",
+             "#!/bin/sh\n"
+             "touch 421\n" // Decoy file: unquoted 42[1] would glob-expand to 421!
+             "if [ -n \"$MOLFORMA_STUCK_JOB\" ]; then\n"
+             "  echo '42[1]'\n"
+             "  exit 0\n"
+             "fi\n"
+             "if [ -n \"$MOLFORMA_DELAY_JOB\" ]; then\n"
+             "  (i=0; while [ ! -f \"$MOLFORMA_DELAY_JOB\" ] && [ \"$i\" -lt 400 ]; do sleep 0.05; "
+             "i=$((i + 1)); done; bash \"$1\") > /dev/null 2>&1 < /dev/null &\n"
+             "  echo '42[1]'\n"
+             "  exit 0\n"
+             "fi\n"
+             "bash \"$1\" > /dev/null 2>&1 < /dev/null &\n"
+             "echo '42[1]'\n"},
+            {"qstat", "#!/bin/sh\n"
+                      "[ \"$1\" = \"-f\" ] && shift\n"
+                      "if [ \"$1\" != '42[1]' ]; then echo \"BAD_ID:$1\" >&2; exit 2; fi\n"
+                      "if [ -f exit_code ]; then echo 'job_state = C'; else echo 'job_state = R'; fi\n"},
+            {"qdel", "#!/bin/sh\n"
+                     "if [ \"$1\" != '42[1]' ]; then echo \"BAD_ID:$1\" >&2; exit 2; fi\n"
+                     "touch \"$HOME/.qdel-called\"\n"}};
+        for (auto it = pbsScripts.begin(); it != pbsScripts.end(); ++it) {
+            const auto path = bin + '/' + it.key();
+            writeFile(path, it.value());
+            QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        }
+        auto pbs = destination("pbs-cluster", "pbs");
+        pbs.executable = helper;
+        pbs.interval = 10;
+        saveRemoteHosts({pbs});
+
+        NwchemRun run;
+        run.setSupervisor(supervisor());
+        run.start(remoteDocument("pbs-cluster"), files.path());
+        QTRY_VERIFY_WITH_TIMEOUT(!run.active(), 60000);
+        QVERIFY2(run.state() == RunState::Finished, QJsonDocument(run.plan().manifest).toJson().constData());
+        QCOMPARE(run.plan().manifest["remote"].toObject()["job"].toString(), QString("42[1]"));
+
+        // 2. Second stop.request after cancelSent aborts waiting immediately with RunState::Interrupted.
+        qputenv("MOLFORMA_STUCK_JOB", "1");
+        const auto unsetStuck = qScopeGuard([] { qunsetenv("MOLFORMA_STUCK_JOB"); });
+        run.start(remoteDocument("pbs-cluster"), files.path());
+        QTRY_VERIFY_WITH_TIMEOUT(run.plan().manifest["remote"].toObject()["phase"].toString() == "submitted",
+                                 30000);
+        const auto jobDir = run.plan().directory;
+        run.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(run.plan().manifest["remote"].toObject()["cancelled"].toString() == "stop",
+                                 30000);
+        QVERIFY(run.active());
+        // Second stop request asks to stop waiting for the results instead of hanging forever.
+        QVERIFY(requestRunStop(jobDir));
+        QTRY_VERIFY_WITH_TIMEOUT(!run.active(), 15000);
+        QCOMPARE(run.state(), RunState::Interrupted);
+        QVERIFY(run.plan().manifest["error"].toString().contains("回収しないまま停止"));
+        qunsetenv("MOLFORMA_STUCK_JOB");
+
+        // 3. retrieve() failure (unreplaceable destination) reports error instead of silently succeeding.
+        const auto delayGate = files.filePath("pbs-delay.gate");
+        QFile::remove(delayGate);
+        qputenv("MOLFORMA_DELAY_JOB", delayGate.toLocal8Bit());
+        const auto unsetDelay = qScopeGuard([&] {
+            writeFile(delayGate, "go");
+            qunsetenv("MOLFORMA_DELAY_JOB");
+        });
+        run.start(remoteDocument("pbs-cluster"), files.path());
+        QTRY_VERIFY_WITH_TIMEOUT(run.plan().manifest["remote"].toObject()["phase"].toString() == "submitted",
+                                 30000);
+        const auto blockJob = run.plan().directory;
+        const auto blockedDest = blockJob + "/captured.json";
+        QVERIFY(QDir().mkpath(blockedDest));
+        writeFile(blockedDest + "/keep", "lock");
+        QFile::setPermissions(blockedDest, QFileDevice::ReadOwner | QFileDevice::ExeOwner);
+        const auto restorePerm = qScopeGuard([&] {
+            QFile::setPermissions(blockedDest,
+                                  QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+            QDir(blockedDest).removeRecursively();
+        });
+        writeFile(delayGate, "go");
+        QTRY_VERIFY_WITH_TIMEOUT(
+            readObject(blockJob + "/run.json")["remote"].toObject()["message"].toString().contains(
+                "回収したファイルを保存できません"),
+            30000);
+        QVERIFY(run.active());
+        QVERIFY(requestRunStop(blockJob));
+        QTRY_VERIFY_WITH_TIMEOUT(!run.active(), 15000);
+        QCOMPARE(run.state(), RunState::Interrupted);
+        saveRemoteHosts({});
 #endif
     }
 };

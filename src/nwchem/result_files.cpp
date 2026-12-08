@@ -25,7 +25,7 @@ QStringList nwchemResultFiles(const QString &directory) {
     for (const auto &file : files)
         known.insert(QFileInfo(QDir(directory).filePath(file)).canonicalFilePath());
     const auto outputs = m["visualization_files"].toArray();
-    for (int i = 0; i < std::min(2, int(outputs.size())); ++i) {
+    for (int i = 0; i < std::min(16, int(outputs.size())); ++i) {
         const auto name = outputs[i].toString();
         const auto clean = QDir::cleanPath(name);
         if (clean == ".." || clean.startsWith("../"))

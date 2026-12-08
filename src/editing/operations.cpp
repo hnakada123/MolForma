@@ -697,23 +697,43 @@ Ids insertFragment(Document &d, const Document &fragment) {
         offset = Vec(right + 3 - left, center.y() - own.y(), center.z() - own.z());
     }
     Ids added;
-    QSet<QString> existing;
+    QSet<QString> existingAtoms, existingResidues, existingParts, existingChains;
     for (const auto &a : d.atoms)
-        existing.insert(a.id);
+        existingAtoms.insert(a.id);
+    for (const auto &r : d.residues)
+        existingResidues.insert(r.id);
+    for (const auto &p : d.parts)
+        existingParts.insert(p.id);
+    for (auto it = d.chains.cbegin(); it != d.chains.cend(); ++it)
+        existingChains.insert(it.key());
+    for (const auto &a : fragment.atoms)
+        if (existingAtoms.contains(a.id))
+            fail(tr("断片の原子IDが重複しています。"));
+    Document copy = fragment;
+    QHash<QString, QString> renamed;
+    for (const auto &r : copy.residues)
+        if (existingResidues.contains(r.id) && !renamed.contains(r.id))
+            renamed[r.id] = newId();
+    for (const auto &p : copy.parts)
+        if (existingParts.contains(p.id) && !renamed.contains(p.id))
+            renamed[p.id] = newId();
+    for (auto it = copy.chains.cbegin(); it != copy.chains.cend(); ++it)
+        if (existingChains.contains(it.key()) && !renamed.contains(it.key()))
+            renamed[it.key()] = newId();
+    if (!renamed.isEmpty())
+        copy.renameIds(renamed);
     followingCharge(d, [&] {
-        for (auto a : fragment.atoms) {
-            if (existing.contains(a.id))
-                fail(tr("断片の原子IDが重複しています。"));
+        for (auto a : copy.atoms) {
             a.position += offset;
             d.atoms << a;
-            existing.insert(a.id);
             added << a.id;
         }
-        d.bonds += fragment.bonds;
-        d.parts += fragment.parts;
-        d.residues += fragment.residues;
-        d.centers += fragment.centers;
-        d.chains.insert(fragment.chains);
+        d.bonds += copy.bonds;
+        d.parts += copy.parts;
+        d.residues += copy.residues;
+        d.centers += copy.centers;
+        for (auto it = copy.chains.cbegin(); it != copy.chains.cend(); ++it)
+            d.chains.insert(it.key(), it.value());
     });
     return added;
 }

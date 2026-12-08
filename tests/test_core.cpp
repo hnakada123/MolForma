@@ -2994,6 +2994,111 @@ class CoreTest : public QObject {
         QCOMPARE(changes.moved, QSet<QString>{before.atoms[2].id});
         QVERIFY(changes.added.isEmpty() && changes.removed.isEmpty());
     }
+    void phase0CoreAndIoRegressions() {
+        // 1. readStructureFile enforces limit on plain (uncompressed) files too.
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto plainPath = temp.filePath("big.xyz");
+        writeFile(plainPath, QByteArray(2048, 'a'));
+        QVERIFY_THROWS_EXCEPTION(std::runtime_error, readStructureFile(plainPath, 1024));
+        QCOMPARE(readStructureFile(plainPath, 2048).size(), 2048);
+
+        // 2. Atom::fromJson strips known fields & empty metadata; Document::fromProject strips document from
+        //    envelope while preserving unknown fields.
+        Document d;
+        Atom a;
+        a.id = "atom-1";
+        a.element = "C";
+        a.position = Vec(1, 2, 3);
+        d.atoms << a;
+        auto project = d.project();
+        project["custom_top_level"] = "kept";
+        auto docObj = project["document"].toObject();
+        auto atomsArr = docObj["atoms"].toArray();
+        auto atomObj = atomsArr[0].toObject();
+        atomObj["unknown_atom_field"] = 42;
+        atomsArr[0] = atomObj;
+        docObj["atoms"] = atomsArr;
+        project["document"] = docObj;
+
+        Document loaded = Document::fromProject(project);
+        QVERIFY(!loaded.envelope.contains("document"));
+        QCOMPARE(loaded.envelope["custom_top_level"].toString(), QString("kept"));
+        QCOMPARE(loaded.atoms[0].extra["unknown_atom_field"].toInt(), 42);
+        QVERIFY(!loaded.atoms[0].extra.contains("position"));
+        QVERIFY(!loaded.atoms[0].extra.contains("metadata"));
+        // Editing a loaded atom back to match a fresh atom compares equal when no unknown fields differ.
+        Atom loadedClean = Atom::fromJson(a.toJson());
+        QCOMPARE(loadedClean, a);
+        loadedClean.position = Vec(4, 5, 6);
+        loadedClean.position = Vec(1, 2, 3);
+        QCOMPARE(loadedClean, a);
+
+        // Bond duplicate check does not collide on concatenated IDs ("a"+"bc" vs "ab"+"c").
+        Document bondDoc;
+        for (const auto &[id, x] : {std::pair{"a", 0.}, {"bc", 1.5}, {"ab", 3.}, {"c", 4.5}}) {
+            Atom xAtom;
+            xAtom.id = id;
+            xAtom.element = "C";
+            xAtom.position = Vec(x, 0, 0);
+            bondDoc.atoms << xAtom;
+        }
+        bondDoc.bonds << Bond{"a", "bc"} << Bond{"ab", "c"};
+        QVERIFY2(bondDoc.validate().isEmpty(), qPrintable(bondDoc.validate().join('\n')));
+
+        // 3. PDB and mmCIF imports preserve Residue::insertionCode.
+        const auto pdbPath = temp.filePath("icode.pdb");
+        writeFile(pdbPath, "ATOM      1  N   ALA A  10A      0.000   0.000   0.000  1.00  0.00           N\n"
+                           "ATOM      2  CA  ALA A  10A      1.458   0.000   0.000  1.00  0.00           C\n"
+                           "ATOM      3  C   ALA A  10A      2.009   1.420   0.000  1.00  0.00           C\n"
+                           "END\n");
+        const auto fromPdb = importStructure(pdbPath);
+        QCOMPARE(fromPdb.residues.size(), 1);
+        QCOMPARE(fromPdb.residues[0].insertionCode, QString("A"));
+
+        const auto cifPath = temp.filePath("icode_and_reserved.cif");
+        writeFile(cifPath, "data_test\n"
+                           "_entry.id global_min\n"
+                           "loop_\n"
+                           "_chem_comp.id\n"
+                           "_chem_comp.name\n"
+                           "ALA loop_1\n"
+                           "GLY stop_codon\n"
+                           "loop_\n"
+                           "_atom_site.group_PDB\n"
+                           "_atom_site.type_symbol\n"
+                           "_atom_site.label_atom_id\n"
+                           "_atom_site.label_comp_id\n"
+                           "_atom_site.auth_asym_id\n"
+                           "_atom_site.auth_seq_id\n"
+                           "_atom_site.pdbx_PDB_ins_code\n"
+                           "_atom_site.Cartn_x\n"
+                           "_atom_site.Cartn_y\n"
+                           "_atom_site.Cartn_z\n"
+                           "_atom_site.pdbx_PDB_model_num\n"
+                           "ATOM N N ALA A 10 B 0.0 0.0 0.0 1\n"
+                           "ATOM C CA ALA A 10 B 1.458 0.0 0.0 1\n"
+                           "ATOM C C ALA A 10 B 2.009 1.420 0.0 1\n");
+        const auto fromCif = importStructure(cifPath);
+        QCOMPARE(fromCif.residues.size(), 1);
+        QCOMPARE(fromCif.residues[0].insertionCode, QString("B"));
+
+        // 4. insertFragment remaps colliding chain/residue/part IDs instead of overwriting existing chains.
+        Document first;
+        buildPeptide(first, {"ALA"}, "neutral", "neutral");
+        Document second = first;
+        QHash<QString, QString> newAtomIds;
+        for (const auto &atom : second.atoms)
+            newAtomIds[atom.id] = newId();
+        second.renameIds(newAtomIds);
+        // Same chain/residue/part IDs, distinct atom IDs.
+        QCOMPARE(second.chains.keys(), first.chains.keys());
+        QCOMPARE(second.residues[0].id, first.residues[0].id);
+        insertFragment(first, second);
+        QCOMPARE(first.chains.size(), 2);
+        QCOMPARE(first.residues.size(), 2);
+        QVERIFY2(first.validate().isEmpty(), qPrintable(first.validate().join('\n')));
+    }
 };
 QTEST_APPLESS_MAIN(CoreTest)
 #include "test_core.moc"

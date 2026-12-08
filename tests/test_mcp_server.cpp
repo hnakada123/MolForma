@@ -990,6 +990,25 @@ class McpServerTest : public QObject {
         QVERIFY(failed(change(server, "set_neb_end", {{"xyz", "1\nH\nH 0 0 0\n"}, {"preview", false}})));
         QVERIFY(failed(change(server, "set_neb_end", {{"preview", false}})));
     }
+    void phase0ExclusiveMinimumSchema() {
+        McpServer server;
+        QVERIFY(!failed(change(server, "import_document",
+                               {{"format", "xyz"}, {"text", "1\nC\nC 0 0 0\n"}, {"preview", false}})));
+        const auto id = committed(server).atoms.first().id;
+        // mass schema declares exclusiveMinimum: 0, so 0 and negative values must be rejected by schema.
+        const auto zero =
+            change(server, "set_atom_properties", {{"ids", QJsonArray{id}}, {"mass", 0}, {"preview", false}});
+        QVERIFY(failed(zero));
+        QVERIFY2(text(zero).contains("value out of range"), qPrintable(text(zero)));
+        const auto neg = change(server, "set_atom_properties",
+                                {{"ids", QJsonArray{id}}, {"mass", -1.5}, {"preview", false}});
+        QVERIFY(failed(neg));
+        QVERIFY2(text(neg).contains("value out of range"), qPrintable(text(neg)));
+        const auto ok = change(server, "set_atom_properties",
+                               {{"ids", QJsonArray{id}}, {"mass", 13.0}, {"preview", false}});
+        QVERIFY2(!failed(ok), qPrintable(text(ok)));
+        QCOMPARE(committed(server).atoms.first().mass, 13.0);
+    }
 };
 int main(int argc, char **argv) {
     if (const int code = resultWorkerMain(argc, argv); code >= 0)

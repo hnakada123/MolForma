@@ -30,6 +30,9 @@ Document followupDocument(const Document &d) {
     s["constraints"] = QJsonArray();
     s["extra_input"] = "";
     s["extra_tasks"] = "";
+    s.remove("restart");
+    s.remove("fragment_guess");
+    s.remove("neb_end");
     auto advanced = s["advanced"].toObject();
     advanced.remove("vectors_guess"); // Orbitals of the first basis do not fit the second one.
     advanced.remove("vectors_input");

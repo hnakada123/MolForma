@@ -19,15 +19,17 @@ QString structureSuffix(const QString &path) {
     return QFileInfo(name).suffix();
 }
 QByteArray readStructureFile(const QString &path, qint64 limit) {
-    const auto data = readFile(path);
+    const auto data = readFile(path, limit);
     if (!compressedFile(path))
         return data;
     const auto name = QFileInfo(path).fileName();
     const auto tooLarge = [&] {
-        fail(tr("%1 は展開すると %2 MiB を超えるため読み込めません。").arg(name).arg(limit >> 20));
+        fail(limit >= (1LL << 20)
+                 ? tr("%1 は展開すると %2 MiB を超えるため読み込めません。").arg(name).arg(limit >> 20)
+                 : tr("%1 は展開すると読込上限（%2 バイト）を超えるため読み込めません。")
+                       .arg(name)
+                       .arg(limit));
     };
-    if (data.size() > limit)
-        tooLarge();
     z_stream stream{};
     if (inflateInit2(&stream, 16 + MAX_WBITS) != Z_OK) // 16: with the gzip header and trailer.
         throw std::bad_alloc();

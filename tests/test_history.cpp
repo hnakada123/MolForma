@@ -731,6 +731,40 @@ class HistoryTest : public QObject {
         widget<QCheckBox>(w, "historyFollow")->setChecked(true);
         QTRY_COMPARE(log->toPlainText(), "later\n");
     }
+    void phase0IdleTimerSkipsHiddenLogTabs() {
+        QTemporaryDir tmp;
+        auto p = saveExecutionBundle(water(tmp.path()), tmp.path());
+        writeFile(p.directory + "/output.out", "v1\n");
+        MainWindow w;
+        auto *panel = widget<HistoryPanel>(w, "historyTab");
+        panel->setRoot(tmp.path());
+        showHistory(w);
+        QTRY_VERIFY(!panel->scanning());
+        panel->selectDirectory(p.directory);
+        QTRY_VERIFY(!panel->scanning());
+        auto *log = widget<QPlainTextEdit>(w, "historyOutput");
+        auto *toggle = widget<QToolButton>(w, "historyFilesToggle");
+        auto *fileChoice = widget<QComboBox>(w, "historyFile");
+        QCOMPARE(log->toPlainText(), QString("v1\n"));
+        // Files card starts collapsed: periodic 1s timer must not read disk while collapsed.
+        QVERIFY(!toggle->isChecked());
+        writeFile(p.directory + "/output.out", "v2-updated\n");
+        QTest::qWait(1150);
+        QCOMPARE(log->toPlainText(), QString("v1\n"));
+        // Opening the files card refreshes immediately.
+        toggle->click();
+        QCOMPARE(log->toPlainText(), QString("v2-updated\n"));
+        // Switching to input.nw stops periodic polling of output.out until switched back.
+        fileChoice->setCurrentIndex(0);
+        writeFile(p.directory + "/output.out", "v3-hidden-tab\n");
+        QTest::qWait(1150);
+        QCOMPARE(log->toPlainText(), QString("v2-updated\n"));
+        fileChoice->setCurrentIndex(1);
+        QCOMPARE(log->toPlainText(), QString("v3-hidden-tab\n"));
+        // While open on output.out with follow checked, periodic polling picks up changes.
+        writeFile(p.directory + "/output.out", "v4-live-poll\n");
+        QTRY_COMPARE_WITH_TIMEOUT(log->toPlainText(), QString("v4-live-poll\n"), 2500);
+    }
 };
 int main(int argc, char **argv) {
     if (const int code = resultWorkerMain(argc, argv); code >= 0)

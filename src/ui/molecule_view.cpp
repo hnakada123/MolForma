@@ -759,21 +759,28 @@ void MoleculeView::paintContents(QPainter &p, bool overlayOnly) {
             return !a.hydrogen;
         return a.z > b.z;
     });
-    constexpr double cell = 40; // Atoms by screen cell, so the overlap test stays local.
     QHash<QPoint, QVector<int>> grid;
     QVector<std::pair<QPointF, double>> disks(doc.atoms.size(), {QPointF(), 0.});
-    if (!labels.isEmpty())
+    double maxRadius = 20;
+    if (!labels.isEmpty()) {
         for (const auto &item : std::as_const(items))
             if (item.kind == 1) {
                 const auto &a = doc.atoms[item.index];
                 const double radius = a.element == "H" && !showHydrogens ? 4 : atomRadius(item.index);
                 disks[item.index] = {screen[item.index], radius};
+                maxRadius = std::max(maxRadius, radius);
+            }
+    }
+    // Cell size scales with the largest drawn sphere (e.g., zoomed spacefill) so overlap checks stay local.
+    const double cell = std::max(40., maxRadius);
+    if (!labels.isEmpty())
+        for (const auto &item : std::as_const(items))
+            if (item.kind == 1)
                 grid[QPoint(int(std::floor(disks[item.index].first.x() / cell)),
                             int(std::floor(disks[item.index].first.y() / cell)))]
                     << item.index;
-            }
     const auto coversAtom = [&](const QRectF &box, int own) {
-        const double reach = 20; // The largest atom radius drawn.
+        const double reach = maxRadius;
         for (int x = int(std::floor((box.left() - reach) / cell));
              x <= int(std::floor((box.right() + reach) / cell)); ++x)
             for (int y = int(std::floor((box.top() - reach) / cell));
@@ -1041,7 +1048,7 @@ void MoleculeView::mouseReleaseEvent(QMouseEvent *e) {
             Ids ids;
             auto box = QRectF(press, e->position()).normalized();
             for (const auto &a : doc.atoms)
-                if ((showHydrogens || a.element != "H") && box.contains(project(a.position)))
+                if (shown(a) && (showHydrogens || a.element != "H") && box.contains(project(a.position)))
                     ids << a.id;
             emit rectangleSelected(ids, pressModifiers.testFlag(Qt::ControlModifier));
             boxing = false;
