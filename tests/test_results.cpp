@@ -102,10 +102,10 @@ class ResultsTest : public QObject, ResultFiles {
         panel->selectFrame(1);
         const auto output = files.filePath("saved.xyz");
         panel->saveGeometry(output);
-        QCOMPARE(Document::fromXyz(QString::fromUtf8(readFile(output))).atoms[1].position.z(), 2.0);
+        QCOMPARE(Document::fromXyz(QString::fromUtf8(readFile(output))).atomAt(1).position.z(), 2.0);
         widget<QSpinBox>(w, "resultsFrame")->setValue(1);
         panel->saveGeometry(output);
-        QCOMPARE(Document::fromXyz(QString::fromUtf8(readFile(output))).atoms[1].position.z(), 1.0);
+        QCOMPARE(Document::fromXyz(QString::fromUtf8(readFile(output))).atomAt(1).position.z(), 1.0);
         panel->openFile(a);
         panel->cancelLoad();
         QVERIFY(!panel->loading());
@@ -125,7 +125,7 @@ class ResultsTest : public QObject, ResultFiles {
         QCOMPARE(panel->viewerState().mode, 1);
         QTest::qWait(100);
         panel->saveGeometry(output);
-        QVERIFY(std::abs(Document::fromXyz(QString::fromUtf8(readFile(output))).atoms[1].position.z() -
+        QVERIFY(std::abs(Document::fromXyz(QString::fromUtf8(readFile(output))).atomAt(1).position.z() -
                          1.4 * BohrToAngstrom) < 1e-10);
         QCOMPARE(w.document().project(), before);
         QCOMPARE(w.history()->count(), history);
@@ -290,13 +290,13 @@ class ResultsTest : public QObject, ResultFiles {
             card.setDocument(d);
             QVERIFY(card.isHidden());
             auto *label = card.findChild<QLabel *>("resultsMeasurement");
-            emit molecule.atomClicked(d.atoms[0].id, Qt::NoModifier);
-            emit molecule.atomClicked(d.atoms[2].id, Qt::NoModifier);
+            emit molecule.atomClicked(d.atomAt(0).id, Qt::NoModifier);
+            emit molecule.atomClicked(d.atomAt(2).id, Qt::NoModifier);
             QCOMPARE(clicked.count(), 2);
             QCOMPARE(clicked[1][0].toInt(), 2);
             QVERIFY(!card.isHidden());
             QVERIFY(label->text().contains("O1 → H3") && label->text().contains("0.9103"));
-            QCOMPARE(molecule.selection(), (Ids{d.atoms[0].id, d.atoms[2].id}));
+            QCOMPARE(molecule.selection(), (AtomIds{d.atomAt(0).id, d.atomAt(2).id}));
             card.findChild<QPushButton *>("resultsPinMeasurement")->click();
             QVERIFY(molecule.selection().isEmpty());
             QVERIFY(label->text().contains("1件"));
@@ -304,7 +304,7 @@ class ResultsTest : public QObject, ResultFiles {
             auto next = Document::fromXyz("3\nwater\nO 0 0 0\nH 0.9 0 0.5\nH -0.9 0 0.5\n");
             card.setPicked({0, 1});
             card.setDocument(next);
-            QCOMPARE(molecule.selection(), (Ids{next.atoms[0].id, next.atoms[1].id}));
+            QCOMPARE(molecule.selection(), (AtomIds{next.atomAt(0).id, next.atomAt(1).id}));
             card.clear();
             card.setDocument(next);
             QVERIFY(card.isHidden() && molecule.selection().isEmpty());
@@ -321,7 +321,7 @@ class ResultsTest : public QObject, ResultFiles {
         QTRY_COMPARE_WITH_TIMEOUT(done.count(), 1, 10000);
         widget<QTabWidget>(w, "workspaceTabs")->setCurrentWidget(panel);
         auto *view = widget<MoleculeView>(w, "resultsView");
-        const auto ids = view->documentRef().ids();
+        const auto ids = view->documentRef().atomIds();
         QTRY_VERIFY(QLineF(view->atomScreenPosition(ids[0]), view->atomScreenPosition(ids[1])).length() > 25);
     }
     void outcomeTabsAndJobMolden() {
@@ -578,8 +578,8 @@ class ResultsTest : public QObject, ResultFiles {
         QVERIFY(panel->loading());
         QTRY_COMPARE_WITH_TIMEOUT(done.count(), 2, 10000);
         QCOMPARE(panel->result().source, xyz);
-        QCOMPARE(panel->result().frames[0].molecule.atoms.size(), 1);
-        const auto atomId = panel->result().frames[0].molecule.atoms[0].id;
+        QCOMPARE(panel->result().frames[0].molecule.atomCount(), 1);
+        const auto atomId = panel->result().frames[0].molecule.atomAt(0).id;
         QVERIFY(view->rect().contains(view->atomScreenPosition(atomId).toPoint()));
         // Keyboard selection also opens the newly chosen file without an extra action.
         chooser->setFocus();
@@ -1117,7 +1117,7 @@ class ResultsTest : public QObject, ResultFiles {
     void conformerSets() {
         const auto base = Document::fromXyz("3\nwater\nO 0 0 0\nH .8 0 .6\nH -.8 0 .6\n");
         auto changed = base;
-        changed.atoms[1].position.x() += .3;
+        changed.setAtomPosition(changed.atomAt(1).id, changed.atomAt(1).position + Vec(.3, 0, 0));
         MainWindow w;
         w.loadDocument(base);
         int queued = 0;
@@ -1138,7 +1138,7 @@ class ResultsTest : public QObject, ResultFiles {
         dialog.applySelected();
         QVERIFY(w.hasCandidate());
         QCOMPARE(w.document().toJson(), base.toJson());
-        QVERIFY((w.displayDocument().atoms[1].position - changed.atoms[1].position).norm() < 1e-9);
+        QVERIFY((w.displayDocument().atomAt(1).position - changed.atomAt(1).position).norm() < 1e-9);
         w.confirmCandidate();
         w.history()->undo();
         QCOMPARE(w.document().toJson(), base.toJson());
@@ -1156,8 +1156,8 @@ class ResultsTest : public QObject, ResultFiles {
                                {"geometry", d.xyz()}};
         };
         auto translated = base;
-        for (auto &a : translated.atoms)
-            a.position += Vec(2, 3, 4);
+        for (const auto &a : translated.atoms())
+            translated.setAtomPosition(a.id, a.position + Vec(2, 3, 4));
         QJsonArray records{record("a", base, -76.), record("b", translated, -75.999),
                            record("c", changed, -75.998)};
         const auto populations = conformerPopulations(records, "E", 300., .01);
@@ -1509,7 +1509,8 @@ class ResultsTest : public QObject, ResultFiles {
         QVERIFY(!sampleField(r, r.gridOrigin - r.gridAxes * Vec::Ones()));
         validateFieldOverlay(r, r);
         auto wrong = r;
-        wrong.frames[0].molecule.atoms[0].position.x() += .01;
+        auto &wrongMol = wrong.frames[0].molecule;
+        wrongMol.setAtomPosition(wrongMol.atomAt(0).id, wrongMol.atomAt(0).position + Vec(.01, 0, 0));
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, validateFieldOverlay(r, wrong));
         saveResultData(files.filePath("field.transfer"), r);
         const auto restored = loadResultData(files.filePath("field.transfer"));
@@ -1592,16 +1593,16 @@ class ResultsTest : public QObject, ResultFiles {
         const auto optimized = Document::fromXyz("3\nwater\nO 0 0 0\nH .758 0 .504\nH -.758 0 .504\n");
         auto copy = editor;
         const auto [rmsd, largest] = applyResultGeometry(copy, optimized);
-        QVERIFY((copy.atoms[1].position - Vec(.758, 0, .504)).norm() < 1e-12);
-        QCOMPARE(copy.ids(), editor.ids());
-        QCOMPARE(copy.bonds.size(), editor.bonds.size());
+        QVERIFY((copy.atomAt(1).position - Vec(.758, 0, .504)).norm() < 1e-12);
+        QCOMPARE(copy.atomIds(), editor.atomIds());
+        QCOMPARE(copy.bonds().size(), editor.bonds().size());
         QVERIFY(std::abs(largest - (Vec(.9, 0, .6) - Vec(.758, 0, .504)).norm()) < 1e-12);
         QVERIFY(rmsd > 0 && rmsd < largest);
         auto pinned = editor;
-        pinned.atoms[1].fixed = true;
+        pinned.updateAtomAt(1, [](Atom &a) { a.fixed = true; });
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, applyResultGeometry(pinned, optimized));
-        pinned.atoms[1].fixed = false;
-        pinned.atoms[0].fixed = true; // O did not move in the result.
+        pinned.updateAtomAt(1, [](Atom &a) { a.fixed = false; });
+        pinned.updateAtomAt(0, [](Atom &a) { a.fixed = true; }); // O did not move in the result.
         applyResultGeometry(pinned, optimized);
         auto other = Document::fromXyz("3\nwrong order\nH .758 0 .504\nO 0 0 0\nH -.758 0 .504\n");
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, applyResultGeometry(copy, other));
@@ -1617,12 +1618,12 @@ class ResultsTest : public QObject, ResultFiles {
         widget<QPushButton>(w, "resultsApplyStructure")->click();
         QVERIFY(w.hasCandidate());
         QCOMPARE(widget<QTabWidget>(w, "workspaceTabs")->currentIndex(), 0);
-        QVERIFY((w.displayDocument().atoms[2].position - Vec(-.758, 0, .504)).norm() < 1e-9);
-        QVERIFY((w.document().atoms[2].position - Vec(-.9, 0, .6)).norm() < 1e-12);
+        QVERIFY((w.displayDocument().atomAt(2).position - Vec(-.758, 0, .504)).norm() < 1e-9);
+        QVERIFY((w.document().atomAt(2).position - Vec(-.9, 0, .6)).norm() < 1e-12);
         w.confirmCandidate();
-        QVERIFY((w.document().atoms[2].position - Vec(-.758, 0, .504)).norm() < 1e-9);
+        QVERIFY((w.document().atomAt(2).position - Vec(-.758, 0, .504)).norm() < 1e-9);
         w.history()->undo();
-        QVERIFY((w.document().atoms[2].position - Vec(-.9, 0, .6)).norm() < 1e-12);
+        QVERIFY((w.document().atomAt(2).position - Vec(-.9, 0, .6)).norm() < 1e-12);
     }
     void prepareRecalculation() {
         auto original = Document::fromXyz("3\nwater\nO 0 0 0\nH .9 0 .6\nH -.9 0 .6\n");
@@ -1638,13 +1639,13 @@ class ResultsTest : public QObject, ResultFiles {
         QTRY_COMPARE_WITH_TIMEOUT(done.count(), 1, 10000);
         panel->prepareRecalculation();
         QVERIFY(w.hasCandidate());
-        QCOMPARE(w.document().atoms[1].id, original.atoms[1].id);
+        QCOMPARE(w.document().atomAt(1).id, original.atomAt(1).id);
         QCOMPARE(nwchemSettings(w.document())["title"].toString(), "recalculation snapshot");
-        QVERIFY((w.displayDocument().atoms[1].position - Vec(.758, 0, .504)).norm() < 1e-12);
+        QVERIFY((w.displayDocument().atomAt(1).position - Vec(.758, 0, .504)).norm() < 1e-12);
         QVERIFY(!w.executionPanel()->running());
         w.confirmCandidate();
         w.history()->undo();
-        QVERIFY((w.document().atoms[1].position - original.atoms[1].position).norm() < 1e-12);
+        QVERIFY((w.document().atomAt(1).position - original.atomAt(1).position).norm() < 1e-12);
     }
     void nebPathViewAndSaddle() {
         // An NEB job in the viewer: the path from the start, its highest point, and a transition-state
@@ -1704,14 +1705,14 @@ class ResultsTest : public QObject, ResultFiles {
         widget<QPushButton>(w, "resultsPathHighest")->click();
         QCOMPARE(path->currentRow(), 2);
         const auto shown = panel->displayedGeometry();
-        QVERIFY((shown.atoms[2].position - Vec(-0.050003, 0, 0.575004)).norm() < 1e-9);
+        QVERIFY((shown.atomAt(2).position - Vec(-0.050003, 0, 0.575004)).norm() < 1e-9);
         auto *saddle = widget<QPushButton>(w, "resultsPathSaddle");
         QVERIFY(saddle->isEnabled());
         saddle->click();
         QVERIFY(w.hasCandidate());
         QCOMPARE(nwchemSettings(w.document())["task"].toString(), QString("saddle_frequencies"));
         QCOMPARE(nwchemSettings(w.document())["start"].toString(), QString("molforma_ts"));
-        QVERIFY((w.displayDocument().atoms[2].position - shown.atoms[2].position).norm() < 1e-12);
+        QVERIFY((w.displayDocument().atomAt(2).position - shown.atomAt(2).position).norm() < 1e-12);
     }
     void spectrumSelectionUsesDisplayedGeometry_data() {
         QTest::addColumn<bool>("playing");
@@ -1744,43 +1745,43 @@ class ResultsTest : public QObject, ResultFiles {
         QCOMPARE(peaks->rowCount(), 1);
         auto *view = widget<MoleculeView>(w, "resultsView");
         panel->selectMode(0, .4, playing);
-        QCOMPARE(panel->displayedGeometry().atoms[1].position.x(), .758);
+        QCOMPARE(panel->displayedGeometry().atomAt(1).position.x(), .758);
         if (playing)
-            QTRY_VERIFY(view->documentRef().atoms[1].position != original.atoms[1].position);
+            QTRY_VERIFY(view->documentRef().atomAt(1).position != original.atomAt(1).position);
         peaks->setCurrentCell(0, 0);
         QCOMPARE(panel->viewerState().animation, ResultAnimation::None);
-        QCOMPARE(view->documentRef().atoms[1].position.x(), 1.25);
-        QCOMPARE(panel->displayedGeometry().atoms, view->documentRef().atoms);
+        QCOMPARE(view->documentRef().atomAt(1).position.x(), 1.25);
+        QCOMPARE(panel->displayedGeometry().atoms(), view->documentRef().atoms());
         const auto xyz = files.filePath("selected-result.xyz");
         panel->saveGeometry(xyz);
-        QCOMPARE(Document::fromXyz(QString::fromUtf8(readFile(xyz))).atoms[1].position.x(), 1.25);
+        QCOMPARE(Document::fromXyz(QString::fromUtf8(readFile(xyz))).atomAt(1).position.x(), 1.25);
         panel->applyStructure();
         QVERIFY(w.hasCandidate());
-        QCOMPARE(w.candidate()->atoms[1].position.x(), 1.25);
+        QCOMPARE(w.candidate()->atomAt(1).position.x(), 1.25);
         w.cancelCandidate();
         // A direct frame control also interrupts playback, even when it returns to the same frame.
         panel->selectMode(0, {}, true);
         panel->selectFrame(1);
         QCOMPARE(panel->viewerState().animation, ResultAnimation::None);
-        QCOMPARE(panel->displayedGeometry().atoms, view->documentRef().atoms);
+        QCOMPARE(panel->displayedGeometry().atoms(), view->documentRef().atoms());
         // Stopping a mode brings the picture to the same reference that XYZ export uses.
         panel->selectMode(0, {}, true);
-        QTRY_VERIFY(view->documentRef().atoms[1].position != original.atoms[1].position);
+        QTRY_VERIFY(view->documentRef().atomAt(1).position != original.atomAt(1).position);
         panel->stopAnimation();
-        QCOMPARE(panel->displayedGeometry().atoms, view->documentRef().atoms);
-        QCOMPARE(panel->displayedGeometry().atoms[1].position.x(), .758);
+        QCOMPARE(panel->displayedGeometry().atoms(), view->documentRef().atoms());
+        QCOMPARE(panel->displayedGeometry().atomAt(1).position.x(), .758);
         // The pause button and the public stop operation return to the same reference structure.
         auto *play = widget<QPushButton>(w, "resultsPlayMode");
         play->click();
         QCOMPARE(panel->viewerState().animation, ResultAnimation::Mode);
         play->click();
         QCOMPARE(panel->viewerState().animation, ResultAnimation::None);
-        QCOMPARE(panel->displayedGeometry().atoms[1].position.x(), .758);
-        QCOMPARE(panel->displayedGeometry().atoms, view->documentRef().atoms);
+        QCOMPARE(panel->displayedGeometry().atomAt(1).position.x(), .758);
+        QCOMPARE(panel->displayedGeometry().atoms(), view->documentRef().atoms());
         // Selecting a frame keeps the remembered mode; clicking that same IR stick must show it again.
         panel->selectFrame(1);
         emit widget<ChartView>(w, "resultsIrSpectrum")->stickClicked(1, 0);
-        QCOMPARE(panel->displayedGeometry().atoms[1].position.x(), .758);
+        QCOMPARE(panel->displayedGeometry().atomAt(1).position.x(), .758);
     }
     void viewerPathsPropertiesAndMeasurement() {
         MainWindow w;
@@ -1811,7 +1812,7 @@ class ResultsTest : public QObject, ResultFiles {
         QCOMPARE(energy->item(1, 2)->text(), QString("-0.02000000"));
         // Measuring atoms in the viewer, and comparing with the editor molecule.
         auto *view = widget<MoleculeView>(w, "resultsView");
-        const auto ids = view->documentRef().ids();
+        const auto ids = view->documentRef().atomIds();
         emit view->atomClicked(ids[0], Qt::NoModifier);
         emit view->atomClicked(ids[1], Qt::NoModifier);
         QVERIFY(widget<QLabel>(w, "resultsMeasurement")->text().contains("距離 0.9103 Å"));
@@ -1954,7 +1955,7 @@ class ResultsTest : public QObject, ResultFiles {
         QVERIFY(view->selection().isEmpty());
         bonds->selectRow(0);
         const auto &molecule = view->documentRef();
-        QCOMPARE(view->selection(), (Ids{molecule.atoms[1].id, molecule.atoms[2].id}));
+        QCOMPARE(view->selection(), (AtomIds{molecule.atomAt(1).id, molecule.atomAt(2).id}));
         QVERIFY(widget<QLabel>(w, "resultsMeasurement")->text().contains("距離 1.4207 Å"));
         // Every pair on request.
         all->setChecked(true);
@@ -1990,7 +1991,7 @@ class ResultsTest : public QObject, ResultFiles {
         chooser->setCurrentIndex(mode);
         QTRY_COMPARE_WITH_TIMEOUT(done.count(), 2, 10000);
         QCOMPARE(panel->result().frames.size(), 3);
-        QCOMPARE(panel->result().frames[2].molecule.atoms[0].position.z(), 3.0);
+        QCOMPARE(panel->result().frames[2].molecule.atomAt(0).position.z(), 3.0);
         QCOMPARE(chooser->currentText(), QString("振動アニメーション w_vib.freq: モード 2（3枚）"));
         const auto first = job.filePath("w_vib.freq.m-002.s-001.xyz");
         QCOMPARE(panel->result().source, first); // Original source, never a temporary joined file.
@@ -1999,8 +2000,8 @@ class ResultsTest : public QObject, ResultFiles {
         panel->reloadResult();
         QTRY_COMPARE_WITH_TIMEOUT(done.count(), 3, 10000);
         QCOMPARE(panel->result().frames.size(), 4);
-        QCOMPARE(panel->result().frames[0].molecule.atoms[0].position.z(), 9.0);
-        QCOMPARE(panel->result().frames[3].molecule.atoms[0].position.z(), 10.0);
+        QCOMPARE(panel->result().frames[0].molecule.atomAt(0).position.z(), 9.0);
+        QCOMPARE(panel->result().frames[3].molecule.atomAt(0).position.z(), 10.0);
         QCOMPARE(chooser->currentText(), QString("振動アニメーション w_vib.freq: モード 2（4枚）"));
         QVERIFY(QFile::remove(first));
         panel->reloadResult();
@@ -2026,7 +2027,7 @@ class ResultsTest : public QObject, ResultFiles {
         QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, 10000);
         QVERIFY(failed[0][0].toString().contains("大きすぎます"));
         QCOMPARE(panel->result().frames.size(), 1);
-        QCOMPARE(panel->result().frames[0].molecule.atoms[0].position.z(), 1.0);
+        QCOMPARE(panel->result().frames[0].molecule.atomAt(0).position.z(), 1.0);
         QVERIFY(QFile::remove(oversized.fileName()));
         QVERIFY(QFile::remove(first));
         panel->reloadResult();
@@ -2037,7 +2038,7 @@ class ResultsTest : public QObject, ResultFiles {
     void cameraSlidersPreserveGeometry() {
         MainWindow w;
         auto editor = Document::fromXyz("2\neditor\nH 0 0 0\nH 0 0 .74\n");
-        editor.atoms[0].fixed = true;
+        editor.updateAtomAt(0, [](Atom &a) { a.fixed = true; });
         w.loadDocument(editor);
         auto *panel = widget<ResultsPanel>(w, "resultsTab");
         widget<QTabWidget>(w, "workspaceTabs")->setCurrentWidget(panel);
@@ -2049,7 +2050,7 @@ class ResultsTest : public QObject, ResultFiles {
         const auto molecule = panel->result().frames[0].molecule;
         const auto before = w.document().project();
         const int history = w.history()->count();
-        const auto editorPosition = w.canvas()->atomScreenPosition(w.document().atoms[0].id);
+        const auto editorPosition = w.canvas()->atomScreenPosition(w.document().atomAt(0).id);
         const auto output = files.filePath("camera-saved.xyz");
         panel->saveGeometry(output);
         const auto saved = readFile(output);
@@ -2061,7 +2062,7 @@ class ResultsTest : public QObject, ResultFiles {
         const int rotated[] = {60, -45, 90};
         const char *names[] = {"resultsYaw", "resultsPitch", "resultsRoll"};
         expected.setAngles(angles[0], angles[1], angles[2]);
-        for (const auto &atom : molecule.atoms)
+        for (const auto &atom : molecule.atoms())
             QCOMPARE(view->atomScreenPosition(atom.id), expected.atomScreenPosition(atom.id));
         // The sliders are in the popup of "回転" over the view.
         widget<QToolButton>(w, "resultsRotation")->click();
@@ -2072,12 +2073,12 @@ class ResultsTest : public QObject, ResultFiles {
             QCOMPARE(slider->minimum(), -180);
             QCOMPARE(slider->maximum(), 180);
             QCOMPARE(slider->value(), angles[i]);
-            const auto position = view->atomScreenPosition(molecule.atoms[1].id);
+            const auto position = view->atomScreenPosition(molecule.atomAt(1).id);
             slider->setValue(rotated[i]);
             angles[i] = rotated[i];
             expected.setAngles(angles[0], angles[1], angles[2]);
-            QVERIFY(QLineF(position, view->atomScreenPosition(molecule.atoms[1].id)).length() > 1);
-            for (const auto &atom : molecule.atoms)
+            QVERIFY(QLineF(position, view->atomScreenPosition(molecule.atomAt(1).id)).length() > 1);
+            for (const auto &atom : molecule.atoms())
                 QCOMPARE(view->atomScreenPosition(atom.id), expected.atomScreenPosition(atom.id));
             panel->saveGeometry(output);
             QCOMPARE(readFile(output), saved);
@@ -2085,7 +2086,7 @@ class ResultsTest : public QObject, ResultFiles {
         QCOMPARE(panel->result().frames[0].molecule.toJson(), molecule.toJson());
         QCOMPARE(w.document().project(), before);
         QCOMPARE(w.history()->count(), history);
-        QCOMPARE(w.canvas()->atomScreenPosition(w.document().atoms[0].id), editorPosition);
+        QCOMPARE(w.canvas()->atomScreenPosition(w.document().atomAt(0).id), editorPosition);
     }
     void changedSourceRejected() {
         MainWindow w;
@@ -2162,7 +2163,7 @@ class ResultsTest : public QObject, ResultFiles {
         QVERIFY(std::abs(energies.value("DFT") + 76.377870344163) < 1e-9);
         auto mo = readResult(QDir(root).filePath("export.molden"));
         QCOMPARE(mo.orbitals.size(), 7);
-        QCOMPARE(mo.frames[0].molecule.atoms.size(), 3);
+        QCOMPARE(mo.frames[0].molecule.atomCount(), 3);
         auto cube = readResult(QDir(root).filePath("homo.cube"));
         QVERIFY(!cube.surface.isEmpty());
         auto trajectory = readResult(QDir(root).filePath("water_vib.freq.m-007.xyz"));

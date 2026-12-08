@@ -247,31 +247,31 @@ void MoleculePanel::sortAtoms(const QString &mode) {
     const auto ids = selected;
     edit(tr("原子を並べ替え"), [=](Document &d) { mf::sortAtoms(d, mode, ids); });
 }
-QString MoleculePanel::selectedResidue() const {
-    for (auto id : selected) {
-        auto rid = residueForAtom(displayDocument(), id);
-        if (!rid.isEmpty())
+ResidueId MoleculePanel::selectedResidue() const {
+    for (AtomId id : selected) {
+        const ResidueId rid = residueForAtom(displayDocument(), id);
+        if (rid.valid())
             return rid;
     }
     if (residueList->currentItem())
-        return residueList->currentItem()->data(Qt::UserRole).toString();
+        return residueList->currentItem()->data(Qt::UserRole + 1).value<ResidueId>();
     fail(tr("対象の残基を選択してください。"));
 }
-QString MoleculePanel::selectedPart() const {
-    for (auto id : selected)
-        for (const auto &p : displayDocument().parts)
-            if (p.atoms.contains(id))
-                return p.id;
+PartId MoleculePanel::selectedPart() const {
+    const auto &d = displayDocument();
+    for (AtomId id : selected)
+        if (const PartId pid = d.partOf(id); pid.valid())
+            return pid;
     fail(tr("部品を選択してください。"));
 }
-QString MoleculePanel::selectedCenter() const {
+AtomId MoleculePanel::selectedCenter() const {
     const auto &d = displayDocument();
-    for (auto id : selected) {
+    for (AtomId id : selected) {
         if (d.findCenter(id))
             return id;
-        for (const auto &p : d.parts)
-            if (p.atoms.contains(id) && !p.center().isEmpty())
-                return p.center();
+        if (const PartId pid = d.partOf(id); pid.valid())
+            if (const auto placed = d.ligandPlacement(pid))
+                return placed->center;
     }
     fail(tr("配位中心または配位子を選択してください。"));
 }
@@ -308,7 +308,8 @@ void MoleculePanel::buildCoordinationPanel() {
     info->setProperty("caption", true);
     f->addRow(info);
     page->button(f, tr("配位形状・距離を適用"), [this] {
-        auto id = selectedCenter(), g = value(geometryBox);
+        const AtomId id = selectedCenter();
+        const QString g = value(geometryBox);
         double dist = distance->value();
         int ox = oxidation->value();
         edit(tr("配位形状を変更"), [=](Document &d) { adjustCenter(d, id, g, dist, ox); }, true);
@@ -331,7 +332,7 @@ void MoleculePanel::buildCoordinationPanel() {
     });
     page->button(f, tr("選択サイトへ配置（候補）"),
                  [this] {
-                     QString c = selectedCenter();
+                     const AtomId c = selectedCenter();
                      auto idx = sites();
                      auto t = currentTemplate();
                      double angle = transformPage->twist();
@@ -340,14 +341,14 @@ void MoleculePanel::buildCoordinationPanel() {
         ->setProperty("primary", true);
     page->button(f, tr("配位子を交換"),
                  [this] {
-                     QString p = selectedPart();
+                     const PartId p = selectedPart();
                      auto idx = sites();
                      auto t = currentTemplate();
                      edit(tr("配位子を交換"), [=](Document &d) { moveLigand(d, p, idx, t); }, true);
                  })
         ->setToolTip(tr("選択した配位子を、パレットで選んだ配位子に置き換えます。"));
     page->button(f, tr("配位子を指定サイトへ移動"), [this] {
-        QString p = selectedPart();
+        const PartId p = selectedPart();
         auto idx = sites();
         edit(tr("配位子を移動"), [=](Document &d) { moveLigand(d, p, idx); }, true);
     });
@@ -375,12 +376,13 @@ void MoleculePanel::buildCoordinationPanel() {
             true);
     });
 }
-void MoleculePanel::addAmino(const QString &rid, bool n) {
+void MoleculePanel::addAmino(ResidueId rid, bool n) {
     auto t = currentTemplate();
-    if (t["category"] != "amino")
+    if (t.category != TemplateCategory::Amino)
         fail(tr("アミノ酸をパレットで選択してください。"));
-    QString code = t["code"].toString(), state = t["state"].toString("default"), ch = value(chiralityBox),
-            nt = value(nTerm), ct = value(cTerm), result;
+    const QString code = t.code, state = t.state.isEmpty() ? QStringLiteral("default") : t.state,
+                  ch = value(chiralityBox), nt = value(nTerm), ct = value(cTerm);
+    ResidueId result;
     edit(tr("末端に残基を追加"),
          [&](Document &d) { result = addTerminalResidue(d, rid, n, code, state, ch, nt, ct); });
     growthResidue = result;
@@ -510,11 +512,12 @@ void MoleculePanel::buildResiduePanel() {
     page->button(f, tr("選択残基を置換"), [this] {
         auto rid = selectedResidue();
         auto t = currentTemplate();
-        if (t["category"] != "amino")
+        if (t.category != TemplateCategory::Amino)
             fail(tr("アミノ酸を選択してください。"));
         // The state of the amino acid chosen in the palette (HIP, neutral Glu, ...), as when adding it at an
         // end; the total charge follows as there.
-        QString code = t["code"].toString(), state = t["state"].toString("default"), ch = value(chiralityBox);
+        const QString code = t.code, state = t.state.isEmpty() ? QStringLiteral("default") : t.state,
+                      ch = value(chiralityBox);
         edit(tr("残基を置換"), [=](Document &d) { mutateResidue(d, rid, code, state, ch); }, true);
     });
     page->button(f, tr("選択した鎖の両末端へ適用"), [this] {
@@ -527,10 +530,10 @@ void MoleculePanel::buildResiduePanel() {
         edit(tr("残基を削除"), [=](Document &d) { deleteResidue(d, rid); }, true);
     });
     page->button(f, tr("選択した2末端を再連結"), [this] {
-        Ids residues;
-        for (auto id : requireSelection()) {
-            auto rid = residueForAtom(document(), id);
-            if (!rid.isEmpty() && !residues.contains(rid))
+        ResidueIds residues;
+        for (AtomId id : requireSelection()) {
+            const ResidueId rid = residueForAtom(document(), id);
+            if (rid.valid() && !residues.contains(rid))
                 residues << rid;
         }
         if (residues.size() != 2)
@@ -546,7 +549,8 @@ void MoleculePanel::buildResiduePanel() {
     page->button(
         f, tr("二面角を適用"),
         [this, torsion, angle] {
-            auto rid = selectedResidue(), kind = value(torsion);
+            const ResidueId rid = selectedResidue();
+            const QString kind = value(torsion);
             double a = angle->value();
             edit(tr("残基二面角を変更"), [=](Document &d) { setResidueTorsion(d, rid, kind, a); });
         },
@@ -558,14 +562,14 @@ void MoleculePanel::buildResiduePanel() {
     f->addRow(residueList);
     connect(residueList, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
         safe([this, item] {
-            setSelection(residue(displayDocument(), item->data(Qt::UserRole).toString()).atoms.values());
+            setSelection(
+                residue(displayDocument(), item->data(Qt::UserRole + 1).value<ResidueId>()).atoms.values());
         });
     });
     page->button(f, tr("未登録の原子を選択"), [this] {
-        const auto residues = atomResidues(document());
-        Ids ids;
-        for (const auto &a : document().atoms)
-            if (!residues.contains(a.id))
+        AtomIds ids;
+        for (const auto &a : document().atoms())
+            if (!document().residueOf(a.id).valid())
                 ids << a.id;
         setSelection(ids);
     });
@@ -588,14 +592,11 @@ void MoleculePanel::buildResiduePanel() {
             s.replace('"', "\"\"");
             return '"' + s + '"';
         };
-        const auto residues = atomResidues(document());
-        QHash<QString, QString> codes;
-        for (const auto &r : document().residues)
-            if (!codes.contains(r.id))
-                codes.insert(r.id, r.code);
-        for (int i = 0; i < document().atoms.size(); ++i) {
-            const auto &a = document().atoms[i];
-            QString name = codes.value(residues.value(a.id));
+        const auto &d = document();
+        for (int i = 0; i < d.atomCount(); ++i) {
+            const auto &a = d.atomAt(i);
+            const auto *r = d.findResidue(d.residueOf(a.id));
+            const QString name = r ? r->code : QString();
             csv += QString("%1,%2,%3,%4\n").arg(i + 1).arg(quote(a.element), quote(a.name), quote(name));
         }
         writeFile(p, csv.toUtf8());

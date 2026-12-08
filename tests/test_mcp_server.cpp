@@ -44,14 +44,15 @@ class McpServerTest : public QObject {
         server.resetDocument(carbon);
         const auto before = server.snapshot();
         for (bool preview : {false, true}) {
-            QVERIFY(
-                failed(change(server, "set_atom_properties",
-                              {{"ids", idsToJson(carbon.ids())}, {"isotope", 400}, {"preview", preview}})));
+            QVERIFY(failed(change(server, "set_atom_properties",
+                                  {{"ids", idsToJson(carbon.externalIds(carbon.atomIds()))},
+                                   {"isotope", 400},
+                                   {"preview", preview}})));
             QCOMPARE(server.snapshot(), before);
         }
-        QVERIFY(!failed(
-            change(server, "set_atom_properties", {{"ids", idsToJson(carbon.ids())}, {"isotope", 13}})));
-        QCOMPARE(server.candidate()->atoms[0].isotope, 13);
+        QVERIFY(!failed(change(server, "set_atom_properties",
+                               {{"ids", idsToJson(carbon.externalIds(carbon.atomIds()))}, {"isotope", 13}})));
+        QCOMPARE(server.candidate()->atomAt(0).isotope, 13);
         QCOMPARE(server.document().project(), carbon.project());
     }
     void modernProtocol() {
@@ -187,7 +188,7 @@ class McpServerTest : public QObject {
                           scoped(server, {{"element", "C"}, {"position", QJsonArray{0, 0, 0}}}, true)}},
                         QJsonValue::Undefined))
                     .isEmpty());
-        QCOMPARE(committed(server).atoms.size(), 0);
+        QCOMPARE(committed(server).atomCount(), 0);
         QVERIFY(server.receive(message("notifications/cancelled", {{"requestId", 99}}, QJsonValue::Undefined))
                     .isEmpty());
         QCOMPARE(call(server, "no_such_tool")["error"].toObject()["code"].toInt(), -32602);
@@ -203,7 +204,7 @@ class McpServerTest : public QObject {
         auto placed = change(server, "place_template",
                              {{"templateId", "skeleton:water"}, {"position", QJsonArray{0, 0, 0}}});
         QVERIFY2(!failed(placed), qPrintable(QString::fromUtf8(QJsonDocument(placed).toJson())));
-        QCOMPARE(committed(server).atoms.size(), 0);
+        QCOMPARE(committed(server).atomCount(), 0);
         // Edit results summarize the candidate instead of repeating the whole project.
         QVERIFY(!data(placed).contains("project"));
         QCOMPARE(data(placed)["revision"], server.snapshot()["revision"]);
@@ -230,35 +231,39 @@ class McpServerTest : public QObject {
         QVERIFY(!failed(change(server, "history", {{"action", "confirm"}})));
         auto water = committed(server);
         QCOMPARE(water.formula(), QString("H2O"));
-        auto id = water.atoms.first().id;
+        const auto atomId = water.atomAt(0).id;
+        const auto id = water.externalId(atomId);
         QVERIFY(
             !failed(change(server, "translate",
                            {{"ids", QJsonArray{id}}, {"offset", QJsonArray{1, 0, 0}}, {"preview", false}})));
-        QCOMPARE(committed(server).atom(id).position.x(), water.atom(id).position.x() + 1);
+        const auto moved = committed(server);
+        QCOMPARE(moved.atom(moved.resolveAtom(id)).position.x(), water.atom(atomId).position.x() + 1);
         QVERIFY(!failed(change(server, "history", {{"action", "undo"}})));
-        QCOMPARE(committed(server).atom(id).position, water.atom(id).position);
+        const auto undone = committed(server);
+        QCOMPARE(undone.atom(undone.resolveAtom(id)).position, water.atom(atomId).position);
         QVERIFY(!failed(change(server, "history", {{"action", "redo"}})));
         const auto deleted = change(server, "delete_atoms", {{"ids", QJsonArray{id}}});
         QVERIFY(!failed(deleted));
         QCOMPARE(data(deleted)["candidate"].toObject()["removedIds"].toArray(), QJsonArray{id});
         QVERIFY(!failed(change(server, "history", {{"action", "cancel"}})));
-        QCOMPARE(committed(server).atoms.size(), 3);
+        QCOMPARE(committed(server).atomCount(), 3);
     }
     void solvationShell() {
         McpServer server;
         QVERIFY(!failed(change(
             server, "place_template",
             {{"templateId", "skeleton:benzene"}, {"position", QJsonArray{0, 0, 0}}, {"preview", false}})));
-        const auto carbon = committed(server).atoms.first().id;
+        const auto benzene = committed(server);
+        const auto carbon = benzene.externalId(benzene.atomAt(0).id);
         // A candidate by default, around the chosen atom; only the listed solvents.
         const auto shell = change(
             server, "solvate", {{"solvent", "skeleton:methanol"}, {"count", 3}, {"ids", QJsonArray{carbon}}});
         QVERIFY2(!failed(shell), qPrintable(QString::fromUtf8(QJsonDocument(shell).toJson())));
         QCOMPARE(data(shell)["candidate"].toObject()["formula"].toString(), QString("C9H18O3"));
         QVERIFY(!failed(change(server, "history", {{"action", "confirm"}})));
-        QCOMPARE(committed(server).parts.size(), 4);
+        QCOMPARE(committed(server).parts().size(), 4);
         QVERIFY(!failed(change(server, "solvate", {{"solvent", "skeleton:water"}, {"preview", false}})));
-        QCOMPARE(committed(server).atoms.size(), 12 + 3 * 6 + 6 * 3); // Benzene, 3 methanols, 6 waters.
+        QCOMPARE(committed(server).atomCount(), 12 + 3 * 6 + 6 * 3); // Benzene, 3 methanols, 6 waters.
         QVERIFY(failed(change(server, "solvate", {{"solvent", "skeleton:benzene"}})));
         QVERIFY(failed(change(server, "solvate", {{"solvent", "skeleton:water"}, {"count", 0}})));
         QVERIFY(failed(
@@ -270,13 +275,17 @@ class McpServerTest : public QObject {
             server, "place_template",
             {{"templateId", "skeleton:water"}, {"position", QJsonArray{0, 0, 0}}, {"preview", false}})));
         auto d = committed(server);
-        const auto o = d.atoms[0].id, h1 = d.atoms[1].id, h2 = d.atoms[2].id;
+        const auto o = d.externalId(d.atomAt(0).id);
+        const auto h1 = d.externalId(d.atomAt(1).id);
+        const auto h2 = d.externalId(d.atomAt(2).id);
         QVERIFY(!failed(change(server, "set_dimension",
                                {{"ids", QJsonArray{o, h1}}, {"value", 1.1}, {"preview", false}})));
-        QVERIFY(std::abs(measure(committed(server), {o, h1}) - 1.1) < 1e-9);
+        d = committed(server);
+        QVERIFY(std::abs(measure(d, {d.resolveAtom(o), d.resolveAtom(h1)}) - 1.1) < 1e-9);
         QVERIFY(!failed(change(server, "set_dimension",
                                {{"ids", QJsonArray{h1, o, h2}}, {"value", 120}, {"preview", false}})));
-        QVERIFY(std::abs(measure(committed(server), {h1, o, h2}) - 120) < 1e-9);
+        d = committed(server);
+        QVERIFY(std::abs(measure(d, {d.resolveAtom(h1), d.resolveAtom(o), d.resolveAtom(h2)}) - 120) < 1e-9);
         QVERIFY(failed(change(server, "set_dimension",
                               {{"ids", QJsonArray{o, h1}}, {"value", -1}, {"preview", false}})));
         // Properties: isotope and fixed flags, charge, ghost and name; fixed atoms block later moves.
@@ -287,9 +296,10 @@ class McpServerTest : public QObject {
                                 {"name", "HD1"},
                                 {"preview", false}})));
         d = committed(server);
-        QCOMPARE(d.atom(h1).isotope, 2);
-        QVERIFY(d.atom(h1).fixed);
-        QCOMPARE(d.atom(h1).name, QString("HD1"));
+        const auto h1Id = d.resolveAtom(h1);
+        QCOMPARE(d.atom(h1Id).isotope, 2);
+        QVERIFY(d.atom(h1Id).fixed);
+        QCOMPARE(d.atom(h1Id).name, QString("HD1"));
         QVERIFY(failed(change(server, "set_dimension",
                               {{"ids", QJsonArray{o, h1}}, {"value", 1.0}, {"preview", false}})));
         QVERIFY(failed(change(server, "set_atom_properties",
@@ -297,10 +307,12 @@ class McpServerTest : public QObject {
         QVERIFY(
             !failed(change(server, "set_atom_properties",
                            {{"ids", QJsonArray{o}}, {"element", "S"}, {"charge", 0}, {"preview", false}})));
-        QCOMPARE(committed(server).atom(o).element, QString("S"));
+        d = committed(server);
+        QCOMPARE(d.atom(d.resolveAtom(o)).element, QString("S"));
         QVERIFY(!failed(change(server, "set_atom_properties",
                                {{"ids", QJsonArray{h2}}, {"ghost", true}, {"preview", false}})));
-        QVERIFY(committed(server).atom(h2).ghost);
+        d = committed(server);
+        QVERIFY(d.atom(d.resolveAtom(h2)).ghost);
     }
     void deletionFollowsCharge() {
         // Deleting a center takes its oxidation number out of the total charge, as in the GUI.
@@ -308,44 +320,47 @@ class McpServerTest : public QObject {
         Document d;
         const auto sodium = addCenter(d, "Na", "tetrahedral", Vec::Zero(), 2.4, 1);
         placeTemplate(d, findTemplate("skeleton:water"), Vec(5, 0, 0));
-        QCOMPARE(d.charge, 1);
+        QCOMPARE(d.charge(), 1);
         QVERIFY(!failed(change(server, "import_document",
                                {{"format", "project"},
                                 {"text", QString::fromUtf8(QJsonDocument(d.project()).toJson())},
                                 {"preview", false}})));
-        QVERIFY(!failed(change(server, "delete_atoms", {{"ids", QJsonArray{sodium}}, {"preview", false}})));
+        QVERIFY(!failed(
+            change(server, "delete_atoms", {{"ids", QJsonArray{d.externalId(sodium)}}, {"preview", false}})));
         QCOMPARE(committed(server).formula(), QString("H2O"));
-        QCOMPARE(committed(server).charge, 0);
+        QCOMPARE(committed(server).charge(), 0);
     }
     void atomicEditsAndFixedAtoms() {
         McpServer server;
         Document d;
         placeTemplate(d, findTemplate("skeleton:water"), Vec::Zero());
-        d.atoms[0].fixed = true;
-        d.envelope["future_field"] = "preserve me";
+        d.updateAtomAt(0, [](Atom &a) { a.fixed = true; });
+        d.setEnvelopeEntry("future_field", "preserve me");
         QVERIFY(!failed(change(server, "import_document",
                                {{"format", "project"},
                                 {"text", QString::fromUtf8(QJsonDocument(d.project()).toJson())},
                                 {"preview", false}})));
         auto before = server.snapshot();
-        auto positions = QJsonArray{QJsonObject{{"id", d.atoms[1].id}, {"position", QJsonArray{4, 5, 6}}},
-                                    QJsonObject{{"id", d.atoms[0].id}, {"position", QJsonArray{1, 2, 3}}}};
+        const auto id0 = d.externalId(d.atomAt(0).id);
+        const auto id1 = d.externalId(d.atomAt(1).id);
+        auto positions = QJsonArray{QJsonObject{{"id", id1}, {"position", QJsonArray{4, 5, 6}}},
+                                    QJsonObject{{"id", id0}, {"position", QJsonArray{1, 2, 3}}}};
         QVERIFY(failed(change(server, "set_positions", {{"positions", positions}, {"preview", false}})));
         QCOMPARE(server.snapshot(), before);
-        QVERIFY(failed(change(
-            server, "translate",
-            {{"ids", QJsonArray{d.atoms[0].id}}, {"offset", QJsonArray{1, 2, 3}}, {"preview", false}})));
+        QVERIFY(
+            failed(change(server, "translate",
+                          {{"ids", QJsonArray{id0}}, {"offset", QJsonArray{1, 2, 3}}, {"preview", false}})));
         QVERIFY(failed(change(server, "delete_atoms", {{"ids", QJsonArray{"missing"}}})));
         QVERIFY(failed(change(
             server, "set_positions",
-            {{"positions", QJsonArray{QJsonObject{{"id", d.atoms[1].id},
-                                                  {"position", vectorToJson(d.atoms[2].position)}}}}})));
+            {{"positions",
+              QJsonArray{QJsonObject{{"id", id1}, {"position", vectorToJson(d.atomAt(2).position)}}}}})));
         QCOMPARE(server.snapshot(), before);
-        QVERIFY(!failed(change(
-            server, "set_positions",
-            {{"positions", QJsonArray{QJsonObject{{"id", d.atoms[1].id}, {"position", QJsonArray{4, 5, 6}}}}},
-             {"preview", false}})));
-        QCOMPARE(committed(server).envelope["future_field"].toString(), QString("preserve me"));
+        QVERIFY(!failed(
+            change(server, "set_positions",
+                   {{"positions", QJsonArray{QJsonObject{{"id", id1}, {"position", QJsonArray{4, 5, 6}}}}},
+                    {"preview", false}})));
+        QCOMPARE(committed(server).envelope()["future_field"].toString(), QString("preserve me"));
     }
     void resultSections() {
         // get_results pages TDDFT states and optimization steps and reports log summaries.
@@ -512,7 +527,7 @@ class McpServerTest : public QObject {
             change(server, "import_document", {{"format", "xyz"}, {"text", xyz}, {"preview", false}})));
         QVERIFY(!failed(change(server, "import_document",
                                {{"format", "xyz"}, {"text", xyz}, {"append", true}, {"preview", false}})));
-        QCOMPARE(committed(server).atoms.size(), 6);
+        QCOMPARE(committed(server).atomCount(), 6);
         QVERIFY(
             failed(change(server, "import_document",
                           {{"format", "project"}, {"text", "{}"}, {"append", true}, {"preview", false}})));
@@ -547,7 +562,7 @@ class McpServerTest : public QObject {
         QVERIFY(!failed(change(server, "open_file", {{"path", nw}, {"preview", false}})));
         const auto opened = committed(server);
         QCOMPARE(opened.formula(), QString("HO"));
-        QCOMPARE(opened.charge, 1);
+        QCOMPARE(opened.charge(), 1);
         QCOMPARE(nwchemSettings(opened)["basis"].toString(), QString("cc-pvdz"));
         QCOMPARE(nwchemSettings(opened)["task"].toString(), QString("optimize"));
         QCOMPARE(executionSettings(opened)["mpi_ranks"].toInt(), 5);
@@ -623,29 +638,31 @@ class McpServerTest : public QObject {
                                 {"preview", false}});
         QVERIFY2(!failed(response), qPrintable(QString::fromUtf8(QJsonDocument(response).toJson())));
         auto site = committed(server);
-        QCOMPARE(site.residues.size(), 1);
-        QCOMPARE(site.residues[0].code, QString("GLY"));
-        QCOMPARE(std::count_if(site.atoms.begin(), site.atoms.end(), [](const Atom &a) { return a.fixed; }),
-                 2);
-        QCOMPARE(site.pointCharges.size(), 6); // NH3+, Lys, Asp and COO− of the residues removed.
-        QCOMPARE(site.charge, 0);
+        QCOMPARE(site.residues().size(), 1);
+        QCOMPARE(site.residues()[0].code, QString("GLY"));
+        QCOMPARE(
+            std::count_if(site.atoms().begin(), site.atoms().end(), [](const Atom &a) { return a.fixed; }),
+            2);
+        QCOMPARE(site.pointCharges().size(), 6); // NH3+, Lys, Asp and COO− of the residues removed.
+        QCOMPARE(site.charge(), 0);
         QVERIFY(nwchemSettings(site)["include_point_charges"].toBool());
         QCOMPARE(nwchemSettings(site)["basis"].toString(), QString("6-31g*")); // Settings stay.
         // The fixed atoms at the cuts stay: a smaller site that would remove them is refused.
-        const auto alpha = site.residues[0].atoms["CA"];
+        const auto alpha = site.externalId(site.residues()[0].atoms.value("CA"));
         QVERIFY(failed(change(
             server, "cut_out_site",
             {{"ids", QJsonArray{alpha}}, {"radius", 0}, {"wholeResidues", false}, {"preview", false}})));
-        QCOMPARE(committed(server).atoms.size(), site.atoms.size());
+        QCOMPARE(committed(server).atomCount(), site.atomCount());
         // The document itself, by atom IDs; the IDs of a file's atoms do not exist yet.
         McpServer opened;
         QVERIFY(!failed(change(opened, "open_file", {{"path", pdb}, {"preview", false}})));
         const auto whole = committed(opened);
-        QVERIFY(!failed(change(
-            opened, "cut_out_site",
-            {{"ids", QJsonArray{whole.residues[2].atoms["CA"]}}, {"radius", 0.1}, {"preview", false}})));
-        QCOMPARE(committed(opened).residues.size(), 1);
-        QVERIFY(committed(opened).atoms.size() < whole.atoms.size());
+        QVERIFY(!failed(change(opened, "cut_out_site",
+                               {{"ids", QJsonArray{whole.externalId(whole.residues()[2].atoms.value("CA"))}},
+                                {"radius", 0.1},
+                                {"preview", false}})));
+        QCOMPARE(committed(opened).residues().size(), 1);
+        QVERIFY(committed(opened).atomCount() < whole.atomCount());
         QVERIFY(failed(
             change(server, "cut_out_site", {{"path", pdb}, {"ids", QJsonArray{alpha}}, {"preview", false}})));
         QVERIFY(failed(change(
@@ -697,10 +714,11 @@ class McpServerTest : public QObject {
         auto before = server.snapshot();
         QVERIFY(failed(change(server, "set_nwchem", {{"settings", QJsonObject{{"basis", "bad\ninput"}}}})));
         QCOMPARE(server.snapshot(), before);
+        const auto currentDoc = committed(server);
         auto measured =
             call(server, "measure",
-                 scoped(server,
-                        {{"ids", QJsonArray{committed(server).atoms[0].id, committed(server).atoms[1].id}}}));
+                 scoped(server, {{"ids", QJsonArray{currentDoc.externalId(currentDoc.atomAt(0).id),
+                                                    currentDoc.externalId(currentDoc.atomAt(1).id)}}}));
         QVERIFY(data(measured)["value"].toDouble() > 0);
         auto listing = server.receive(message("resources/list"));
         const QJsonValue uri = listing["result"].toObject()["resources"].toArray()[0].toObject().value("uri");
@@ -774,8 +792,9 @@ class McpServerTest : public QObject {
         QCOMPARE(saved["result"].toObject()["resultType"].toString(), QString("complete"));
         QCOMPARE(loadProject(path).toJson(), committed(server).toJson());
         // A state is bound to the document revision it was issued for.
+        const auto doc = committed(server);
         QVERIFY(!failed(change(server, "translate",
-                               {{"ids", QJsonArray{committed(server).atoms[0].id}},
+                               {{"ids", QJsonArray{doc.externalId(doc.atomAt(0).id)}},
                                 {"offset", QJsonArray{1, 0, 0}},
                                 {"preview", false}})));
         QCOMPARE(save(clientCapabilities(true, false),
@@ -849,9 +868,9 @@ class McpServerTest : public QObject {
             change(allowed, "set_nwchem",
                    {{"settings", QJsonObject{{"extra_tasks", "task scf property"}}}, {"preview", false}})));
         auto edited = committed(server);
-        auto s = edited.data["nwchem"].toObject();
+        auto s = edited.data()["nwchem"].toObject();
         s["extra_input"] = "set cphf:maxiter 50";
-        edited.data["nwchem"] = s;
+        edited.setDataEntry("nwchem", s);
         QVERIFY(protectedExecution(edited) != protectedExecution(committed(server)));
     }
     void executionTrustCountsWhatTheUserEnteredOrConfirmed() {
@@ -878,9 +897,9 @@ class McpServerTest : public QObject {
         QCOMPARE(trust.untrusted(entered, preferences), QStringList{"launcher"});
         // The values of a load, of undo/redo and of MCP are not trusted, whatever they replace.
         auto loaded = with(plain, "executable", "/tmp/engine");
-        auto calculation = loaded.data["nwchem"].toObject();
+        auto calculation = loaded.data()["nwchem"].toObject();
         calculation["extra_input"] = "set cphf:maxiter 50";
-        loaded.data["nwchem"] = calculation;
+        loaded.setDataEntry("nwchem", calculation);
         loaded =
             with(loaded, "environment",
                  QJsonArray{QJsonObject{{"enabled", true}, {"name", "LD_PRELOAD"}, {"value", "/tmp/x.so"}}});
@@ -994,7 +1013,8 @@ class McpServerTest : public QObject {
         McpServer server;
         QVERIFY(!failed(change(server, "import_document",
                                {{"format", "xyz"}, {"text", "1\nC\nC 0 0 0\n"}, {"preview", false}})));
-        const auto id = committed(server).atoms.first().id;
+        const auto cDoc = committed(server);
+        const auto id = cDoc.externalId(cDoc.atomAt(0).id);
         // mass schema declares exclusiveMinimum: 0, so 0 and negative values must be rejected by schema.
         const auto zero =
             change(server, "set_atom_properties", {{"ids", QJsonArray{id}}, {"mass", 0}, {"preview", false}});
@@ -1007,7 +1027,7 @@ class McpServerTest : public QObject {
         const auto ok = change(server, "set_atom_properties",
                                {{"ids", QJsonArray{id}}, {"mass", 13.0}, {"preview", false}});
         QVERIFY2(!failed(ok), qPrintable(text(ok)));
-        QCOMPARE(committed(server).atoms.first().mass, 13.0);
+        QCOMPARE(committed(server).atomAt(0).mass, 13.0);
     }
 };
 int main(int argc, char **argv) {

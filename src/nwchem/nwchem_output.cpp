@@ -66,9 +66,9 @@ NwchemCubeGrid nwchemCubeGrid(const Document &d) {
     const double pad = a["cube_padding"].toDouble(3);
     // Axes without their own range share one spacing: cube_divisions along the longest side.
     Vec lo = Vec::Zero(), hi = Vec::Zero();
-    if (!d.atoms.isEmpty())
-        lo = hi = d.atoms.first().position;
-    for (const auto &atom : d.atoms) {
+    if (!d.isEmpty())
+        lo = hi = d.atoms().first().position;
+    for (const auto &atom : d.atoms()) {
         lo = lo.cwiseMin(atom.position);
         hi = hi.cwiseMax(atom.position);
     }
@@ -105,7 +105,7 @@ void validateNwchemOutput(const Document &d, NwchemValidation &v) {
     const bool cube = a["cube_output"].toBool(), molden = a["molden_output"].toBool();
     if ((!cube && !molden) || !v.errors.isEmpty())
         return;
-    if (std::any_of(d.atoms.cbegin(), d.atoms.cend(), [](const auto &atom) { return atom.ghost; }))
+    if (std::any_of(d.atoms().cbegin(), d.atoms().cend(), [](const auto &atom) { return atom.ghost; }))
         v.error("output.ghosts", "advanced:cube_output",
                 tr("CUBE・MOLDENのGUI出力はゴースト中心に対応していません。"));
     const NwchemCalculation calculation(s);

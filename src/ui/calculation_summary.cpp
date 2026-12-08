@@ -74,13 +74,13 @@ void CalculationSummary::update(const Document &d) {
     const QString reference = method == "dft" && check.reference != "rohf"
                                   ? (check.reference == "rhf" ? "RKS" : "UKS")
                                   : check.reference.toUpper();
-    formula->setText(d.atoms.isEmpty() ? tr("原子なし")
-                                       : tr("%1 · %n 原子", nullptr, int(d.atoms.size())).arg(d.formula()));
+    formula->setText(d.isEmpty() ? tr("原子なし")
+                                 : tr("%1 · %n 原子", nullptr, d.atomCount()).arg(d.formula()));
     electrons->setText((check.ecpElectrons ? tr("%1（α %2 / β %3）ECP適用後") : tr("%1（α %2 / β %3）"))
                            .arg(check.electrons)
                            .arg(check.alpha)
                            .arg(check.beta));
-    const auto charges = QString::number(d.charge), multiplicity = QString::number(d.multiplicity);
+    const auto charges = QString::number(d.charge()), multiplicity = QString::number(d.multiplicity());
     charge->setText(reference.isEmpty() ? QString("%1 · %2").arg(charges, multiplicity)
                                         : tr("%1 · %2（%3）").arg(charges, multiplicity, reference));
     // The link on a line of its own, never split.

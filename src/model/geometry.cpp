@@ -44,17 +44,17 @@ std::pair<Mat, Vec> fitPoints(const QVector<Vec> &p, const QVector<Vec> &q) {
     }
     return {r, cq - r * cp};
 }
-void transform(Document &d, const Ids &ids, const Mat &r, const Vec &shift, const Vec &origin) {
-    const auto atoms = d.indices(ids);
+void transform(Document &d, const AtomIds &ids, const Mat &r, const Vec &shift, const Vec &origin) {
+    const auto atoms = d.indicesOf(ids);
     for (int i : atoms) {
-        const auto &a = d.atoms[i];
-        Vec p = origin + r * (a.position - origin) + shift;
+        const auto &a = d.atomAt(i);
+        const Vec p = origin + r * (a.position - origin) + shift;
         if (a.fixed && (p - a.position).norm() > 1e-7)
             fail(tr("固定原子を動かす操作です。固定を解除してください。"));
     }
     for (int i : atoms) {
-        auto &a = d.atoms[i];
-        a.position = origin + r * (a.position - origin) + shift;
+        const Vec p = origin + r * (d.atomAt(i).position - origin) + shift;
+        d.setAtomPositionAt(i, p);
     }
 }
 UniformGrid uniformGrid(const Vec &low, const Vec &high, int divisions) {
@@ -67,45 +67,45 @@ UniformGrid uniformGrid(const Vec &low, const Vec &high, int divisions) {
     }
     return grid;
 }
-Vec centroid(const Document &d, const Ids &ids) {
+Vec centroid(const Document &d, const AtomIds &ids) {
     if (ids.isEmpty())
         fail(tr("原子を選択してください。"));
     Vec sum = Vec::Zero();
-    for (const auto &id : ids)
+    for (AtomId id : ids)
         sum += d.atom(id).position;
     return sum / ids.size();
 }
-QVector<std::pair<QString, QString>> hydrogenBonds(const Document &d) {
-    QVector<std::pair<QString, QString>> found;
-    if (d.atoms.size() > 5000)
+QVector<std::pair<AtomId, AtomId>> hydrogenBonds(const Document &d) {
+    QVector<std::pair<AtomId, AtomId>> found;
+    const int n = d.atomCount();
+    if (n > 5000)
         return found;
     const auto polar = [](const QString &e) { return e == "N" || e == "O" || e == "F"; };
-    QHash<QString, int> indices;
+    const auto &atoms = d.atoms();
+    const auto &bonds = d.bonds();
     QVector<int> acceptors;
-    for (int i = 0; i < d.atoms.size(); ++i) {
-        indices.insert(d.atoms[i].id, i);
-        if (!d.atoms[i].ghost && polar(d.atoms[i].element))
+    for (int i = 0; i < n; ++i)
+        if (!atoms[i].ghost && polar(atoms[i].element))
             acceptors << i;
-    }
     // The donor of each hydrogen: the other end of its only bond (dative bonds left out).
-    QVector<int> degree(d.atoms.size()), partner(d.atoms.size(), -1);
-    for (const auto &b : d.bonds) {
-        const int ai = indices.value(b.a, -1), bi = indices.value(b.b, -1);
-        if (b.kind == "dative" || ai < 0 || bi < 0)
+    for (int k = 0; k < n; ++k) {
+        const auto &h = atoms[k];
+        if (h.element != "H" || h.ghost)
             continue;
-        ++degree[ai];
-        ++degree[bi];
-        partner[ai] = bi;
-        partner[bi] = ai;
-    }
-    for (int k = 0; k < d.atoms.size(); ++k) {
-        const auto &h = d.atoms[k];
-        if (h.element != "H" || h.ghost || degree[k] != 1 || !polar(d.atoms[partner[k]].element))
+        int deg = 0, partner = -1;
+        for (int bIdx : d.bondIndicesAt(k)) {
+            const auto &b = bonds[bIdx];
+            if (b.kind == BondKind::Dative)
+                continue;
+            ++deg;
+            partner = d.indexOf(b.a == h.id ? b.b : b.a);
+        }
+        if (deg != 1 || partner < 0 || !polar(atoms[partner].element))
             continue;
-        const Vec donor = d.atoms[partner[k]].position;
+        const Vec donor = atoms[partner].position;
         for (int i : std::as_const(acceptors)) {
-            const auto &a = d.atoms[i];
-            if (i == partner[k])
+            const auto &a = atoms[i];
+            if (i == partner)
                 continue;
             const double distance = (a.position - h.position).norm();
             if (distance < 1.5 || distance > 2.6)
@@ -118,9 +118,10 @@ QVector<std::pair<QString, QString>> hydrogenBonds(const Document &d) {
     }
     return found;
 }
-double measure(const Document &d, const Ids &ids) {
+double measure(const Document &d, const AtomIds &ids) {
     QVector<Vec> p;
-    for (const auto &id : ids)
+    p.reserve(ids.size());
+    for (AtomId id : ids)
         p << d.atom(id).position;
     return measure(p);
 }
@@ -143,7 +144,7 @@ double measure(const QVector<Vec> &p) {
 // Atoms that move when a measurement changes at `moving`: the far side of the bond, or for
 // atoms that are not bonded, the whole molecule containing `moving` (e.g. the second monomer
 // of a dimer), so hydrogen-bond and intermolecular distances can be set.
-static Ids movingSide(const Document &d, const QString &fixed, const QString &moving) {
+static AtomIds movingSide(const Document &d, AtomId fixed, AtomId moving) {
     if (d.bond(fixed, moving))
         return d.bondSide(fixed, moving);
     auto side = d.component(moving);
@@ -153,7 +154,7 @@ static Ids movingSide(const Document &d, const QString &fixed, const QString &mo
             "してください。"));
     return side;
 }
-void setDimension(Document &d, const Ids &ids, double value) {
+void setDimension(Document &d, const AtomIds &ids, double value) {
     if (!std::isfinite(value))
         fail(tr("寸法は有限値を指定してください。"));
     double current = measure(d, ids);
@@ -177,7 +178,7 @@ void setDimension(Document &d, const Ids &ids, double value) {
         transform(d, side, rotation(b - a, value - current), Vec::Zero(), b);
     }
 }
-void orient(Document &d, const Ids &ids) {
+void orient(Document &d, const AtomIds &ids) {
     if (ids.isEmpty() || ids.size() > 3)
         fail(tr("原点・+X・XY面の順に1〜3原子を選択してください。"));
     Vec o = d.atom(ids[0]).position;
@@ -190,19 +191,19 @@ void orient(Document &d, const Ids &ids) {
             fail(tr("3原子が直線上にあります。"));
         r = rotation(Vec::UnitX(), -std::atan2(p.z(), p.y()) / rad) * r;
     }
-    transform(d, d.ids(), r, -r * o);
-    for (auto &q : d.pointCharges)
-        q.position = r * (q.position - o);
+    transform(d, d.atomIds(), r, -r * o);
+    for (int i = 0; i < d.pointCharges().size(); ++i)
+        d.setPointChargePositionAt(i, r * (d.pointCharges()[i].position - o));
 }
-void centerMass(Document &d, const Ids &selection, bool principal) {
-    auto ids = selection.isEmpty() ? d.ids() : selection;
+void centerMass(Document &d, const AtomIds &selection, bool principal) {
+    auto ids = selection.isEmpty() ? d.atomIds() : selection;
     if (ids.isEmpty())
         fail(tr("分子が空です。"));
-    const auto atoms = d.indices(ids);
+    const auto atoms = d.indicesOf(ids);
     Vec center = Vec::Zero();
     double total = 0;
     for (int i : atoms) {
-        const auto &a = d.atoms[i];
+        const auto &a = d.atomAt(i);
         double m = a.mass > 0 ? a.mass : a.isotope ? a.isotope : element(a.element).mass;
         center += m * a.position;
         total += m;
@@ -212,7 +213,7 @@ void centerMass(Document &d, const Ids &selection, bool principal) {
     if (principal) {
         Mat inertia = Mat::Zero();
         for (int i : atoms) {
-            const auto &a = d.atoms[i];
+            const auto &a = d.atomAt(i);
             Vec p = a.position - center;
             double m = a.mass > 0 ? a.mass : a.isotope ? a.isotope : element(a.element).mass;
             inertia += m * (p.squaredNorm() * Mat::Identity() - p * p.transpose());
@@ -226,9 +227,9 @@ void centerMass(Document &d, const Ids &selection, bool principal) {
     }
     transform(d, ids, r, -r * center);
     // Moving the whole structure moves its frame: the point charges go along, as with orient.
-    if (QSet<QString>(ids.begin(), ids.end()).size() == d.atoms.size())
-        for (auto &q : d.pointCharges)
-            q.position = r * (q.position - center);
+    if (QSet<AtomId>(ids.begin(), ids.end()).size() == d.atomCount())
+        for (int i = 0; i < d.pointCharges().size(); ++i)
+            d.setPointChargePositionAt(i, r * (d.pointCharges()[i].position - center));
 }
 Vec internalPoint(const Vec &a, const Vec &b, const Vec &c, double length, double angle, double dihedral) {
     Vec bc = unit(c - b), normal = unit((b - a).cross(bc)), tangent = normal.cross(bc);
@@ -238,10 +239,10 @@ Vec internalPoint(const Vec &a, const Vec &b, const Vec &c, double length, doubl
 }
 int rotationalSymmetryNumber(const Document &d) {
     Document real;
-    for (const auto &a : d.atoms)
+    for (const auto &a : d.atoms())
         if (!a.ghost)
-            real.atoms << a;
-    if (real.atoms.size() < 2)
+            real.addAtom(a);
+    if (real.atomCount() < 2)
         return 0;
     const auto group = pointGroup(real);
     if (group.name.isEmpty())
@@ -252,18 +253,18 @@ int rotationalSymmetryNumber(const Document &d) {
                              [](const SymmetryOperation &op) { return op.matrix.determinant() > 0; }));
 }
 Superposition superpose(const Document &moving, const Document &reference) {
-    if (moving.atoms.size() != reference.atoms.size() || moving.atoms.isEmpty())
+    if (moving.atomCount() != reference.atomCount() || moving.isEmpty())
         fail(tr("原子数が異なります（%1 / %2）。同じ原子を同じ順番で含む構造を比較してください。")
-                 .arg(moving.atoms.size())
-                 .arg(reference.atoms.size()));
+                 .arg(moving.atomCount())
+                 .arg(reference.atomCount()));
     QVector<Vec> from, to;
-    for (int i = 0; i < moving.atoms.size(); ++i) {
-        if (moving.atoms[i].element != reference.atoms[i].element)
+    for (int i = 0; i < moving.atomCount(); ++i) {
+        if (moving.atomAt(i).element != reference.atomAt(i).element)
             fail(tr("原子%1の元素が異なります（%2 / %3）。原子の順番が同じ構造を比較してください。")
                      .arg(i + 1)
-                     .arg(moving.atoms[i].element, reference.atoms[i].element));
-        from << moving.atoms[i].position;
-        to << reference.atoms[i].position;
+                     .arg(moving.atomAt(i).element, reference.atomAt(i).element));
+        from << moving.atomAt(i).position;
+        to << reference.atomAt(i).position;
     }
     Superposition s;
     std::tie(s.rotation, s.shift) = fitPoints(from, to);
@@ -274,7 +275,7 @@ Superposition superpose(const Document &moving, const Document &reference) {
         const double d = (s.rotation * from[i] + s.shift - to[i]).squaredNorm();
         all += d;
         s.maximum = std::max(s.maximum, std::sqrt(d));
-        if (moving.atoms[i].element != "H") {
+        if (moving.atomAt(i).element != "H") {
             heavy += d;
             ++heavyCount;
         }
@@ -391,19 +392,19 @@ QString groupName(const QVector<SymmetryOperation> &ops, Vec &principal) {
 } // namespace
 PointGroup pointGroup(const Document &d, double tolerance) {
     PointGroup group;
-    const int n = d.atoms.size();
+    const int n = d.atomCount();
     if (n == 0 || n > 200 || !(tolerance > 0))
         return group;
     QVector<QString> kind(n);
     QVector<Vec> p(n);
     for (int i = 0; i < n; ++i) {
-        const auto &a = d.atoms[i];
+        const auto &a = d.atomAt(i);
         kind[i] = QString("%1%2/%3/%4").arg(a.ghost ? "@" : "", a.element).arg(a.isotope).arg(a.mass);
         group.center += a.position;
     }
     group.center /= n;
     for (int i = 0; i < n; ++i)
-        p[i] = d.atoms[i].position - group.center;
+        p[i] = d.atomAt(i).position - group.center;
     // The atom permutation of an operation, or empty if some atom has no partner within tolerance.
     const auto images = [&](const Mat &m, double &worst) {
         QVector<int> image(n, -1);
@@ -512,13 +513,13 @@ PointGroup pointGroup(const Document &d, double tolerance) {
 double symmetrize(Document &d, const PointGroup &group) {
     if (group.name.isEmpty() || group.operations.isEmpty())
         fail(tr("点群が決まっていません。"));
-    const int n = d.atoms.size();
+    const int n = d.atomCount();
     QVector<Vec> next(n, Vec::Zero());
     for (int i = 0; i < n; ++i) {
         for (const auto &op : group.operations) {
             if (op.image.size() != n)
                 fail(tr("点群の判定後に分子が変わりました。もう一度判定してください。"));
-            next[i] += op.matrix.transpose() * (d.atoms[op.image[i]].position - group.center);
+            next[i] += op.matrix.transpose() * (d.atomAt(op.image[i]).position - group.center);
         }
         next[i] /= group.operations.size();
         if (group.name.contains("∞")) // Linear: onto the axis.
@@ -527,13 +528,13 @@ double symmetrize(Document &d, const PointGroup &group) {
     }
     double moved = 0;
     for (int i = 0; i < n; ++i) {
-        const double distance = (next[i] - d.atoms[i].position).norm();
-        if (d.atoms[i].fixed && distance > 1e-7)
+        const double distance = (next[i] - d.atomAt(i).position).norm();
+        if (d.atomAt(i).fixed && distance > 1e-7)
             fail(tr("固定原子%1が動くため対称化できません。固定を解除してください。").arg(i + 1));
         moved = std::max(moved, distance);
     }
     for (int i = 0; i < n; ++i)
-        d.atoms[i].position = next[i];
+        d.setAtomPositionAt(i, next[i]);
     return moved;
 }
 double symmetrizeToPointGroup(Document &d, double tolerance) {

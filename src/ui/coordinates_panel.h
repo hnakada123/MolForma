@@ -46,16 +46,16 @@ class CoordinateModel : public QAbstractTableModel {
     struct View {
         Document document;
         AtomChanges changes; // Of a candidate against the committed document.
-        QHash<QString, QString> places;
+        QHash<AtomId, QString> places;
         CoordinateUnit unit = CoordinateUnit::Angstrom;
         bool editable = true;
         QColor muted, good, changed;
     };
-    using Edit = std::function<void(const QString &id, CoordinateColumn column, const QString &text)>;
+    using Edit = std::function<void(AtomId id, CoordinateColumn column, const QString &text)>;
     CoordinateModel(QObject *parent, Edit edit, QStringList titles, QStringList tips);
     void show(View view);
     void clearIcons(); // After a change of theme.
-    QString id(int row) const;
+    AtomId id(int row) const;
     int rowCount(const QModelIndex &parent = {}) const override;
     int columnCount(const QModelIndex &parent = {}) const override;
     QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;

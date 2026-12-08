@@ -84,7 +84,7 @@ LogEnd readLog(const QString &job) {
 // that moved fixed atoms, leaves the saved structure.
 Document latestDocument(const QString &job, const LogEnd &log) {
     auto d = historyDocument(job);
-    if (!log.geometry.atoms.isEmpty()) {
+    if (!log.geometry.isEmpty()) {
         auto moved = d;
         try {
             applyResultGeometry(moved, log.geometry);
@@ -164,7 +164,7 @@ Document restartDocument(const QString &job, const QString &mode) {
         fail("Unknown restart mode: " + mode);
     const auto log = readLog(job);
     auto d = latestDocument(job, log);
-    auto s = d.data["nwchem"].toObject();
+    auto s = d.data()["nwchem"].toObject();
     QJsonArray done;
     // A restart goes on from the database's orbitals: the calculations of an initial guess from fragments,
     // the first generated tasks of the job, are not done again.
@@ -191,7 +191,7 @@ Document restartDocument(const QString &job, const QString &mode) {
         if (mode == "reuse")
             s.remove("numerical_frequencies");
     }
-    d.data["nwchem"] = s;
+    d.setDataEntry("nwchem", s);
     // NWChem goes on from the orbitals of the database, and writes those of visualizations again.
     for (const auto *key : {"vectors_guess", "vectors_input"})
         setNwchemAdvanced(d, key, QJsonValue::Undefined);
@@ -277,7 +277,7 @@ NwchemRestart nwchemRestart(const QJsonObject &settings) {
 QString nwchemRestartDigest(const Document &d, bool masses) {
     QCryptographicHash hash(QCryptographicHash::Sha1);
     const auto number = [](double value) { return QString::number(value, 'g', 17); };
-    for (const auto &a : d.atoms)
+    for (const auto &a : d.atoms())
         hash.addData(QStringList{a.element, a.ghost ? "g" : "", a.fixed ? "f" : "", number(a.position.x()),
                                  number(a.position.y()), number(a.position.z()),
                                  masses ? QString::number(a.isotope) : QString(),
@@ -286,7 +286,7 @@ QString nwchemRestartDigest(const Document &d, bool masses) {
                          .toUtf8() +
                      '\n');
     hash.addData(
-        QJsonDocument(d.data["nwchem"].toObject()["constraints"].toArray()).toJson(QJsonDocument::Compact));
+        QJsonDocument(d.data()["nwchem"].toObject()["constraints"].toArray()).toJson(QJsonDocument::Compact));
     return QString::fromLatin1(hash.result().toHex());
 }
 QStringList nwchemTaskLines(const QString &input) {

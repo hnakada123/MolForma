@@ -42,6 +42,7 @@ add_library(molforma_model STATIC
     src/model/document.cpp
     src/model/elements.cpp
     src/model/geometry.cpp
+    src/model/ids.cpp
     src/model/topology.cpp
     src/model/xyz.cpp)
 target_include_directories(molforma_model PUBLIC src)
@@ -55,9 +56,11 @@ add_library(molforma_editing STATIC
     src/editing/editor_session.cpp
     src/editing/coordinates.cpp
     src/editing/coordination.cpp
+    src/editing/coordination_geometry.cpp
     src/editing/library.cpp
     src/editing/operations.cpp
     src/editing/peptide.cpp
+    src/editing/peptide_geometry.cpp
     src/editing/site.cpp
     src/editing/solvation.cpp
     src/editing/stereochemistry.cpp

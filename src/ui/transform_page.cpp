@@ -36,7 +36,7 @@ TransformPage::TransformPage(EditorContext &editorServices, UiServices &uiServic
     // Rotation axis and mirror plane pass through the selected atoms' center, or the origin.
     auto *pivot = choices(f, tr("回転・鏡映の中心"), {tr("選択の中心"), tr("原点")}, {"selection", "origin"});
     pivot->setObjectName("transformPivot");
-    const auto around = [pivot](const Document &d, const Ids &ids) {
+    const auto around = [pivot](const Document &d, const AtomIds &ids) {
         return value(pivot) == "origin" ? Vec(Vec::Zero()) : centroid(d, ids);
     };
     auto *axis = choices(f, tr("回転軸"), {"Z", "X", "Y"}, {"2", "0", "1"});
@@ -75,19 +75,19 @@ TransformPage::TransformPage(EditorContext &editorServices, UiServices &uiServic
         editorContext.edit(tr("立体配置を記録"), [](Document &d) { recordStereo(d); });
         // The 3D view labels them too: "C1 (S)", "(E)" on the double bond.
         QStringList found;
-        for (int i = 0; i < editorContext.document().atoms.size(); ++i)
-            if (!editorContext.document().atoms[i].stereo.isEmpty())
+        for (int i = 0; i < editorContext.document().atomCount(); ++i)
+            if (!editorContext.document().atomAt(i).stereo.isEmpty())
                 found << QString("%1%2: %3")
-                             .arg(editorContext.document().atoms[i].element)
+                             .arg(editorContext.document().atomAt(i).element)
                              .arg(i + 1)
-                             .arg(editorContext.document().atoms[i].stereo);
-        for (const auto &b : editorContext.document().bonds)
+                             .arg(editorContext.document().atomAt(i).stereo);
+        for (const auto &b : editorContext.document().bonds())
             if (!b.stereo.isEmpty())
                 found << QString("%1%2=%3%4: %5")
                              .arg(editorContext.document().atom(b.a).element)
-                             .arg(editorContext.document().index(b.a) + 1)
+                             .arg(editorContext.document().indexOf(b.a) + 1)
                              .arg(editorContext.document().atom(b.b).element)
-                             .arg(editorContext.document().index(b.b) + 1)
+                             .arg(editorContext.document().indexOf(b.b) + 1)
                              .arg(b.stereo);
         uiContext.showMessage(found.isEmpty() ? tr("記録する不斉中心・E/Zの二重結合はありません。")
                                               : tr("立体配置を記録しました: %1").arg(found.join(", ")),

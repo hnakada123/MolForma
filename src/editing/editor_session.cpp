@@ -42,17 +42,13 @@ void EditorSession::reset(const Document &d, bool remote) {
 }
 void EditorSession::validateEdit(const Document &next) const {
     // Settings edits share the atoms with the current document: none of them moved or changed.
-    if (next.atoms.constData() != current.atoms.constData() || next.atoms.size() != current.atoms.size()) {
-        QHash<QString, const Atom *> after;
-        if (std::any_of(current.atoms.begin(), current.atoms.end(), [](const Atom &a) { return a.fixed; }))
-            for (const auto &atom : next.atoms)
-                if (!after.contains(atom.id))
-                    after.insert(atom.id, &atom);
-        for (const auto &atom : current.atoms)
-            if (const auto *moved = atom.fixed ? after.value(atom.id) : nullptr;
-                moved && moved->position != atom.position)
-                fail(tr("固定原子は移動できません。"));
-        for (const auto &atom : next.atoms)
+    if (next.atoms().constData() != current.atoms().constData() || next.atomCount() != current.atomCount()) {
+        if (std::any_of(current.atoms().begin(), current.atoms().end(),
+                        [](const Atom &a) { return a.fixed; }))
+            for (const auto &atom : current.atoms())
+                if (atom.fixed && next.contains(atom.id) && next.atom(atom.id).position != atom.position)
+                    fail(tr("固定原子は移動できません。"));
+        for (const auto &atom : next.atoms())
             element(atom.element);
     }
     const auto errors = next.validate();

@@ -13,7 +13,7 @@ Document xyzStructure(const QString &text);
 Document fromSmiles(const QString &smiles);
 // Whether the molecule has a metal atom (Element::metal), which fromSmiles and refine() do not build.
 bool hasMetal(const Document &document);
-Document refine(const Document &d, bool regenerate = false, const Ids &moving = {});
+Document refine(const Document &d, bool regenerate = false, const AtomIds &moving = {});
 struct Conformer {
     Document document;
     double energy = 0; // Force-field energy in kcal/mol.

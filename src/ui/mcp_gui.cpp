@@ -515,7 +515,7 @@ QJsonObject McpGui::state() const {
     const auto &run = window.runSession().run();
     const auto *r = window.resultsPanel();
     const auto viewer = r->viewerState();
-    return {{"selection", idsToJson(window.selection())},
+    return {{"selection", idsToJson(window.displayDocument().externalIds(window.selection()))},
             {"candidate", window.hasCandidate()},
             {"modified", window.modified()},
             {"projectPath", window.projectPath()},
@@ -818,13 +818,14 @@ QJsonObject McpGui::call(const QString &name, const QJsonObject &args) {
         // The 3D views list their atoms with the widget positions ui_input clicks on, plus the
         // coordination-site and terminus markers.
         if (auto *view = qobject_cast<MoleculeView *>(o)) {
-            const auto &atoms = view->documentRef().atoms;
+            const auto &doc = view->documentRef();
+            const auto &atoms = doc.atoms();
             out["rows"] = int(atoms.size());
             for (int i = offset; i < std::min(int(atoms.size()), offset + std::min(limit, 1000)); ++i) {
                 const auto p = view->atomScreenPosition(atoms[i].id);
                 if (!appendPage(items,
                                 QJsonObject{{"row", i},
-                                            {"id", atoms[i].id},
+                                            {"id", doc.externalId(atoms[i].id)},
                                             {"label", atoms[i].element + QString::number(i + 1)},
                                             {"x", std::round(p.x() * 10) / 10},
                                             {"y", std::round(p.y() * 10) / 10},
@@ -838,7 +839,8 @@ QJsonObject McpGui::call(const QString &name, const QJsonObject &args) {
                 markers.append(
                     QJsonObject{{"x", std::round(m.point.x() * 10) / 10},
                                 {"y", std::round(m.point.y() * 10) / 10},
-                                {m.site >= 0 ? "center" : "residue", m.owner},
+                                {m.site >= 0 ? "center" : "residue",
+                                 m.site >= 0 ? doc.externalId(m.center) : doc.externalId(m.residue)},
                                 {m.site >= 0 ? "site" : "terminus",
                                  m.site >= 0 ? QJsonValue(m.site + 1) : QJsonValue(m.n ? "N" : "C")}});
             out["markers"] = markers;
@@ -1133,18 +1135,13 @@ QJsonObject McpGui::execute(const QString &name, const QJsonObject &args) {
             }
         }
     } else if (name == "set_selection") {
-        const auto ids = idsFromJson(args["ids"]);
-        for (const auto &id : ids)
-            window.displayDocument().atom(id);
-        window.setSelection(ids);
+        window.setSelection(window.displayDocument().resolveAtoms(idsFromJson(args["ids"])));
     } else if (name == "chemistry") {
         const auto action = args["action"].toString();
         if (action == "cancel")
             window.cancelWorker();
         else {
-            const auto moving = idsFromJson(args["moving"]);
-            for (const auto &id : moving)
-                window.document().atom(id);
+            const auto moving = window.document().resolveAtoms(idsFromJson(args["moving"]));
             if ((action == "smiles" || action == "fragment") && args["smiles"].toString().trimmed().isEmpty())
                 fail("Specify SMILES.");
             if (action == "xtb") {

@@ -91,7 +91,7 @@ void PropertyPage::enableWithSelection(QWidget *widget, int minimum, int maximum
 void PropertyPage::refreshSelectionControls() {
     selectionControls.refresh(editorContext.selection().size());
 }
-Ids PropertyPage::requireSelection(int count) const {
+AtomIds PropertyPage::requireSelection(int count) const {
     return requiredSelection(editorContext.selection(), count);
 }
 } // namespace mf

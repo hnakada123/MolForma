@@ -20,7 +20,7 @@ void SelectionControls::refresh(int count) const {
         c.widget->setToolTip(ready ? c.tooltip : c.tooltip.isEmpty() ? need : c.tooltip + "\n" + need);
     }
 }
-Ids requiredSelection(const Ids &selected, int count) {
+AtomIds requiredSelection(const AtomIds &selected, int count) {
     if (selected.isEmpty() || (count && selected.size() != count))
         fail(count ? tr("%n原子を選択してください。", nullptr, count) : tr("原子を選択してください。"));
     return selected;

@@ -4,31 +4,34 @@
 #include <span>
 
 namespace mf {
-// The atoms of a document by index: each atom's index by ID and its bonded neighbors. Document's own
-// lookups scan every atom or bond, so loops over many atoms build one of these once instead. It
-// describes the atoms and bonds as they were when it was built; bonds to unknown atoms are left out.
+// Lightweight graph algorithms over Document's built-in atom and bond indices.
+// Holds a non-owning reference to the document (valid while the document is not mutated).
 class Topology {
   public:
     explicit Topology(const Document &d);
     int size() const {
-        return int(offsets.size()) - 1;
+        return doc.atomCount();
     }
-    int index(const QString &id) const {
-        return indices.value(id, -1);
+    int index(AtomId id) const {
+        return doc.indexOf(id);
     }
-    // The neighbors of atom i in the order of the bonds, and those bonds (indices into Document::bonds).
+    // Neighbor atom indices of atom i in bond order, and those bond indices into doc.bonds().
     std::span<const int> neighbors(int i) const {
         return {adjacent.constData() + offsets[i], size_t(offsets[i + 1] - offsets[i])};
     }
     std::span<const int> bonds(int i) const {
-        return {bondIndices.constData() + offsets[i], size_t(offsets[i + 1] - offsets[i])};
+        return doc.bondIndicesAt(i);
     }
     bool bonded(int i, int j) const;
-    // Document's lookups by ID (atom, neighbors and bond), answered from the index.
-    Atom &atom(Document &d, const QString &id) const;
-    const Atom &atom(const Document &d, const QString &id) const;
-    Ids neighbors(const Document &d, const QString &id, bool includeDative = true) const;
-    const Bond *bond(const Document &d, const QString &a, const QString &b) const;
+    const Atom &atom(const Document &d, AtomId id) const {
+        return d.atom(id);
+    }
+    AtomIds neighbors(const Document &d, AtomId id, bool includeDative = true) const {
+        return d.neighbors(id, includeDative);
+    }
+    const Bond *bond(const Document &d, AtomId a, AtomId b) const {
+        return d.bond(a, b);
+    }
     // The atoms connected to atom i in breadth-first order (as Document::component), without
     // crossing the bond between cutA and cutB.
     QVector<int> component(int i, int cutA = -1, int cutB = -1) const;
@@ -36,7 +39,7 @@ class Topology {
     QVector<int> molecules() const;
 
   private:
-    QHash<QString, int> indices;
-    QVector<int> offsets, adjacent, bondIndices;
+    const Document &doc;
+    QVector<int> offsets, adjacent;
 };
 } // namespace mf

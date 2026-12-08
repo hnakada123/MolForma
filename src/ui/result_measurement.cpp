@@ -33,13 +33,13 @@ ResultMeasurement::ResultMeasurement(MoleculeView *moleculeView, UiServices &uiS
     measureActions->addStretch();
     measuring->addLayout(measureActions);
     hide();
-    connect(view, &MoleculeView::atomClicked, this, [this](const QString &id) { pickAtom(id); });
+    connect(view, &MoleculeView::atomClicked, this, [this](AtomId id) { pickAtom(id); });
     connect(pin, &QPushButton::clicked, this, [this] {
         const auto &d = view->documentRef();
-        Ids ids;
+        AtomIds ids;
         for (int n : picked)
-            if (n < d.atoms.size())
-                ids << d.atoms[n].id;
+            if (n < d.atomCount())
+                ids << d.atomAt(n).id;
         bool valid = false;
         uiContext.safe([&] {
             if (picked.size() < 2 || ids.size() != picked.size())
@@ -71,13 +71,13 @@ void ResultMeasurement::clear() {
 }
 void ResultMeasurement::setDocument(const Document &d) {
     const auto ids = [&](const QVector<int> &numbers) {
-        Ids list;
+        AtomIds list;
         for (int n : numbers)
-            if (n >= 0 && n < d.atoms.size())
-                list << d.atoms[n].id;
-        return list.size() == numbers.size() ? list : Ids();
+            if (n >= 0 && n < d.atomCount())
+                list << d.atomAt(n).id;
+        return list.size() == numbers.size() ? list : AtomIds();
     };
-    QVector<Ids> monitors;
+    QVector<AtomIds> monitors;
     for (const auto &numbers : pinned)
         if (const auto list = ids(numbers); !list.isEmpty())
             monitors << list;
@@ -90,7 +90,7 @@ void ResultMeasurement::setDocument(const Document &d) {
     if (!picked.isEmpty()) {
         QStringList labels;
         for (int n : picked)
-            labels << (n < d.atoms.size() ? d.atoms[n].element : QString("?")) + QString::number(n + 1);
+            labels << (n < d.atomCount() ? d.atomAt(n).element : QString("?")) + QString::number(n + 1);
         text = tr("選択: %1").arg(labels.join(" → "));
         if (picked.size() >= 2 && !ids(picked).isEmpty())
             try {
@@ -105,11 +105,11 @@ void ResultMeasurement::setDocument(const Document &d) {
     measurementLabel->setText(text);
     setVisible(!picked.isEmpty() || !pinned.isEmpty());
 }
-void ResultMeasurement::pickAtom(const QString &id) {
+void ResultMeasurement::pickAtom(AtomId id) {
     const auto &d = view->documentRef();
     if (!d.contains(id))
         return;
-    const int n = d.index(id);
+    const int n = d.indexOf(id);
     emit atomClicked(n);
     if (picked.contains(n))
         picked.removeAll(n);

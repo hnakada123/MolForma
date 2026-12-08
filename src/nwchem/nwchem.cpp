@@ -133,7 +133,7 @@ QJsonObject nwchemDefaults() {
 }
 QJsonObject nwchemSettings(const Document &d) {
     auto settings = nwchemDefaults();
-    const auto stored = withBasisFunctions(d.data["nwchem"].toObject());
+    const auto stored = withBasisFunctions(d.data()["nwchem"].toObject());
     for (auto it = stored.begin(); it != stored.end(); ++it)
         settings[it.key()] = it.value();
     return settings;
@@ -460,9 +460,9 @@ bool nwchemSettingEditable(const NwchemSettingSpec &spec, const QJsonObject &set
 }
 QJsonValue nwchemSettingValue(const Document &d, const QJsonObject &settings, const QString &key) {
     if (key == "charge")
-        return d.charge;
+        return d.charge();
     if (key == "multiplicity")
-        return d.multiplicity;
+        return d.multiplicity();
     return settings[key];
 }
 void setNwchemSetting(Document &d, const QString &key, const QJsonValue &value) {
@@ -472,11 +472,14 @@ void setNwchemSetting(Document &d, const QString &key, const QJsonValue &value) 
         if (!value.isDouble() || !std::isfinite(n) || std::floor(n) != n || n < spec.minimum ||
             n > spec.maximum)
             fail(tr("%1 は %2〜%3 の整数で指定してください。").arg(key).arg(spec.minimum).arg(spec.maximum));
-        (key == "charge" ? d.charge : d.multiplicity) = int(n);
+        if (key == "charge")
+            d.setCharge(int(n));
+        else
+            d.setMultiplicity(int(n));
     } else {
-        auto settings = d.data["nwchem"].toObject();
+        auto settings = d.data()["nwchem"].toObject();
         settings[key] = value;
-        d.data["nwchem"] = settings;
+        d.setDataEntry("nwchem", settings);
     }
 }
 // The point charges an edit added (the charged groups around a site) belong to the calculation.
@@ -484,20 +487,21 @@ static void includeAddedPointCharges(Document &d, qsizetype before, qsizetype af
     if (after > before)
         setNwchemSetting(d, "include_point_charges", true);
 }
-Ids cutOutNwchemSite(Document &d, const Ids &kept, const SiteCutOptions &options) {
-    const auto before = d.pointCharges.size();
+AtomIds cutOutNwchemSite(Document &d, const AtomIds &kept, const SiteCutOptions &options) {
+    const auto before = d.pointCharges().size();
     const auto added = cutOutSite(d, kept, options);
-    includeAddedPointCharges(d, before, d.pointCharges.size());
+    includeAddedPointCharges(d, before, d.pointCharges().size());
     return added;
 }
-void replaceWithNwchemSite(Document &d, Document structure, const Ids &kept, const SiteCutOptions &options) {
-    const auto before = structure.pointCharges.size();
+void replaceWithNwchemSite(Document &d, Document structure, const AtomIds &kept,
+                           const SiteCutOptions &options) {
+    const auto before = structure.pointCharges().size();
     cutOutSite(structure, kept, options);
     replaceCoordinateStructure(d, structure);
-    d.charge = structure.charge;
+    d.setCharge(structure.charge());
     if (options.charges)
-        d.pointCharges = structure.pointCharges;
-    includeAddedPointCharges(d, before, structure.pointCharges.size());
+        d.setPointCharges(structure.pointCharges());
+    includeAddedPointCharges(d, before, structure.pointCharges().size());
 }
 void deriveNwchemCalculation(Document &d, const QString &task, const QString &suffix, bool keepLongName) {
     setNwchemSetting(d, "task", task);
@@ -537,12 +541,12 @@ QJsonObject nwchemPresetSettings(const QJsonObject &stored) {
     return preset;
 }
 void applyNwchemPreset(Document &d, const QJsonObject &settings) {
-    auto stored = d.data["nwchem"].toObject();
+    auto stored = d.data()["nwchem"].toObject();
     const auto preset = nwchemPresetSettings(settings);
     for (auto it = preset.begin(); it != preset.end(); ++it)
         if (it.key() != "advanced")
             stored[it.key()] = it.value();
-    d.data["nwchem"] = stored;
+    d.setDataEntry("nwchem", stored);
     applyNwchemAdvancedPreset(d, preset["advanced"].toObject());
 }
 QJsonObject nwchemFinalSettings(const Document &d) {

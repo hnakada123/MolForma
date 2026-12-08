@@ -77,7 +77,7 @@ class OutputTest : public QObject {
         int atoms;
         double x, y, z;
         stream >> atoms >> x >> y >> z;
-        QCOMPARE(atoms, d.atoms.size()); // NWChem writes one scalar field, even for an MO.
+        QCOMPARE(atoms, d.atomCount()); // NWChem writes one scalar field, even for an MO.
         const auto grid = nwchemCubeGrid(d);
         const Vec origin(grid.minimum.data());
         QVERIFY((Vec(x, y, z) * BohrToAngstrom - origin).norm() < 2e-6);
@@ -93,9 +93,9 @@ class OutputTest : public QObject {
             int atomicNumber;
             double charge;
             stream >> atomicNumber >> charge >> x >> y >> z;
-            QCOMPARE(atomicNumber, element(d.atoms[i].element).number);
+            QCOMPARE(atomicNumber, element(d.atomAt(i).element).number);
             QVERIFY(std::isfinite(charge)); // An ECP charge need not equal the atomic number.
-            QVERIFY((Vec(x, y, z) * BohrToAngstrom - mo.frames.first().molecule.atoms[i].position).norm() <
+            QVERIFY((Vec(x, y, z) * BohrToAngstrom - mo.frames.first().molecule.atomAt(i).position).norm() <
                     1e-6);
         }
         const auto a = nwchemAdvanced(d);
@@ -310,7 +310,13 @@ class OutputTest : public QObject {
         QCOMPARE(w.history()->undoText(), QString("「軌道・出力ファイル」を既定に戻す"));
         w.history()->undo();
         QCOMPARE(w.document().project(), before);
-        w.edit("candidate", [](Document &d) { d.atoms[1].position.x() += .1; }, true);
+        w.edit(
+            "candidate",
+            [](Document &d) {
+                const auto &a = d.atomAt(1);
+                d.setAtomPosition(a.id, a.position + Vec(.1, 0, 0));
+            },
+            true);
         QVERIFY(!cubeOutput->isEnabled());
         QVERIFY(!widget<QPushButton>(w, "calculationResetAll")->isEnabled());
         w.cancelCandidate();
@@ -337,7 +343,7 @@ class OutputTest : public QObject {
                 QVERIFY2(QFileInfo::exists(path), qPrintable(path));
                 const auto result = readResult(path);
                 QVERIFY(!result.frames.isEmpty());
-                QCOMPARE(result.frames.first().molecule.atoms.size(), d.atoms.size());
+                QCOMPARE(result.frames.first().molecule.atomCount(), d.atomCount());
                 QVERIFY(nwchemResultFiles(folder).contains(name));
                 if (result.format == "MOLDEN")
                     QVERIFY(!result.orbitals.isEmpty());
@@ -358,8 +364,8 @@ class OutputTest : public QObject {
         auto dft = water();
         base(dft, "method", "dft");
         base(dft, "functional", "pbe");
-        dft.charge = 1;
-        dft.multiplicity = 2;
+        dft.setCharge(1);
+        dft.setMultiplicity(2);
         setNwchemAdvanced(dft, "cube_type", "orbital");
         setNwchemAdvanced(dft, "cube_spin", "beta");
         setNwchemAdvanced(dft, "permanent_dir", "permanent");
@@ -395,8 +401,8 @@ class OutputTest : public QObject {
         }
         for (const auto &reference : {"rohf", "uhf"}) {
             auto d = water();
-            d.charge = 1;
-            d.multiplicity = 2;
+            d.setCharge(1);
+            d.setMultiplicity(2);
             base(d, "reference", reference);
             for (const auto &type : {"alpha_density", "beta_density", "spin_density"}) {
                 setNwchemAdvanced(d, "cube_type", type);

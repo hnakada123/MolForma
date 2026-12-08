@@ -25,8 +25,9 @@ using namespace OpenBabel;
 OBMol toOB(const Document &d) {
     OBMol mol;
     mol.BeginModify();
-    QMap<QString, int> indices;
-    for (const auto &a : d.atoms) {
+    QHash<AtomId, int> indices;
+    indices.reserve(d.atomCount());
+    for (const auto &a : d.atoms()) {
         if (a.ghost)
             fail(tr("ゴースト原子はこの形式・力場では扱えません。プロジェクトまたはXYZを使用してください。"));
         auto *o = mol.NewAtom();
@@ -38,20 +39,20 @@ OBMol toOB(const Document &d) {
             o->SetSpinMultiplicity(a.radical + 1);
         indices[a.id] = o->GetIdx();
     }
-    for (const auto &b : d.bonds) {
-        if (b.kind == "dative")
+    for (const auto &b : d.bonds()) {
+        if (b.kind == BondKind::Dative)
             fail(tr("配位結合を含む分子はプロジェクトまたはXYZで保存してください。力場整形の対象外です。"));
-        int order = b.kind == "aromatic" ? 5 : int(b.order());
+        int order = b.kind == BondKind::Aromatic ? 5 : int(b.order());
         mol.AddBond(indices[b.a], indices[b.b], order);
-        if (b.kind == "aromatic") {
+        if (b.kind == BondKind::Aromatic) {
             mol.GetBond(mol.NumBonds() - 1)->SetAromatic();
             mol.GetAtom(indices[b.a])->SetAromatic();
             mol.GetAtom(indices[b.b])->SetAromatic();
         }
     }
     mol.EndModify();
-    QMap<QString, char> chainNames;
-    for (const auto &r : d.residues) {
+    QHash<ChainId, char> chainNames;
+    for (const auto &r : d.residues()) {
         if (!chainNames.contains(r.chain))
             chainNames[r.chain] = char('A' + chainNames.size() % 26);
         auto *residue = mol.NewResidue();
@@ -67,11 +68,11 @@ OBMol toOB(const Document &d) {
             residue->SetAtomID(atom, it.key().toStdString());
         }
     }
-    if (!d.residues.isEmpty())
+    if (!d.residues().isEmpty())
         mol.SetChainsPerceived();
     mol.SetDimension(3);
-    mol.SetTotalCharge(d.charge);
-    mol.SetTotalSpinMultiplicity(d.multiplicity);
+    mol.SetTotalCharge(d.charge());
+    mol.SetTotalSpinMultiplicity(d.multiplicity());
     return mol;
 }
 void perceiveBondOrdersByMolecule(OBMol &mol) {
@@ -150,10 +151,11 @@ void perceiveBondOrdersByMolecule(OBMol &mol) {
 // chainNames gives the residues' chains where Open Babel's one character would not hold them.
 Document fromOB(OBMol &mol, bool readResidues, const QHash<OBResidue *, QString> &chainNames) {
     Document d;
-    QMap<unsigned int, QString> ids;
-    QMap<OBResidue *, Residue> residues;
+    QVector<AtomId> ids(int(mol.NumAtoms()) + 1);
+    QHash<OBResidue *, Residue> residues;
     QVector<OBResidue *> residueOf; // By atom index.
-    QMap<QString, QString> chains;
+    residueOf.reserve(int(mol.NumAtoms()));
+    QHash<QString, ChainId> chains;
     for (unsigned int i = 1; i <= mol.NumAtoms(); ++i) {
         auto *o = mol.GetAtom(i);
         if (o->GetAtomicNum() == 0)
@@ -165,12 +167,15 @@ Document fromOB(OBMol &mol, bool readResidues, const QHash<OBResidue *, QString>
         a.charge = o->GetFormalCharge();
         a.isotope = o->GetIsotope();
         a.radical = std::max(0, int(o->GetSpinMultiplicity()) - 1);
-        ids[i] = a.id;
-        if (auto *r = readResidues ? o->GetResidue() : nullptr) {
+        auto *r = readResidues ? o->GetResidue() : nullptr;
+        if (r)
             a.name = QString::fromStdString(r->GetAtomID(o)).trimmed();
+        const AtomId aid = d.addAtom(std::move(a));
+        ids[int(i)] = aid;
+        if (r) {
             const QString chain = chainNames.contains(r) ? chainNames[r] : QString(QChar(r->GetChain()));
             if (!chains.contains(chain))
-                chains[chain] = newId();
+                chains[chain] = d.createChain();
             if (!residues.contains(r)) {
                 Residue residue;
                 residue.code = QString::fromStdString(r->GetName()).trimmed();
@@ -181,53 +186,59 @@ Document fromOB(OBMol &mol, bool readResidues, const QHash<OBResidue *, QString>
                     residue.insertionCode = QString(QChar::fromLatin1(insertion));
                 residue.matched = false;
                 residue.metadata = {{"pdb_chain", chain}};
-                residues[r] = residue;
+                residues[r] = std::move(residue);
             }
             auto &names = residues[r].atoms;
-            if (names.contains(a.name))
+            const QString &atomName = d.atom(aid).name;
+            if (names.contains(atomName))
                 fail(tr("PDBに原子名の重複があります。MODELとALTLOCを選び直してください。"));
-            names[a.name] = a.id;
+            names[atomName] = aid;
         }
-        residueOf << (readResidues ? o->GetResidue() : nullptr);
-        d.atoms << a;
+        residueOf << r;
     }
     for (unsigned int i = 0; i < mol.NumBonds(); ++i) {
         auto *b = mol.GetBond(i);
-        QString kind = b->IsAromatic()          ? "aromatic"
-                       : b->GetBondOrder() == 3 ? "triple"
-                       : b->GetBondOrder() == 2 ? "double"
-                                                : "single";
-        d.bonds.append({ids[b->GetBeginAtomIdx()], ids[b->GetEndAtomIdx()], kind, {}, "import"});
+        const BondKind kind = b->IsAromatic()          ? BondKind::Aromatic
+                              : b->GetBondOrder() == 3 ? BondKind::Triple
+                              : b->GetBondOrder() == 2 ? BondKind::Double
+                                                       : BondKind::Single;
+        d.setBond(ids[int(b->GetBeginAtomIdx())], ids[int(b->GetEndAtomIdx())], kind, BondSource::Import);
     }
-    // Iterate residues in atom order; pointers are only lookup keys, never ordering keys. Each is new, added
-    // once (updateResidue would look for its ID among those before it, for the square of the residues).
+    // Iterate residues in atom order; pointers are only lookup keys, never ordering keys.
     QSet<OBResidue *> seen;
     for (auto *key : residueOf)
         if (key && residues.contains(key) && !seen.contains(key)) {
             seen.insert(key);
             const auto &r = residues[key];
-            d.residues << r;
-            d.chains[r.chain] << r.id;
+            const ResidueId rid = d.addResidue(r);
+            d.appendResidueInChain(r.chain, rid);
         }
-    const Topology topology(d);
-    const auto residueIds = atomResidues(d);
-    for (auto &r : d.residues)
+    for (int idx = 0; idx < d.residues().size(); ++idx) {
+        Residue updated = d.residues()[idx];
+        bool changed = false;
         for (auto side : {"N", "C"})
-            if (const int atom = topology.index(r.atoms.value(side)); atom >= 0)
-                for (int n : topology.neighbors(atom)) {
-                    QString other = residueIds.value(d.atoms[n].id);
-                    if (!other.isEmpty() && other != r.id) {
-                        if (QString(side) == "N" && d.atoms[n].name == "C")
-                            r.nTerminal = "internal";
-                        if (QString(side) == "C" && d.atoms[n].name == "N")
-                            r.cTerminal = "internal";
+            if (const AtomId atom = updated.atoms.value(side); atom.valid())
+                for (AtomId n : d.neighbors(atom)) {
+                    const ResidueId other = d.residueOf(n);
+                    if (other.valid() && other != updated.id) {
+                        if (QLatin1StringView(side) == "N" && d.atom(n).name == "C") {
+                            updated.nTerminal = TerminalState::Internal;
+                            changed = true;
+                        }
+                        if (QLatin1StringView(side) == "C" && d.atom(n).name == "N") {
+                            updated.cTerminal = TerminalState::Internal;
+                            changed = true;
+                        }
                     }
                 }
-    d.charge = mol.GetTotalCharge();
-    d.multiplicity = int(mol.GetTotalSpinMultiplicity());
-    auto meta = d.data["metadata"].toObject();
+        if (changed)
+            d.updateResidue(updated);
+    }
+    d.setCharge(mol.GetTotalCharge());
+    d.setMultiplicity(int(mol.GetTotalSpinMultiplicity()));
+    auto meta = d.data()["metadata"].toObject();
     meta["source_dimension"] = mol.GetDimension();
-    d.data["metadata"] = meta;
+    d.setDataEntry("metadata", meta);
     auto errors = d.validate();
     if (!errors.isEmpty())
         fail(errors.join('\n'));
@@ -237,12 +248,12 @@ namespace {
 // The orders of bonds found by distance: Open Babel assigns double, triple and aromatic ones from the
 // geometry, so that hydrogen completion does not saturate rings. Metal and ghost bonds stay single.
 void perceiveBondOrders(Document &d) {
-    if (d.atoms.isEmpty() || d.atoms.size() > 20000)
+    if (d.isEmpty() || d.atomCount() > 20000)
         return;
     OBMol mol;
     mol.BeginModify();
-    QHash<QString, int> indices; // Open Babel's number of each atom whose bonds get an order.
-    for (const auto &a : d.atoms) {
+    QHash<AtomId, int> indices; // Open Babel's number of each atom whose bonds get an order.
+    for (const auto &a : d.atoms()) {
         if (a.ghost)
             continue;
         const auto &e = element(a.element);
@@ -252,13 +263,17 @@ void perceiveBondOrders(Document &d) {
         if (!e.metal())
             indices[a.id] = o->GetIdx();
     }
-    QVector<int> perceived;
-    for (int i = 0; i < d.bonds.size(); ++i) {
-        const int x = indices.value(d.bonds[i].a), y = indices.value(d.bonds[i].b);
+    struct Perceived {
+        AtomId a, b;
+        BondSource source;
+    };
+    QVector<Perceived> perceived;
+    for (const auto &b : d.bonds()) {
+        const int x = indices.value(b.a), y = indices.value(b.b);
         if (!x || !y)
             continue;
         mol.AddBond(x, y, 1);
-        perceived << i;
+        perceived << Perceived{b.a, b.b, b.source};
     }
     mol.EndModify();
     mol.SetDimension(3);
@@ -272,10 +287,11 @@ void perceiveBondOrders(Document &d) {
     mol.PerceiveBondOrders();
     for (int k = 0; k < perceived.size(); ++k) {
         auto *b = mol.GetBond(k);
-        d.bonds[perceived[k]].kind = b->IsAromatic()          ? "aromatic"
-                                     : b->GetBondOrder() == 3 ? "triple"
-                                     : b->GetBondOrder() == 2 ? "double"
-                                                              : "single";
+        const BondKind kind = b->IsAromatic()          ? BondKind::Aromatic
+                              : b->GetBondOrder() == 3 ? BondKind::Triple
+                              : b->GetBondOrder() == 2 ? BondKind::Double
+                                                       : BondKind::Single;
+        d.setBond(perceived[k].a, perceived[k].b, kind, perceived[k].source);
     }
 }
 } // namespace
@@ -289,8 +305,8 @@ Document xyzStructure(const QString &text) {
     return d;
 }
 bool hasMetal(const Document &d) {
-    return std::any_of(d.atoms.begin(), d.atoms.end(),
-                       [](const Atom &a) { return element(a.element).metal(); });
+    const auto &atoms = d.atoms();
+    return std::any_of(atoms.begin(), atoms.end(), [](const Atom &a) { return element(a.element).metal(); });
 }
 Document fromSmiles(const QString &smiles) {
     if (smiles.trimmed().isEmpty() || smiles.contains('\n'))
@@ -307,16 +323,16 @@ Document fromSmiles(const QString &smiles) {
     Document d = fromOB(mol);
     return refine(d);
 }
-Document refine(const Document &d, bool regenerate, const Ids &moving) {
-    if (d.atoms.isEmpty())
+Document refine(const Document &d, bool regenerate, const AtomIds &moving) {
+    if (d.isEmpty())
         fail(tr("分子が空です。"));
-    for (const auto &a : d.atoms)
+    for (const auto &a : d.atoms())
         if (a.ghost)
             fail(tr("金属・ゴースト原子を含む分子は力場整形の対象外です。金属錯体は「ツール → "
                     "xTBで構造を最適化…」で"
                     "整えられます。"));
-    for (const auto &b : d.bonds)
-        if (b.kind == "dative")
+    for (const auto &b : d.bonds())
+        if (b.kind == BondKind::Dative)
             fail(tr(
                 "配位結合を含む分子（金属錯体など）は力場整形の対象外です。「ツール → xTBで構造を最適化…」で"
                 "整えられます。"));
@@ -328,16 +344,17 @@ Document refine(const Document &d, bool regenerate, const Ids &moving) {
                 "整えられます。"));
     OpenBabel::StereoFrom3D(&mol);
     if (regenerate) {
-        for (const auto &a : d.atoms)
+        for (const auto &a : d.atoms())
             if (a.fixed)
                 fail(tr("固定原子があるため3D再生成できません。"));
         OBBuilder builder;
         if (!builder.Build(mol))
             fail(tr("3D座標の再生成に失敗しました。"));
     }
+    const QSet<AtomId> movingSet(moving.begin(), moving.end());
     OBFFConstraints constraints;
-    for (int i = 0; i < d.atoms.size(); ++i)
-        if (d.atoms[i].fixed || (!moving.isEmpty() && !moving.contains(d.atoms[i].id)))
+    for (int i = 0; i < d.atomCount(); ++i)
+        if (d.atomAt(i).fixed || (!movingSet.isEmpty() && !movingSet.contains(d.atomAt(i).id)))
             constraints.AddAtomConstraint(i + 1);
     // Use the registered force fields directly, as Open Babel's obminimize does: in Open Babel 3.2 a
     // UFF copy made by MakeNewInstance() frees its buffers twice and aborts. Refinement runs once per
@@ -360,37 +377,37 @@ Document refine(const Document &d, bool regenerate, const Ids &moving) {
     ff->ConjugateGradients(600, 1e-7);
     ff->GetCoordinates(mol);
     Document out = d;
-    for (int i = 0; i < out.atoms.size(); ++i) {
+    for (int i = 0; i < out.atomCount(); ++i) {
         auto *a = mol.GetAtom(i + 1);
         Vec p(a->GetX(), a->GetY(), a->GetZ());
         if (!p.allFinite())
             fail(tr("整形で非有限座標が発生しました。"));
-        if (!d.atoms[i].fixed && (moving.isEmpty() || moving.contains(d.atoms[i].id)))
-            out.atoms[i].position = p;
+        if (!d.atomAt(i).fixed && (movingSet.isEmpty() || movingSet.contains(d.atomAt(i).id)))
+            out.setAtomPositionAt(i, p);
     }
-    auto meta = out.data["metadata"].toObject();
+    auto meta = out.data()["metadata"].toObject();
     meta["molforma_force_field"] = used;
     meta["molforma_energy"] = ff->Energy();
     meta["accept_2d"] = true;
-    out.data["metadata"] = meta;
+    out.setDataEntry("metadata", meta);
     if (hasStereochemistryBackend()) {
         auto labeled = out;
         recordStereo(labeled);
-        for (int i = 0; i < d.atoms.size(); ++i)
-            if (!d.atoms[i].stereo.isEmpty() && labeled.atoms[i].stereo != d.atoms[i].stereo)
+        for (int i = 0; i < d.atomCount(); ++i)
+            if (!d.atomAt(i).stereo.isEmpty() && labeled.atomAt(i).stereo != d.atomAt(i).stereo)
                 fail(tr("整形結果が記録済みの立体配置と異なります。元の構造を保持しました。"));
-        for (int i = 0; i < d.bonds.size(); ++i)
-            if (!d.bonds[i].stereo.isEmpty() && labeled.bonds[i].stereo != d.bonds[i].stereo)
+        for (int i = 0; i < d.bonds().size(); ++i)
+            if (!d.bonds()[i].stereo.isEmpty() && labeled.bonds()[i].stereo != d.bonds()[i].stereo)
                 fail(tr("整形結果が記録済みのE/Z配置と異なります。元の構造を保持しました。"));
     }
     return out;
 }
 QVector<Conformer> searchConformers(const Document &d, int count) {
-    if (d.atoms.isEmpty())
+    if (d.isEmpty())
         fail(tr("分子が空です。"));
     if (count < 1 || count > 100)
         fail(tr("配座の数は1〜100で指定してください。"));
-    for (const auto &a : d.atoms) {
+    for (const auto &a : d.atoms()) {
         if (a.ghost)
             fail(tr("金属・ゴースト原子を含む分子は配座探索の対象外です。"));
         if (a.fixed)
@@ -436,8 +453,8 @@ QVector<Conformer> searchConformers(const Document &d, int count) {
     QVector<Conformer> result;
     for (const auto &f : found) {
         Document next = d;
-        for (int i = 0; i < next.atoms.size(); ++i)
-            next.atoms[i].position = f.positions[i];
+        for (int i = 0; i < next.atomCount(); ++i)
+            next.setAtomPositionAt(i, f.positions[i]);
         // Distinct: heavy atoms differ by more than 0.25 Å RMSD after superposition.
         const bool duplicate = std::any_of(result.begin(), result.end(), [&](const Conformer &c) {
             return std::abs(c.energy - f.energy) < .05 || superpose(next, c.document).heavyRmsd < .25;
@@ -452,8 +469,8 @@ QVector<Conformer> searchConformers(const Document &d, int count) {
         for (const auto &c : result) {
             auto labeled = c.document;
             recordStereo(labeled);
-            for (int i = 0; i < d.atoms.size(); ++i)
-                if (!d.atoms[i].stereo.isEmpty() && labeled.atoms[i].stereo != d.atoms[i].stereo)
+            for (int i = 0; i < d.atomCount(); ++i)
+                if (!d.atomAt(i).stereo.isEmpty() && labeled.atomAt(i).stereo != d.atomAt(i).stereo)
                     fail(tr("配座探索の結果が記録済みの立体配置と異なります。"));
         }
     return result;

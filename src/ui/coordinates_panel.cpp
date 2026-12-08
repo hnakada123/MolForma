@@ -121,7 +121,7 @@ void CoordinateDelegate::paint(QPainter *painter, const QStyleOptionViewItem &op
 CoordinateModel::CoordinateModel(QObject *parent, Edit edit, QStringList titles, QStringList tips)
     : QAbstractTableModel(parent), edit(std::move(edit)), titles(std::move(titles)), tips(std::move(tips)) {}
 void CoordinateModel::show(View next) {
-    if (next.document.atoms.size() != shown.document.atoms.size()) {
+    if (next.document.atomCount() != shown.document.atomCount()) {
         beginResetModel();
         shown = std::move(next);
         endResetModel();
@@ -135,11 +135,11 @@ void CoordinateModel::show(View next) {
 void CoordinateModel::clearIcons() {
     icons.clear();
 }
-QString CoordinateModel::id(int row) const {
-    return row >= 0 && row < shown.document.atoms.size() ? shown.document.atoms[row].id : QString();
+AtomId CoordinateModel::id(int row) const {
+    return row >= 0 && row < shown.document.atomCount() ? shown.document.atomAt(row).id : AtomId{};
 }
 int CoordinateModel::rowCount(const QModelIndex &parent) const {
-    return parent.isValid() ? 0 : int(shown.document.atoms.size());
+    return parent.isValid() ? 0 : shown.document.atomCount();
 }
 int CoordinateModel::columnCount(const QModelIndex &parent) const {
     return parent.isValid() ? 0 : ColumnCount;
@@ -160,7 +160,7 @@ QVariant CoordinateModel::headerData(int section, Qt::Orientation orientation, i
 Qt::ItemFlags CoordinateModel::flags(const QModelIndex &index) const {
     if (!index.isValid())
         return Qt::NoItemFlags;
-    const auto &atom = shown.document.atoms[index.row()];
+    const auto &atom = shown.document.atomAt(index.row());
     const int col = index.column();
     auto flags = Qt::ItemIsEnabled | Qt::ItemIsSelectable;
     if (shown.editable && textColumn(col) && !(atom.fixed && col >= XColumn && col <= ZColumn))
@@ -172,7 +172,7 @@ Qt::ItemFlags CoordinateModel::flags(const QModelIndex &index) const {
 QVariant CoordinateModel::data(const QModelIndex &index, int role) const {
     if (!index.isValid())
         return {};
-    const auto &atom = shown.document.atoms[index.row()];
+    const auto &atom = shown.document.atomAt(index.row());
     const int col = index.column();
     const bool added = shown.changes.added.contains(atom.id), moved = shown.changes.moved.contains(atom.id);
     switch (role) {
@@ -209,7 +209,7 @@ QVariant CoordinateModel::data(const QModelIndex &index, int role) const {
                : col >= XColumn && col <= ZColumn && atom.fixed ? tr("固定原子は座標を編集できません")
                                                                 : QString();
     case IdRole:
-        return atom.id;
+        return shown.document.externalId(atom.id);
     case FixedRole:
         return col == AtomColumn ? QVariant(atom.fixed) : QVariant();
     default:
@@ -309,9 +309,11 @@ CoordinatesPanel::CoordinatesPanel(EditorContext &editorServices, UiServices &ui
             ->setEnabled(editable() && !editorContext.selection().isEmpty());
     });
     structureMenu->addSeparator();
-    structureAction(
-        tr("全原子を削除"), "coordinateClear", "delete", tr("すべての原子を削除する候補を作ります。"),
-        [this] { editorContext.edit(tr("全原子を削除"), [](Document &d) { d.remove(d.ids()); }, true); });
+    structureAction(tr("全原子を削除"), "coordinateClear", "delete",
+                    tr("すべての原子を削除する候補を作ります。"), [this] {
+                        editorContext.edit(
+                            tr("全原子を削除"), [](Document &d) { d.removeAtoms(d.atomIds()); }, true);
+                    });
     structure->setMenu(structureMenu);
     tools->addWidget(structure);
     editControls << structure;
@@ -483,7 +485,7 @@ CoordinatesPanel::CoordinatesPanel(EditorContext &editorServices, UiServices &ui
         tr("PDB・残基で使う原子名です（例: CA）。")};
     model = new CoordinateModel(
         this,
-        [this](const QString &id, CoordinateColumn column, const QString &text) {
+        [this](AtomId id, CoordinateColumn column, const QString &text) {
             const auto unit = tableUnit();
             attempt([&] {
                 editorContext.edit(tr("座標表を編集"),
@@ -521,20 +523,20 @@ CoordinatesPanel::CoordinatesPanel(EditorContext &editorServices, UiServices &ui
         for (const auto &range : table->selectionModel()->selection())
             for (int row = range.top(); row <= range.bottom(); ++row)
                 marked[row] = true;
-        Ids ids;
+        AtomIds ids;
         for (int row = 0; row < model->rowCount(); ++row)
             if (marked[row])
                 ids << model->id(row);
         // Retain click order from the molecule view when adding table rows.
-        const QSet<QString> rows(ids.begin(), ids.end());
-        Ids ordered;
-        QSet<QString> kept;
-        for (const auto &id : editorContext.selection())
+        const QSet<AtomId> rows(ids.begin(), ids.end());
+        AtomIds ordered;
+        QSet<AtomId> kept;
+        for (AtomId id : editorContext.selection())
             if (rows.contains(id) && !kept.contains(id)) {
                 ordered << id;
                 kept.insert(id);
             }
-        for (const auto &id : ids)
+        for (AtomId id : ids)
             if (!kept.contains(id))
                 ordered << id;
         editorContext.setSelection(ordered);
@@ -623,7 +625,7 @@ CoordinateUnit CoordinatesPanel::tableUnit() const {
     return units->currentIndex() == 1 ? CoordinateUnit::Bohr : CoordinateUnit::Angstrom;
 }
 CoordinateUnit CoordinatesPanel::exportUnit() const {
-    return editorContext.displayDocument().data["nwchem"].toObject()["geometry_units"] == "bohr"
+    return editorContext.displayDocument().data()["nwchem"].toObject()["geometry_units"] == "bohr"
                ? CoordinateUnit::Bohr
                : CoordinateUnit::Angstrom;
 }
@@ -652,13 +654,13 @@ void CoordinatesPanel::refresh() {
     table->setColumnHidden(ChangeColumn, !candidate);
     if (!candidate)
         showAll->setChecked(true);
-    showAll->setText(tr("すべて %1").arg(d.atoms.size()));
+    showAll->setText(tr("すべて %1").arg(d.atomCount()));
     showChanged->setText(tr("変化あり %1").arg(changes.added.size() + changes.moved.size()));
     compareNote->setText(
         changes.byOrder ? tr("原子の順番で今の構造と比べています（0.001 Å未満の差は同じ位置）") : QString());
-    tablePages->setCurrentIndex(d.atoms.isEmpty() && !candidate ? 1 : 0);
+    tablePages->setCurrentIndex(d.isEmpty() && !candidate ? 1 : 0);
     selectionBar->setVisible(tablePages->currentIndex() == 0);
-    filter->setEnabled(!d.atoms.isEmpty());
+    filter->setEnabled(!d.isEmpty());
     for (auto *control : std::as_const(editControls))
         control->setEnabled(editable());
     for (auto *action : std::as_const(editActions))
@@ -669,7 +671,7 @@ void CoordinatesPanel::refresh() {
 }
 void CoordinatesPanel::refreshExport() {
     const auto &d = editorContext.displayDocument();
-    bool valid = !d.atoms.isEmpty();
+    bool valid = !d.isEmpty();
     try {
         nwchemGeometry(d, exportUnit());
     } catch (const std::exception &) {
@@ -679,8 +681,8 @@ void CoordinatesPanel::refreshExport() {
     exportActions[0]->setText(tr("NWChem座標ブロックをコピー（%1）").arg(unit));
     exportActions[1]->setText(tr("NWChem座標ブロックを書き出す…（%1）").arg(unit));
     for (int i = 0; i < exportActions.size(); ++i)
-        exportActions[i]->setEnabled((i < 2 ? valid : !d.atoms.isEmpty()) && editable());
-    exportButton->setEnabled(!d.atoms.isEmpty());
+        exportActions[i]->setEnabled((i < 2 ? valid : !d.isEmpty()) && editable());
+    exportButton->setEnabled(!d.isEmpty());
 }
 void CoordinatesPanel::applyFilter() {
     const auto needle = filter->text().trimmed();
@@ -700,15 +702,16 @@ void CoordinatesPanel::applyFilter() {
 void CoordinatesPanel::refreshCount() {
     const auto &d = editorContext.displayDocument();
     if (editorContext.hasCandidate()) {
-        count->setText(tr("候補 %n 原子（今は %1）", nullptr, int(d.atoms.size()))
-                           .arg(editorContext.document().atoms.size()));
+        count->setText(
+            tr("候補 %n 原子（今は %1）", nullptr, d.atomCount()).arg(editorContext.document().atomCount()));
         return;
     }
     int hidden = 0;
     for (int row = 0; row < model->rowCount(); ++row)
         hidden += table->isRowHidden(row);
-    const auto fixed = std::count_if(d.atoms.begin(), d.atoms.end(), [](const Atom &a) { return a.fixed; });
-    const int n = d.atoms.size();
+    const auto fixed =
+        std::count_if(d.atoms().begin(), d.atoms().end(), [](const Atom &a) { return a.fixed; });
+    const int n = d.atomCount();
     count->setText(
         hidden
             ? tr("%n 原子・選択 %1・固定 %2・表示 %3", nullptr, n)
@@ -720,7 +723,7 @@ void CoordinatesPanel::refreshCount() {
 void CoordinatesPanel::refreshSelection() {
     QScopedValueRollback guard(busy, true);
     // One selection of row ranges: selecting item by item is quadratic in the selected rows.
-    const QSet<QString> chosen(editorContext.selection().begin(), editorContext.selection().end());
+    const QSet<AtomId> chosen(editorContext.selection().begin(), editorContext.selection().end());
     const int last = ColumnCount - 1;
     QItemSelection rows;
     for (int row = 0; row < model->rowCount(); ++row) {
@@ -755,13 +758,10 @@ void CoordinatesPanel::refreshSelectionBar() {
         selectionBar->style()->unpolish(selectionBar);
         selectionBar->style()->polish(selectionBar);
     }
-    QHash<QString, int> index;
-    for (int i = 0; !editorContext.selection().isEmpty() && i < d.atoms.size(); ++i)
-        index.insert(d.atoms[i].id, i);
     // Atoms that a candidate removes are left out until it is confirmed or cancelled.
-    Ids shown;
-    for (const auto &id : editorContext.selection())
-        if (index.contains(id))
+    AtomIds shown;
+    for (AtomId id : editorContext.selection())
+        if (d.contains(id))
             shown << id;
     const bool selecting = !candidate && !shown.isEmpty();
     selectionHint->setVisible(!candidate && shown.isEmpty());
@@ -771,15 +771,15 @@ void CoordinatesPanel::refreshSelectionBar() {
         w->setVisible(candidate);
     compareNote->setVisible(candidate && !compareNote->text().isEmpty());
     if (selecting) {
-        const int n = shown.size();
+        const int n = int(shown.size());
         selectionTitle->setText(tr("%n 原子を選択", nullptr, n));
         const ChromeColors colors(palette());
         for (int i = 0; i < chips.size(); ++i) {
             chips[i]->setVisible(i < n);
             if (i >= n)
                 continue;
-            const int row = index[shown[i]];
-            const auto &atom = d.atoms[row];
+            const int row = d.indexOf(shown[i]);
+            const auto &atom = d.atomAt(row);
             auto color = toColor(element(atom.element).color);
             if (color.lightness() > 200) // Hydrogen's white would not show on the chip.
                 color = colors.muted;
@@ -848,7 +848,7 @@ void CoordinatesPanel::addAtom() {
         layout->addWidget(label);
     };
     auto *hint = new QLabel(tr("1原子を末尾（%1 番）に追加します。結合や水素の補完は「1 分子」で行えます。")
-                                .arg(editorContext.document().atoms.size() + 1));
+                                .arg(editorContext.document().atomCount() + 1));
     hint->setWordWrap(true);
     layout->addWidget(hint);
     heading(tr("元素"));
@@ -943,13 +943,13 @@ void CoordinatesPanel::addAtom() {
                 coordinateAtom("H", {xyz[0]->text(), xyz[1]->text(), xyz[2]->text()}, "", unit).position;
             int closest = -1;
             double distance = 0;
-            for (int i = 0; i < current.atoms.size(); ++i)
-                if (const double r = (current.atoms[i].position - p).norm(); closest < 0 || r < distance) {
+            for (int i = 0; i < current.atomCount(); ++i)
+                if (const double r = (current.atomAt(i).position - p).norm(); closest < 0 || r < distance) {
                     closest = i;
                     distance = r;
                 }
             if (closest >= 0) {
-                const auto &a = current.atoms[closest];
+                const auto &a = current.atomAt(closest);
                 const auto place = places.value(a.id);
                 const auto number = QString::number(closest + 1);
                 nearest->setText((place.isEmpty()
@@ -964,7 +964,7 @@ void CoordinatesPanel::addAtom() {
                 coordinateAtom(symbol->currentText(), {xyz[0]->text(), xyz[1]->text(), xyz[2]->text()},
                                mass->text(), unit, ghost->isChecked(), fixed->isChecked());
             Document next = editorContext.document();
-            next.atoms << entered;
+            next.addAtom(entered);
             auto errors = next.validate();
             if (!errors.isEmpty())
                 fail(errors.join('\n'));
@@ -1002,8 +1002,10 @@ void CoordinatesPanel::addAtom() {
         return;
     if (base != editorContext.revision() || !editable())
         fail(tr("入力中に分子が変更されました。原子を追加し直してください。"));
-    editorContext.edit(tr("座標から原子を追加"), [&](Document &d) { d.atoms << *atom; });
-    editorContext.setSelection({atom->id});
+    AtomId addedId;
+    editorContext.edit(tr("座標から原子を追加"), [&](Document &d) { addedId = d.addAtom(*atom); });
+    if (addedId.valid())
+        editorContext.setSelection({addedId});
     table->scrollTo(model->index(model->rowCount() - 1, 0));
     emit fitRequested();
 }

@@ -104,17 +104,19 @@ QStringList solventTemplates() {
     return {"skeleton:water", "skeleton:methanol", "ligand:acetonitrile", "skeleton:dmso",
             "skeleton:ammonia"};
 }
-int solvate(Document &d, const QJsonObject &t, const SolvationOptions &o) {
+int solvate(Document &d, const Template &t, const SolvationOptions &o) {
     validateTemplate(t);
     if (o.count < 1 || o.count > 1000)
         fail(tr("溶媒分子の数は1〜1000で指定してください。"));
-    if (d.atoms.isEmpty())
+    if (d.isEmpty())
         fail(tr("分子が空です。"));
     QVector<Vec> shape;
     QVector<QString> kinds;
-    for (const auto &value : t["atoms"].toArray()) {
-        shape << vectorFromJson(value.toObject()["position"]);
-        kinds << value.toObject()["element"].toString();
+    shape.reserve(t.atoms.size());
+    kinds.reserve(t.atoms.size());
+    for (const auto &a : t.atoms) {
+        shape << a.position;
+        kinds << a.element;
     }
     // The donor atom: the most electronegative heavy atom (O of water and DMSO, N of acetonitrile).
     static const QHash<QString, int> donors{{"O", 5}, {"N", 4}, {"F", 3}, {"S", 2}, {"Cl", 2}, {"C", 1}};
@@ -140,10 +142,10 @@ int solvate(Document &d, const QJsonObject &t, const SolvationOptions &o) {
     // The solute: every atom keeps its distance; the chosen ones (or all) are those the solvent gathers at.
     QVector<Site> sites;
     Grid grid;
-    const QSet<QString> around(o.around.begin(), o.around.end());
+    const QSet<AtomId> around(o.around.begin(), o.around.end());
     QVector<int> centers;
     Vec middle = Vec::Zero();
-    for (const auto &a : d.atoms) {
+    for (const auto &a : d.atoms()) {
         Site s;
         s.position = a.position;
         s.hydrogen = a.element == "H";

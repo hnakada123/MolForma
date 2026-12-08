@@ -4,7 +4,7 @@
 
 namespace mf {
 void Document::inferBonds() {
-    bonds.clear();
+    clearBonds();
     // Spatial cells keep PDB-size structures from doing an all-pairs distance search.
     // Cells by their packed coordinates (21 bits each: neighboring cells never share a key).
     QHash<quint64, QVector<int>> cells;
@@ -13,19 +13,19 @@ void Document::inferBonds() {
                quint64(quint32(z) & 0x1fffff);
     };
     // Covalent radii, looked up when a pair first needs them (an unknown element fails there).
-    QVector<double> radii(atoms.size(), -1);
+    QVector<double> radii(m_atoms.size(), -1);
     const auto radius = [&](int k) {
         if (radii[k] < 0)
-            radii[k] = element(atoms[k].element).radius;
+            radii[k] = element(m_atoms[k].element).radius;
         return radii[k];
     };
     // Real atoms have at most about a dozen neighbors (16 C around U in uranocene); atoms packed
     // closer than any molecule would otherwise give every pair a bond.
     constexpr int maximumBonds = 16;
-    QVector<int> degree(atoms.size(), 0);
+    QVector<int> degree(m_atoms.size(), 0);
     double width = 6.0;
-    for (int i = 0; i < atoms.size(); ++i) {
-        const auto &a = atoms[i];
+    for (int i = 0; i < m_atoms.size(); ++i) {
+        const auto &a = m_atoms[i];
         // Clamped so that the conversion to int stays defined for coordinates far out of range.
         Vec p = (a.position / width).array().floor().cwiseMax(-1e6).cwiseMin(1e6);
         for (int x = -1; x <= 1; ++x)
@@ -35,11 +35,11 @@ void Document::inferBonds() {
                     if (cell == cells.cend())
                         continue;
                     for (int j : *cell) {
-                        const auto &b = atoms[j];
+                        const auto &b = m_atoms[j];
                         double dist = (a.position - b.position).norm();
                         if (!a.ghost && !b.ghost && bondDistance(dist, radius(i), radius(j)) &&
                             degree[i] < maximumBonds && degree[j] < maximumBonds) {
-                            bonds.append({b.id, a.id, "single", {}, "distance"});
+                            appendBondUnchecked(Bond{b.id, a.id, BondKind::Single, {}, BondSource::Distance});
                             ++degree[i];
                             ++degree[j];
                         }

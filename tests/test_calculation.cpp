@@ -64,9 +64,9 @@ class CalculationTest : public QObject {
     }
     void sharedSettingRulesAndInvalidToggleRecovery() {
         auto d = water();
-        d.envelope["future_envelope"] = QJsonObject{{"keep", 42}};
+        d.setEnvelopeEntry("future_envelope", QJsonObject{{"keep", 42}});
         set(d, "future_setting", QJsonObject{{"keep", true}});
-        const auto envelope = d.envelope;
+        const auto envelope = d.envelope();
         setNwchemSetting(d, "scf_maxiter", 10001);
         const auto check = validateNwchem(d);
         QVERIFY(std::any_of(check.diagnostics.begin(), check.diagnostics.end(), [](const auto &item) {
@@ -88,7 +88,7 @@ class CalculationTest : public QObject {
         auto *iterations = w.findChild<QSpinBox *>("nwchem_scf_maxiter");
         QVERIFY(iterations);
         QCOMPARE(iterations->maximum(), 10000);
-        QCOMPARE(w.document().envelope, envelope);
+        QCOMPARE(w.document().envelope(), envelope);
         QCOMPARE(nwchemSettings(w.document())["future_setting"], stored["future_setting"]);
         w.history()->undo();
         QVERIFY(toggle->isEnabled() && toggle->isChecked());
@@ -111,15 +111,15 @@ class CalculationTest : public QObject {
         button(w, "calculationNebEndCurrent")->click();
         QCOMPARE(nwchemSettings(w.document())["task"].toString(), QString("neb"));
         QVERIFY(errorContains(w.document(), "終点が始点"));
-        w.edit("move", [](Document &d) { d.atoms[2].position = Vec(0.8, 0, 1.85); });
+        w.edit("move", [](Document &d) { d.setAtomPosition(d.atomAt(2).id, Vec(0.8, 0, 1.85)); });
         QVERIFY(validateNwchem(w.document()).errors.isEmpty());
         QVERIFY(state->text().contains("設定済み"));
         // Swapping shows the end in "1 分子"; swapping again and undo come back.
         button(w, "calculationNebSwap")->click();
-        QVERIFY((w.document().atoms[2].position - Vec(-0.9, 0, -0.7)).norm() < 1e-12);
-        QVERIFY((nwchemNebEnd(w.document()).document->atoms[2].position - Vec(0.8, 0, 1.85)).norm() < 1e-12);
+        QVERIFY((w.document().atomAt(2).position - Vec(-0.9, 0, -0.7)).norm() < 1e-12);
+        QVERIFY((nwchemNebEnd(w.document()).document->atomAt(2).position - Vec(0.8, 0, 1.85)).norm() < 1e-12);
         w.history()->undo();
-        QVERIFY((w.document().atoms[2].position - Vec(0.8, 0, 1.85)).norm() < 1e-12);
+        QVERIFY((w.document().atomAt(2).position - Vec(0.8, 0, 1.85)).norm() < 1e-12);
         // From a file: the last frame of a multi-frame XYZ, fitted onto the molecule.
         QTemporaryDir dir;
         const auto file = dir.filePath("path.xyz");
@@ -128,8 +128,8 @@ class CalculationTest : public QObject {
         panel->setNebEndFromFile(file);
         const auto end = nwchemNebEnd(w.document()).document;
         QVERIFY(end);
-        QVERIFY((end->atoms[1].position - end->atoms[0].position).norm() - 1.156 < 1e-9);
-        QVERIFY(end->atoms[2].position.norm() < 2); // Not the first frame.
+        QVERIFY((end->atomAt(1).position - end->atomAt(0).position).norm() - 1.156 < 1e-9);
+        QVERIFY(end->atomAt(2).position.norm() < 2); // Not the first frame.
         auto other = dir.filePath("water.xyz");
         writeFile(other, "3\nwater\nO 0 0 0\nH 0.758 0 0.504\nH -0.758 0 0.504\n");
         QVERIFY_THROWS_EXCEPTION(std::exception, panel->setNebEndFromFile(other));
@@ -168,8 +168,8 @@ class CalculationTest : public QObject {
             });
             w.loadPath(dir.filePath(name));
             QVERIFY2(shown.contains("取り込まなかった項目"), name);
-            QCOMPARE(w.document().atoms.size(), 1);
-            QCOMPARE(w.document().atoms[0].element, QString("Ne"));
+            QCOMPARE(w.document().atomCount(), 1);
+            QCOMPARE(w.document().atomAt(0).element, QString("Ne"));
         }
     }
     void panelNebLogLoading() {
@@ -208,7 +208,7 @@ class CalculationTest : public QObject {
         QCOMPARE(failed.count(), 1);
         const auto endpoint = nwchemNebEnd(w.document()).document;
         QVERIFY(endpoint);
-        QVERIFY(std::abs((endpoint->atoms[1].position - endpoint->atoms[0].position).norm() -
+        QVERIFY(std::abs((endpoint->atomAt(1).position - endpoint->atomAt(0).position).norm() -
                          std::sqrt(1.2 * 1.2 + 0.6 * 0.6)) < 1e-9);
         QVERIFY(!panel->loadingNebEnd());
         w.history()->undo();
@@ -221,13 +221,14 @@ class CalculationTest : public QObject {
     void panelConstraintsScanAndExtraInput() {
         MainWindow w;
         w.loadDocument(water());
-        const auto ids = w.document().ids();
+        const auto ids = w.document().atomIds();
+        const auto ext = w.document().externalIds(ids);
         choose(w, "task", "optimize");
         w.setSelection({ids[1], ids[0], ids[2]});
         button(w, "calculationAddConstraint")->click();
         auto constraints = nwchemSettings(w.document())["constraints"].toArray();
         QCOMPARE(constraints.size(), 1);
-        QCOMPARE(idsFromJson(constraints[0].toObject()["atoms"]), (Ids{ids[1], ids[0], ids[2]}));
+        QCOMPARE(idsFromJson(constraints[0].toObject()["atoms"]), (QStringList{ext[1], ext[0], ext[2]}));
         auto *table = w.findChild<QTableWidget *>("nwchem_constraints");
         QCOMPARE(table->item(0, 0)->text(), QString("角度 2–1–3"));
         table->item(0, 1)->setText("110");
@@ -237,7 +238,7 @@ class CalculationTest : public QObject {
         button(w, "calculationScanAtoms")->click();
         const auto s = nwchemSettings(w.document());
         QCOMPARE(s["task"].toString(), QString("scan"));
-        QCOMPARE(idsFromJson(s["scan_atoms"]), (Ids{ids[0], ids[1]}));
+        QCOMPARE(idsFromJson(s["scan_atoms"]), (QStringList{ext[0], ext[1]}));
         QVERIFY(std::abs(s["scan_start"].toDouble() - 0.9103) < 1e-3);
         QVERIFY(std::abs(s["scan_end"].toDouble() - s["scan_start"].toDouble() - 0.5) < 1e-9);
         QCOMPARE(w.findChild<QLabel *>("calculationScanCoordinate")->text(), QString("距離 1–2"));
@@ -256,7 +257,8 @@ class CalculationTest : public QObject {
         MainWindow w;
         w.loadDocument(Document::fromXyz("6\ndimer\nO 0 0 0\nH 0.758 0 0.504\nH -0.758 0 0.504\n"
                                          "O 0 0 3\nH 0.758 0 3.504\nH -0.758 0 3.504\n"));
-        const auto ids = w.document().ids();
+        const auto ids = w.document().atomIds();
+        const auto ext = w.document().externalIds(ids);
         // An added internal coordinate: "固定" off.
         choose(w, "task", "optimize");
         w.setSelection({ids[1], ids[0], ids[2]});
@@ -275,7 +277,7 @@ class CalculationTest : public QObject {
         button(w, "calculationAddFragmentRest")->click();
         auto fragments = nwchemSettings(w.document())["fragment_guess"].toArray();
         QCOMPARE(fragments.size(), 2);
-        QCOMPARE(idsFromJson(fragments[1].toObject()["atoms"]), ids.mid(3));
+        QCOMPARE(idsFromJson(fragments[1].toObject()["atoms"]), ext.mid(3));
         auto *fragmentTable = w.findChild<QTableWidget *>("nwchem_fragment_guess");
         QCOMPARE(fragmentTable->item(0, 0)->text(), QString("H2O（3 原子）"));
         fragmentTable->item(1, 2)->setText("3");
@@ -289,7 +291,8 @@ class CalculationTest : public QObject {
         button(w, "calculationScanAtoms")->click();
         w.setSelection({ids[2], ids[0], ids[1]});
         button(w, "calculationScanAtoms2")->click();
-        QCOMPARE(idsFromJson(nwchemSettings(w.document())["scan2_atoms"]), (Ids{ids[2], ids[0], ids[1]}));
+        QCOMPARE(idsFromJson(nwchemSettings(w.document())["scan2_atoms"]),
+                 (QStringList{ext[2], ext[0], ext[1]}));
         QCOMPARE(w.findChild<QLabel *>("calculationScanCoordinate2")->text(), QString("角度 3–1–2"));
         button(w, "calculationScanClear2")->click();
         QVERIFY(nwchemSettings(w.document())["scan2_atoms"].toArray().isEmpty());
@@ -330,7 +333,7 @@ class CalculationTest : public QObject {
         for (int i = 0; i < list->count(); ++i)
             if (list->item(i)->text().contains("多重度"))
                 emit list->itemDoubleClicked(list->item(i));
-        QCOMPARE(w.document().multiplicity, 2);
+        QCOMPARE(w.document().multiplicity(), 2);
         // Searching a detailed option shows it in the details of its section.
         auto *search = w.findChild<QLineEdit *>("calculationSearch");
         search->setText("DIIS部分空間");
@@ -448,13 +451,13 @@ class CalculationTest : public QObject {
         auto *tabs = w.findChild<QTabWidget *>("workspaceTabs");
         tabs->setCurrentIndex(1);
         w.edit("names", [](Document &next) {
-            auto s = next.data["nwchem"].toObject();
+            auto s = next.data()["nwchem"].toObject();
             s["start"] = "kept";
             s["geometry_units"] = "bohr";
             s["method"] = "dft";
-            next.data["nwchem"] = s;
-            next.charge = 1;
-            next.multiplicity = 2;
+            next.setDataEntry("nwchem", s);
+            next.setCharge(1);
+            next.setMultiplicity(2);
         });
         button(w, "calculationResetAll")->click();
         const auto reset = nwchemSettings(w.document());
@@ -462,7 +465,7 @@ class CalculationTest : public QObject {
         QCOMPARE(reset["basis"].toString(), QString("sto-3g"));
         QCOMPARE(reset["start"].toString(), QString("kept"));
         QCOMPARE(reset["geometry_units"].toString(), QString("bohr"));
-        QCOMPARE(w.document().charge, 1);
+        QCOMPARE(w.document().charge(), 1);
         QCOMPARE(w.history()->undoText(), QString("計算条件をすべて既定に戻す"));
         w.history()->undo();
         QCOMPARE(nwchemSettings(w.document())["basis"].toString(), QString("6-31g*"));
@@ -551,7 +554,7 @@ class CalculationTest : public QObject {
         auto *charge = w.findChild<QSpinBox *>("nwchem_charge");
         auto *mult = w.findChild<QSpinBox *>("nwchem_multiplicity");
         charge->setValue(1);
-        QCOMPARE(w.document().charge, 1);
+        QCOMPARE(w.document().charge(), 1);
         QVERIFY(status->text().contains("生成できません"));
         QVERIFY(!button(w, "inputPreviewCopy")->isEnabled());
         mult->setValue(2);
@@ -588,7 +591,13 @@ class CalculationTest : public QObject {
         QCOMPARE(nwchemSettings(w.document())["geometry_units"].toString(), "bohr");
         w.history()->undo();
         QCOMPARE(w.document().toJson(), d.toJson());
-        w.edit("候補", [](Document &next) { next.atoms[1].position.x() += 0.1; }, true);
+        w.edit(
+            "候補",
+            [](Document &next) {
+                const auto &a = next.atomAt(1);
+                next.setAtomPosition(a.id, a.position + Vec(0.1, 0, 0));
+            },
+            true);
         QVERIFY(!combo(w, "method")->isEnabled());
         QVERIFY(!button(w, "inputPreviewCopy")->isEnabled());
         QVERIFY(!button(w, "calculationPresets")->isEnabled());
@@ -599,8 +608,8 @@ class CalculationTest : public QObject {
         QVERIFY(button(w, "inputPreviewCopy")->isEnabled());
         QCOMPARE(w.document().toJson(), d.toJson());
         w.edit("別タブの電荷変更", [](Document &next) {
-            next.charge = 1;
-            next.multiplicity = 2;
+            next.setCharge(1);
+            next.setMultiplicity(2);
         });
         QCOMPARE(w.findChild<QSpinBox *>("nwchem_charge")->value(), 1);
         QCOMPARE(w.findChild<QSpinBox *>("nwchem_multiplicity")->value(), 2);
@@ -722,21 +731,21 @@ class CalculationTest : public QObject {
         set(cosmo, "solvent", "cosmo");
         emitInput("cosmo", cosmo);
         auto open = Document::fromXyz("1\nhydrogen atom\nH 0 0 0\n");
-        open.multiplicity = 2;
+        open.setMultiplicity(2);
         emitInput("rohf", open);
         set(open, "method", "dft");
         emitInput("odft", open);
         auto ecp = Document::fromXyz("1\nrubidium ion\nRb 0 0 0\n");
-        ecp.charge = 1;
+        ecp.setCharge(1);
         set(ecp, "basis", "def2-svp");
         emitInput("ecp", ecp);
         set(ecp, "method", "mp2");
         set(ecp, "freeze_core", true);
         emitInput("ecp_mp2", ecp);
         auto ghost = water();
-        ghost.atoms[0].fixed = true;
-        ghost.atoms[1].isotope = 2;
-        ghost.atoms << coordinateAtom("@C", {"0", "0", "3"}, "", CoordinateUnit::Angstrom);
+        ghost.updateAtomAt(0, [](Atom &a) { a.fixed = true; });
+        ghost.updateAtomAt(1, [](Atom &a) { a.isotope = 2; });
+        ghost.addAtom(coordinateAtom("@C", {"0", "0", "3"}, "", CoordinateUnit::Angstrom));
         emitInput("ghost", ghost);
         set(ghost, "geometry_units", "bohr");
         emitInput("ghost_bohr", ghost);

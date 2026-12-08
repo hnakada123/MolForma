@@ -397,11 +397,11 @@ QJsonObject resultsJson(const ResultData &r, const QJsonObject &args, QJsonObjec
                 row["a"] = a;
                 row["b"] = b;
                 row["value"] = pair["value"];
-                if (molecule && a >= 1 && b >= 1 && std::max(a, b) <= molecule->atoms.size()) {
+                if (molecule && a >= 1 && b >= 1 && std::max(a, b) <= molecule->atomCount()) {
                     row["elements"] =
-                        QJsonArray{molecule->atoms[a - 1].element, molecule->atoms[b - 1].element};
+                        QJsonArray{molecule->atomAt(a - 1).element, molecule->atomAt(b - 1).element};
                     row["distance"] =
-                        (molecule->atoms[a - 1].position - molecule->atoms[b - 1].position).norm();
+                        (molecule->atomAt(a - 1).position - molecule->atomAt(b - 1).position).norm();
                 }
             }
             if (section == "steps") {

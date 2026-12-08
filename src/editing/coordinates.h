@@ -9,7 +9,7 @@ namespace mf {
 enum class CoordinateColumn { Element, X, Y, Z, Mass, Ghost, Fixed, Charge, Radical, Name };
 QString coordinateText(const Atom &atom, CoordinateColumn column, CoordinateUnit unit);
 // Change only the requested cell; callers edit a document copy and validate before committing.
-void setCoordinateCell(Document &document, const QString &id, CoordinateColumn column, const QString &text,
+void setCoordinateCell(Document &document, AtomId id, CoordinateColumn column, const QString &text,
                        CoordinateUnit unit);
 Atom coordinateAtom(const QString &symbol, const QStringList &xyz, const QString &mass, CoordinateUnit unit,
                     bool ghost = false, bool fixed = false);
@@ -20,8 +20,8 @@ void replaceCoordinateStructure(Document &document, const Document &structure);
 // structure again, or with atoms appended, shows only what changed; atoms matched by order count
 // as unchanged within 0.001 Å, the precision of PDB files.
 struct AtomChanges {
-    QSet<QString> added, moved; // Atom IDs in the changed document.
-    QVector<Atom> removed;      // Atoms of the original that the changed document no longer has.
+    QSet<AtomId> added, moved; // Atom IDs in the changed document.
+    QVector<Atom> removed;     // Atoms of the original that the changed document no longer has.
     bool byOrder = false;
 };
 AtomChanges atomChanges(const Document &before, const Document &after);

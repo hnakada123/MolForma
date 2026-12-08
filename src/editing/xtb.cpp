@@ -40,10 +40,10 @@ QString xtbExecutable(const QString &setting) {
 namespace {
 // The atoms xtb keeps in place: the fixed ones, and all but the moving ones when those are given.
 QVector<bool> fixedAtoms(const Document &d, const XtbOptions &options) {
-    const QSet<QString> moving(options.moving.begin(), options.moving.end());
-    QVector<bool> fixed(d.atoms.size());
-    for (int i = 0; i < d.atoms.size(); ++i)
-        fixed[i] = d.atoms[i].fixed || (!moving.isEmpty() && !moving.contains(d.atoms[i].id));
+    const QSet<AtomId> moving(options.moving.begin(), options.moving.end());
+    QVector<bool> fixed(d.atomCount());
+    for (int i = 0; i < d.atomCount(); ++i)
+        fixed[i] = d.atomAt(i).fixed || (!moving.isEmpty() && !moving.contains(d.atomAt(i).id));
     return fixed;
 }
 // "1-3,7,9-12" for 1-based atom numbers.
@@ -60,13 +60,13 @@ QString ranges(const QVector<int> &numbers) {
 }
 } // namespace
 QStringList prepareXtb(const Document &d, const XtbOptions &options, const QString &folder) {
-    if (d.atoms.isEmpty())
+    if (d.isEmpty())
         fail(tr("分子が空です。"));
     if (!xtbMethods().contains(options.method) || !xtbLevels().contains(options.level) ||
         (!options.solvent.isEmpty() && !xtbSolvents().contains(options.solvent)))
         fail(tr("xTBの条件が不正です。"));
-    QString xyz = QString::number(d.atoms.size()) + "\nMolForma\n";
-    for (const auto &a : d.atoms) {
+    QString xyz = QString::number(d.atomCount()) + "\nMolForma\n";
+    for (const auto &a : d.atoms()) {
         if (a.ghost)
             fail(tr("ゴースト原子を含む構造はxTBで最適化できません。"));
         if (element(a.element).number > 86)
@@ -77,14 +77,14 @@ QStringList prepareXtb(const Document &d, const XtbOptions &options, const QStri
                    .arg(a.position.y(), 0, 'f', 10)
                    .arg(a.position.z(), 0, 'f', 10);
     }
-    for (const auto &id : options.moving)
+    for (AtomId id : options.moving)
         d.atom(id); // Fails for an atom the document does not have.
     const auto fixed = fixedAtoms(d, options);
     QVector<int> numbers;
     for (int i = 0; i < fixed.size(); ++i)
         if (fixed[i])
             numbers << i + 1;
-    if (numbers.size() == d.atoms.size())
+    if (numbers.size() == d.atomCount())
         fail(tr("動かせる原子がありません（すべて固定、または選択した原子がすべて固定）。"));
     const QDir dir(folder);
     writeFile(dir.filePath("input.xyz"), xyz.toUtf8());
@@ -93,7 +93,7 @@ QStringList prepareXtb(const Document &d, const XtbOptions &options, const QStri
         arguments << "--gfnff";
     else
         arguments << "--gfn" << (options.method == "gfn1" ? "1" : "2");
-    arguments << "--chrg" << QString::number(d.charge) << "--uhf" << QString::number(d.multiplicity - 1);
+    arguments << "--chrg" << QString::number(d.charge()) << "--uhf" << QString::number(d.multiplicity() - 1);
     if (!options.solvent.isEmpty())
         arguments << "--alpb" << options.solvent;
     if (!numbers.isEmpty()) {
@@ -121,43 +121,43 @@ XtbResult readXtb(const Document &d, const XtbOptions &options, const QString &f
                  .arg(errors.isEmpty() ? log.trimmed().right(800) : errors.mid(0, 8).join('\n')));
     }
     const auto lines = QString::fromUtf8(readFile(structure)).split('\n');
-    if (lines.size() < d.atoms.size() + 2 || lines[0].trimmed().toInt() != d.atoms.size())
+    if (lines.size() < d.atomCount() + 2 || lines[0].trimmed().toInt() != d.atomCount())
         fail(tr("xTBの結果（xtbopt.xyz）の原子数が分子と一致しません。"));
     static const QRegularExpression energy(R"(energy:\s*(-?[0-9.]+(?:[eE][-+]?\d+)?))");
     if (const auto m = energy.match(lines[1]); m.hasMatch())
         result.energy = m.captured(1).toDouble();
     Document moved = d;
-    for (int i = 0; i < d.atoms.size(); ++i) {
+    for (int i = 0; i < d.atomCount(); ++i) {
         const auto row = lines[i + 2].split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
         bool x = false, y = false, z = false;
         const Vec p(row.value(1).toDouble(&x), row.value(2).toDouble(&y), row.value(3).toDouble(&z));
         if (row.size() < 4 || !x || !y || !z || !p.allFinite() ||
-            row[0].compare(d.atoms[i].element, Qt::CaseInsensitive) != 0)
+            row[0].compare(d.atomAt(i).element, Qt::CaseInsensitive) != 0)
             fail(tr("xTBの結果（xtbopt.xyz）の%1行目を読めません。").arg(i + 3));
-        moved.atoms[i].position = p;
+        moved.setAtomPositionAt(i, p);
     }
     const auto fixed = fixedAtoms(d, options);
-    if (!fixed.contains(true) && d.atoms.size() >= 2) {
+    if (!fixed.contains(true) && d.atomCount() >= 2) {
         // Free molecules: fitted back, so that only the shape changes.
         const auto fit = superpose(moved, d);
-        for (auto &a : moved.atoms)
-            a.position = fit.rotation * a.position + fit.shift;
+        for (int i = 0; i < moved.atomCount(); ++i)
+            moved.setAtomPositionAt(i, fit.rotation * moved.atomAt(i).position + fit.shift);
     }
     double squares = 0;
-    for (int i = 0; i < d.atoms.size(); ++i) {
-        const double distance = (moved.atoms[i].position - d.atoms[i].position).norm();
+    for (int i = 0; i < d.atomCount(); ++i) {
+        const double distance = (moved.atomAt(i).position - d.atomAt(i).position).norm();
         if (fixed[i]) {
             if (distance > 1e-3)
                 fail(tr("固定した原子%1がxTBの結果で %2 Å 動いています。")
                          .arg(i + 1)
                          .arg(distance, 0, 'f', 4));
-            moved.atoms[i].position = d.atoms[i].position;
+            moved.setAtomPositionAt(i, d.atomAt(i).position);
             continue;
         }
         squares += distance * distance;
         result.largest = std::max(result.largest, distance);
     }
-    result.rmsd = std::sqrt(squares / d.atoms.size());
+    result.rmsd = std::sqrt(squares / d.atomCount());
     result.document = moved;
     return result;
 }

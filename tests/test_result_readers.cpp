@@ -76,7 +76,7 @@ class ResultReadersTest : public QObject, ResultFiles {
             steps << QJsonArray{s.step, s.energy, s.deltaE, s.gmax, s.grms, s.xrms, s.xmax, s.seconds};
         for (const auto &f : r.frames) {
             QJsonArray atoms;
-            for (const auto &a : f.molecule.atoms)
+            for (const auto &a : f.molecule.atoms())
                 atoms << QJsonArray{a.element, a.position.x(), a.position.y(), a.position.z()};
             frames << QJsonObject{{"label", f.label}, {"atoms", atoms}};
         }
@@ -106,7 +106,7 @@ class ResultReadersTest : public QObject, ResultFiles {
                 {"steps", steps},
                 {"frames", frames},
                 {"orbitals", orbitals},
-                {"vibration_atoms", r.vibrationGeometry.atoms.size()},
+                {"vibration_atoms", r.vibrationGeometry.atomCount()},
                 {"modes", modes},
                 {"excitations", excitations},
                 {"progress", progressDigest(progress)},
@@ -129,10 +129,10 @@ class ResultReadersTest : public QObject, ResultFiles {
     QByteArray transferred(ResultData r) {
         const auto canonical = [](Document &d) {
             QHash<QString, QString> renamed;
-            for (int i = 0; i < d.atoms.size(); ++i)
-                renamed[d.atoms[i].id] = QString("a%1").arg(i);
-            d.renameIds(renamed);
-            d.data["id"] = "x";
+            for (int i = 0; i < d.atomCount(); ++i)
+                renamed[d.externalId(d.atomAt(i).id)] = QString("a%1").arg(i);
+            d.renameExternalIds(renamed);
+            d.setDataEntry("id", "x");
         };
         for (auto &f : r.frames)
             canonical(f.molecule);
@@ -216,10 +216,13 @@ class ResultReadersTest : public QObject, ResultFiles {
         QVERIFY(std::abs(ref["1H"].toDouble() - 32.055) < 1e-10);
         QVERIFY(std::abs(ref["13C"].toDouble() - 180.15) < 1e-10);
         auto invalid = r;
-        invalid.frames.last().molecule.atoms[1].element = "C";
+        auto &mol = invalid.frames.last().molecule;
+        mol.updateAtomAt(1, [](Atom &a) { a.element = "C"; });
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, tmsShieldingReference(invalid));
         invalid = r;
-        invalid.frames.last().molecule.bonds.removeLast();
+        auto &mol2 = invalid.frames.last().molecule;
+        const auto lastBond = mol2.bonds().back();
+        mol2.removeBond(lastBond.a, lastBond.b);
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, tmsShieldingReference(invalid));
         invalid = r;
         auto rows = r.properties["shielding"].toArray();
@@ -400,9 +403,9 @@ class ResultReadersTest : public QObject, ResultFiles {
             length = p["distance"].toDouble();
             const auto &frame = r.frames[p["frame"].toInt()];
             QCOMPARE(frame.label, QString("NEB 像 %1").arg(k + 1));
-            QCOMPARE(frame.molecule.atoms.size(), 3);
+            QCOMPARE(frame.molecule.atomCount(), 3);
         }
-        QVERIFY((r.frames[points[4].toObject()["frame"].toInt()].molecule.atoms[2].position -
+        QVERIFY((r.frames[points[4].toObject()["frame"].toInt()].molecule.atomAt(2).position -
                  Vec(0.8, 0, 1.849999))
                     .norm() < 1e-9);
         QCOMPARE(resultOutcome(r), QString("normal"));
@@ -426,10 +429,10 @@ class ResultReadersTest : public QObject, ResultFiles {
         const auto nebResult = readResult(neb->filePath("output.out"));
         auto start = nebResult.frames.first().molecule;
         const auto highest = chainedDocument(start, neb->path(), "highest");
-        QCOMPARE(highest.ids(), start.ids());
-        QVERIFY((highest.atoms[2].position - Vec(-0.050003, 0, 0.575004)).norm() < 1e-9);
+        QCOMPARE(highest.atomIds(), start.atomIds());
+        QVERIFY((highest.atomAt(2).position - Vec(-0.050003, 0, 0.575004)).norm() < 1e-9);
         QVERIFY(
-            (chainedDocument(start, neb->path(), "final").atoms[2].position - Vec(0.8, 0, 1.849999)).norm() <
+            (chainedDocument(start, neb->path(), "final").atomAt(2).position - Vec(0.8, 0, 1.849999)).norm() <
             1e-9);
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, chainedDocument(start, neb->path(), "irc_forward"));
         const auto irc = job("nh3_irc.out");
@@ -442,19 +445,19 @@ class ResultReadersTest : public QObject, ResultFiles {
         }
         QVERIFY(forward >= 0 && backward >= 0);
         start = ircResult.frames.first().molecule;
-        QVERIFY((chainedDocument(start, irc->path(), "irc_forward").atoms[0].position -
-                 ircResult.frames[forward].molecule.atoms[0].position)
+        QVERIFY((chainedDocument(start, irc->path(), "irc_forward").atomAt(0).position -
+                 ircResult.frames[forward].molecule.atomAt(0).position)
                     .norm() < 1e-12);
-        QVERIFY((chainedDocument(start, irc->path(), "irc_backward").atoms[1].position -
-                 ircResult.frames[backward].molecule.atoms[1].position)
+        QVERIFY((chainedDocument(start, irc->path(), "irc_backward").atomAt(1).position -
+                 ircResult.frames[backward].molecule.atomAt(1).position)
                     .norm() < 1e-12);
         // The transition state is the highest point of an IRC.
         const int ts = ircResult.properties["irc"].toObject()["ts_frame"].toInt();
-        QVERIFY((chainedDocument(start, irc->path(), "highest").atoms[1].position -
-                 ircResult.frames[ts].molecule.atoms[1].position)
+        QVERIFY((chainedDocument(start, irc->path(), "highest").atomAt(1).position -
+                 ircResult.frames[ts].molecule.atomAt(1).position)
                     .norm() < 1e-12);
         auto other = start;
-        other.atoms[0].element = "P";
+        other.updateAtomAt(0, [](Atom &a) { a.element = "P"; });
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, chainedDocument(other, irc->path(), "final"));
         QTemporaryDir empty;
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, chainedDocument(start, empty.path(), "final"));
@@ -612,8 +615,8 @@ class ResultReadersTest : public QObject, ResultFiles {
                       " Optimization converged\n Total times  cpu: 1.0s wall: 1.0s\n";
         auto r = readResult(save("normal.out", source));
         QCOMPARE(r.frames.size(), 1);
-        QCOMPARE(r.frames[0].molecule.atoms.size(), 3);
-        QCOMPARE(r.frames[0].molecule.bonds.size(), 2);
+        QCOMPARE(r.frames[0].molecule.atomCount(), 3);
+        QCOMPARE(r.frames[0].molecule.bonds().size(), 2);
         QCOMPARE(r.energies.size(), 3);
         QVERIFY(std::abs(r.energies[0].hartree + 74.945628203255) < 1e-12);
         QCOMPARE(r.energies[2].method, "CCSD(T)");
@@ -644,7 +647,7 @@ class ResultReadersTest : public QObject, ResultFiles {
         auto au = geometry();
         au.replace("in angstroms", "in a.u.");
         r = readResult(save("bohr.log", "NWChem\n" + au));
-        QVERIFY(std::abs(r.frames[0].molecule.atoms[1].position.x() - .758 * BohrToAngstrom) < 1e-12);
+        QVERIFY(std::abs(r.frames[0].molecule.atomAt(1).position.x() - .758 * BohrToAngstrom) < 1e-12);
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, readResult(save("not.log", "hello")));
     }
     void projectedModes() {
@@ -659,8 +662,8 @@ class ResultReadersTest : public QObject, ResultFiles {
         QCOMPARE(r.modes.size(), 2);
         QCOMPARE(r.modes[1].intensity, 8.5);
         const auto moved = resultModeGeometry(r, 0, std::numbers::pi / 2, .3);
-        QVERIFY(std::abs(moved.atoms[0].position.x() - .3) < 1e-12);
-        QCOMPARE(r.vibrationGeometry.atoms[0].position.x(), 0.0);
+        QVERIFY(std::abs(moved.atomAt(0).position.x() - .3) < 1e-12);
+        QCOMPARE(r.vibrationGeometry.atomAt(0).position.x(), 0.0);
         // NWChem prints six modes per table: a longer line is skipped before anything is allocated.
         auto wide = "NWChem\n" + geometry() + " (Projected Frequencies expressed in cm-1)\n\n P.Frequency";
         for (int i = 0; i < 20000; ++i)
@@ -697,7 +700,7 @@ class ResultReadersTest : public QObject, ResultFiles {
         QCOMPARE(r.orbitals[1].number, 1); // Counted within each spin.
         QCOMPARE(r.modes.size(), 2);
         QCOMPARE(r.modes[1].intensity, 20.0);
-        QVERIFY(std::abs(r.frames[0].molecule.atoms[1].position.z() - 1.4 * BohrToAngstrom) < 1e-12);
+        QVERIFY(std::abs(r.frames[0].molecule.atomAt(1).position.z() - 1.4 * BohrToAngstrom) < 1e-12);
         auto bad = moldenText();
         bad.replace("[Atoms] AU", "[Atoms] unknown");
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, readResult(save("bad.molden", bad)));
@@ -711,7 +714,7 @@ class ResultReadersTest : public QObject, ResultFiles {
     void affineCubeAndDatasets() {
         const auto path = save("affine.cube", cubeText());
         auto r = readResult(path, .25);
-        QCOMPARE(r.frames[0].molecule.atoms[0].element, "C");
+        QCOMPARE(r.frames[0].molecule.atomAt(0).element, "C");
         QVERIFY(!r.surface.isEmpty());
         Mat axes;
         axes << 1, .2, 0, 0, 1, .3, 0, 0, 1;
@@ -746,17 +749,17 @@ class ResultReadersTest : public QObject, ResultFiles {
             auto cube = cubeText();
             cube.replace("6 4 1 2 3", QString("%1 %1 1 2 3").arg(z));
             const auto c = readResult(save("heavy.cube", cube), .25);
-            QCOMPARE(c.frames[0].molecule.atoms[0].element, QString(symbol));
+            QCOMPARE(c.frames[0].molecule.atomAt(0).element, QString(symbol));
             const auto molden = QString("[Molden Format]\n[Atoms] Angs\n%1 1 %2 0 0 0\n").arg(symbol).arg(z);
             const auto m = readResult(save("heavy.molden", molden));
-            QCOMPARE(m.frames[0].molecule.atoms[0].element, QString(symbol));
+            QCOMPARE(m.frames[0].molecule.atomAt(0).element, QString(symbol));
             const auto log = QString("NWChem\n Output coordinates in angstroms\n\n"
                                      " No. Tag Charge X Y Z\n ---- ---- ------ ----- ----- -----\n"
                                      " 1 %1 %2.0 0.0 0.0 0.0\n\n")
                                  .arg(symbol)
                                  .arg(z);
             const auto l = readResult(save("heavy.out", log));
-            QCOMPARE(l.frames[0].molecule.atoms[0].element, QString(symbol));
+            QCOMPARE(l.frames[0].molecule.atomAt(0).element, QString(symbol));
         }
         auto invalid = cubeText();
         invalid.replace("6 4 1 2 3", "119 119 1 2 3");
@@ -1118,7 +1121,7 @@ class ResultReadersTest : public QObject, ResultFiles {
         QVERIFY(dipole->au == Vec(0, 0, -0.672449));
         QCOMPARE(dipole->debye, optimized.properties["dipole"].toObject()["debye"].toDouble());
         QVERIFY(std::abs(dipole->debye - 1.709195) < 1e-6);
-        QCOMPARE(Document::fromXyz(dipole->geometry).atoms.size(), 3);
+        QCOMPARE(Document::fromXyz(dipole->geometry).atomCount(), 3);
         const auto dimer = readResult(root + "water_dimer_bsse.out");
         QVERIFY(resultFinalEnergy(dimer)->source == ResultEnergySource::BsseCorrected);
         QCOMPARE(resultFinalEnergy(dimer)->hartree,
@@ -1556,7 +1559,7 @@ class ResultReadersTest : public QObject, ResultFiles {
         const auto data = qvariant_cast<ResultData>(loaded[0][0]);
         QCOMPARE(data.source, first);
         QCOMPARE(data.frames.size(), 2);
-        QCOMPARE(data.frames[1].molecule.atoms[0].position.z(), 3.0);
+        QCOMPARE(data.frames[1].molecule.atomAt(0).position.z(), 3.0);
     }
     void analyticOrbitalsAndNormalization() {
         const Vec point = Vec(.3, .5, .7);

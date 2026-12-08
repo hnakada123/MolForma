@@ -28,15 +28,15 @@ class EditorContext {
     // proposed that way, while MCP may continue its own. False without a candidate.
     virtual bool ownsCandidate() const = 0;
     virtual bool chemistryRunning() const = 0;
-    virtual const Ids &selection() const = 0;
-    virtual void setSelection(const Ids &ids) = 0;
+    virtual const AtomIds &selection() const = 0;
+    virtual void setSelection(const AtomIds &ids) = 0;
     virtual void edit(const QString &name, const std::function<void(Document &)> &operation,
                       bool preview = false) = 0;
     virtual void confirmCandidate() = 0;
     virtual void cancelCandidate() = 0;
     virtual bool resolveCandidate() = 0;
     virtual void cancelWorker() = 0;
-    virtual void runWorker(const QString &mode, const QString &smiles = {}, const Ids &moving = {},
+    virtual void runWorker(const QString &mode, const QString &smiles = {}, const AtomIds &moving = {},
                            int count = 10) = 0;
     virtual bool replaceUnsavedDocument(const Document &document) = 0;
     virtual QString projectPath() const = 0;

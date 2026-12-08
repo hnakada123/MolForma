@@ -9,7 +9,7 @@
 namespace mf {
 namespace mcp_detail {
 void validateDocument(const Document &d) {
-    for (const auto &a : d.atoms)
+    for (const auto &a : d.atoms())
         element(a.element);
     auto errors = d.validate();
     if (!errors.isEmpty())
@@ -39,7 +39,7 @@ QJsonObject McpServer::snapshot() const {
     const auto d = document();
     const auto c = candidate();
     return {{"documentId", id},       {"revision", revision()},
-            {"formula", d.formula()}, {"atomCount", d.atoms.size()},
+            {"formula", d.formula()}, {"atomCount", d.atomCount()},
             {"project", d.project()}, {"candidate", c ? QJsonValue(c->project()) : QJsonValue()}};
 }
 QJsonObject McpServer::summary() const {
@@ -48,7 +48,7 @@ QJsonObject McpServer::summary() const {
     QJsonObject out{{"documentId", id},
                     {"revision", revision()},
                     {"formula", d.formula()},
-                    {"atomCount", d.atoms.size()},
+                    {"atomCount", d.atomCount()},
                     {"candidate", QJsonValue()}};
     if (!c)
         return out;
@@ -62,35 +62,44 @@ QJsonObject McpServer::summary() const {
             truncated = true;
     };
     QHash<QString, const Atom *> before;
-    for (const auto &a : d.atoms)
-        before.insert(a.id, &a);
+    before.reserve(d.atomCount());
+    for (const auto &a : d.atoms())
+        before.insert(d.externalId(a.id), &a);
     QSet<QString> after;
-    for (const auto &a : c->atoms) {
-        after.insert(a.id);
-        if (const auto *old = before.value(a.id); !old)
-            note(added, a.id);
-        else if (*old != a)
-            note(changed, a.id);
+    after.reserve(c->atomCount());
+    for (const auto &a : c->atoms()) {
+        const QString extId = c->externalId(a.id);
+        after.insert(extId);
+        if (const auto *old = before.value(extId); !old)
+            note(added, extId);
+        else {
+            Atom normalized = a;
+            normalized.id = old->id;
+            if (*old != normalized)
+                note(changed, extId);
+        }
     }
-    for (const auto &a : d.atoms)
-        if (!after.contains(a.id))
-            note(removed, a.id);
+    for (const auto &a : d.atoms()) {
+        const QString extId = d.externalId(a.id);
+        if (!after.contains(extId))
+            note(removed, extId);
+    }
     out["candidate"] =
-        QJsonObject{{"formula", c->formula()}, {"atomCount", c->atoms.size()}, {"addedIds", added},
-                    {"removedIds", removed},   {"changedIds", changed},        {"idsTruncated", truncated}};
+        QJsonObject{{"formula", c->formula()}, {"atomCount", c->atomCount()}, {"addedIds", added},
+                    {"removedIds", removed},   {"changedIds", changed},       {"idsTruncated", truncated}};
     return out;
 }
 void McpServer::edit(const QString &name, const std::function<void(Document &)> &operation, bool preview) {
     const auto checked = [&](Document &d) {
         // MCP's input size limit, in both frontends: no edit makes a document of more than MaxAtoms atoms. A
         // larger one opened in the GUI can be edited, so long as no atom is added to it.
-        QSet<QString> before;
-        if (d.atoms.size() > MaxAtoms)
-            for (const auto &a : d.atoms)
+        QSet<AtomId> before;
+        if (d.atomCount() > MaxAtoms)
+            for (const auto &a : d.atoms())
                 before.insert(a.id);
         operation(d);
-        if (d.atoms.size() > MaxAtoms && std::any_of(d.atoms.begin(), d.atoms.end(),
-                                                     [&](const Atom &a) { return !before.contains(a.id); }))
+        if (d.atomCount() > MaxAtoms && std::any_of(d.atoms().begin(), d.atoms().end(),
+                                                    [&](const Atom &a) { return !before.contains(a.id); }))
             fail(QString(
                      "MCP edits cannot make documents of more than %1 atoms. A larger document opened in the "
                      "GUI can be edited without adding atoms, and cut_out_site with path reads a site of a "

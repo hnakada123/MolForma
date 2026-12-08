@@ -23,5 +23,5 @@ class SelectionControls {
     QVector<Control> controls;
 };
 // The selection for an edit that needs one, of `count` atoms if given: fails with what to select.
-Ids requiredSelection(const Ids &selected, int count = 0);
+AtomIds requiredSelection(const AtomIds &selected, int count = 0);
 } // namespace mf

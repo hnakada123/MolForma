@@ -637,12 +637,12 @@ void InputPreviewPanel::refresh() {
     followCursor();
     copy->setEnabled(!pending && !contents.isEmpty());
     save->setEnabled(copy->isEnabled());
-    setBadge(!d.atoms.isEmpty() && !errors.isEmpty(), checkCard->headline()->text());
+    setBadge(!d.isEmpty() && !errors.isEmpty(), checkCard->headline()->text());
 }
 void InputPreviewPanel::refreshBadge() {
     const auto &d = editorContext.displayDocument();
     const auto errors = validateNwchem(d).errors;
-    setBadge(!d.atoms.isEmpty() && !errors.isEmpty(),
+    setBadge(!d.isEmpty() && !errors.isEmpty(),
              errors.isEmpty() ? tr("入力を生成できます")
                               : tr("入力を生成できません（エラー %n 件）", nullptr, int(errors.size())));
 }

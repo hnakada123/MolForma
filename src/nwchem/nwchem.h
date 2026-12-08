@@ -130,11 +130,11 @@ void setNwchemSetting(Document &document, const QString &key, const QJsonValue &
 // point charges that the cut leaves, so "include_point_charges" goes on when it added some. Returns the
 // hydrogens added at the cuts.
 struct SiteCutOptions;
-Ids cutOutNwchemSite(Document &document, const Ids &kept, const SiteCutOptions &options);
+AtomIds cutOutNwchemSite(Document &document, const AtomIds &kept, const SiteCutOptions &options);
 // The same with a site of another structure (a file too large to open as a document): the site cut out of
 // `structure` replaces the structure of the document, whose calculation settings stay. The total charge is
 // the site's, and so are the point charges when the options ask for them.
-void replaceWithNwchemSite(Document &document, Document structure, const Ids &kept,
+void replaceWithNwchemSite(Document &document, Document structure, const AtomIds &kept,
                            const SiteCutOptions &options);
 // The longest name of a calculation ("start", the prefix of NWChem's files).
 inline constexpr int MaximumNwchemNameLength = 64;

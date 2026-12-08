@@ -98,7 +98,7 @@ ConformerSetDialog::ConformerSetDialog(EditorContext &editorServices, UiServices
     };
     button(actions, tr("候補にする"), "conformerApply", [this] { applySelected(); });
     button(actions, tr("元の分子を復元"), "conformerRestore", [this] {
-        if (model.original().atoms.isEmpty())
+        if (model.original().isEmpty())
             return;
         editorContext.replaceUnsavedDocument(model.original());
     });
@@ -183,8 +183,15 @@ void ConformerSetDialog::setSpecification(const QJsonObject &p) {
 void ConformerSetDialog::checkMolecule() const {
     if (editorContext.hasCandidate() || editorContext.chemistryRunning())
         fail(tr("候補を確定・取消し、整形の終了後に実行できます。"));
-    if (editorContext.document().ids() != model.original().ids() ||
-        editorContext.document().bonds != model.original().bonds)
+    const auto &cur = editorContext.document(), &orig = model.original();
+    const bool sameBonds = cur.bonds().size() == orig.bonds().size() &&
+                           std::equal(cur.bonds().begin(), cur.bonds().end(), orig.bonds().begin(),
+                                      [&](const Bond &a, const Bond &b) {
+                                          return cur.indexOf(a.a) == orig.indexOf(b.a) &&
+                                                 cur.indexOf(a.b) == orig.indexOf(b.b) && a.kind == b.kind &&
+                                                 a.stereo == b.stereo && a.source == b.source;
+                                      });
+    if (cur.externalIds(cur.atomIds()) != orig.externalIds(orig.atomIds()) || !sameBonds)
         fail(tr("配座セットと編集中の分子が一致しません。元の分子を復元してください。"));
 }
 void ConformerSetDialog::applySelected() {

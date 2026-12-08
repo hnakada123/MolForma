@@ -107,19 +107,19 @@ QStringList executionPreferenceKeys() {
 }
 QJsonObject executionSettings(const Document &d) {
     auto result = executionDefaults();
-    const auto stored = d.data["nwchem_execution"].toObject();
+    const auto stored = d.data()["nwchem_execution"].toObject();
     for (auto it = stored.begin(); it != stored.end(); ++it)
         result[it.key()] = it.value();
     return result;
 }
 void setExecutionSetting(Document &d, const QString &key, const QJsonValue &value) {
-    auto s = d.data.value("nwchem_execution").toObject();
+    auto s = d.data().value("nwchem_execution").toObject();
     if (value.isUndefined())
         s.remove(key);
     else
         s[key] = value;
-    if (!s.isEmpty() || d.data.contains("nwchem_execution"))
-        d.data["nwchem_execution"] = s;
+    if (!s.isEmpty() || d.data().contains("nwchem_execution"))
+        d.setDataEntry("nwchem_execution", s);
 }
 ExecutionValidation validateExecution(const Document &d, const QString &base, bool local,
                                       const ExecutionEnvironment &environment) {
@@ -127,7 +127,7 @@ ExecutionValidation validateExecution(const Document &d, const QString &base, bo
     const auto s = executionSettings(d);
     const auto calculation = validateNwchem(d);
     static_cast<ValidationReport &>(r) = calculation;
-    if (d.data.contains("nwchem_execution") && !d.data["nwchem_execution"].isObject())
+    if (d.data().contains("nwchem_execution") && !d.data()["nwchem_execution"].isObject())
         r.error("execution.object", "nwchem_execution",
                 tr("NWChem実行設定はオブジェクトである必要があります。"), {}, SettingTarget::Execution);
     const auto defaults = executionDefaults();

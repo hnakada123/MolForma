@@ -20,7 +20,7 @@ void xyz(ResultData &r, const QStringList &lines) {
             const auto row = words(lines[i++]);
             if (row.size() != 4)
                 fail(tr("結果XYZは元素・X・Y・Zの4列で指定してください。"));
-            d.atoms << atom(row[0], point(row, 1));
+            d.addAtom(atom(row[0], point(row, 1)));
         }
         addFrame(r, d, title);
     }

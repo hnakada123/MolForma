@@ -129,14 +129,14 @@ Document resultModeGeometry(const ResultData &r, int mode, double phase, double 
         fail(tr("振動モード・表示振幅が不正です。"));
     const auto &v = r.modes[mode].displacement;
     auto d = r.vibrationGeometry;
-    if (v.size() != d.atoms.size() || v.isEmpty())
+    if (v.size() != d.atomCount() || v.isEmpty())
         fail(tr("この振動モードには変位データがありません。"));
     double scale = 0;
     for (const auto &p : v)
         scale = std::max(scale, p.norm());
     if (scale > 0)
-        for (int i = 0; i < d.atoms.size(); ++i)
-            d.atoms[i].position += v[i] * (std::sin(phase) * amplitude / scale);
+        for (int i = 0; i < d.atomCount(); ++i)
+            d.setAtomPositionAt(i, d.atomAt(i).position + v[i] * (std::sin(phase) * amplitude / scale));
     return d;
 }
 QString resultOutcome(const ResultData &data) {
@@ -154,7 +154,7 @@ QString resultOutcome(const ResultData &data) {
 }
 QVector<bool> resultRigidModes(const ResultData &data) {
     QVector<bool> rigid(data.modes.size(), false);
-    const auto &atoms = data.vibrationGeometry.atoms;
+    const auto &atoms = data.vibrationGeometry.atoms();
     if (atoms.isEmpty() || data.modes.size() != 3 * atoms.size())
         return rigid;
     // Linear: every atom within 1e-3 Å of the line through the first two separated atoms.

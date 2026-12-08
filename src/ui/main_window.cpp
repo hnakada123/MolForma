@@ -163,15 +163,15 @@ void MainWindow::announceHistory(const QString &verb, const QString &name, const
             data.remove(key);
         return data;
     };
-    const bool structure = from.atoms != to.atoms || from.bonds != to.bonds || from.residues != to.residues ||
-                           from.parts != to.parts || from.centers != to.centers ||
-                           from.pointCharges != to.pointCharges || from.chains != to.chains ||
-                           from.charge != to.charge || from.multiplicity != to.multiplicity ||
-                           rest(from.data) != rest(to.data);
+    const bool structure = from.atoms() != to.atoms() || from.bonds() != to.bonds() ||
+                           from.residues() != to.residues() || from.parts() != to.parts() ||
+                           from.centers() != to.centers() || from.pointCharges() != to.pointCharges() ||
+                           from.chains() != to.chains() || from.charge() != to.charge() ||
+                           from.multiplicity() != to.multiplicity() || rest(from.data()) != rest(to.data());
     QWidget *page = nullptr;
     if (structure)
         page = moleculePage;
-    else if (from.data["nwchem_execution"] != to.data["nwchem_execution"])
+    else if (from.data()["nwchem_execution"] != to.data()["nwchem_execution"])
         page = execution;
     else
         page = calculation; // Calculation conditions, charge and multiplicity.
@@ -220,12 +220,12 @@ void MainWindow::remoteHistory(const QString &action) {
     } else
         session.navigate(action);
 }
-const Ids &MainWindow::selection() const {
+const AtomIds &MainWindow::selection() const {
     // Child panels can read the editor context while the molecular workspace is being built.
-    static const Ids empty;
+    static const AtomIds empty;
     return moleculePage ? moleculePage->selection() : empty;
 }
-void MainWindow::setSelection(const Ids &ids) {
+void MainWindow::setSelection(const AtomIds &ids) {
     moleculePage->setSelection(ids);
 }
 void MainWindow::showCoordinateTable() {
@@ -657,7 +657,7 @@ void MainWindow::buildMenus() {
     }
     viewMenu->addSeparator();
     action(viewMenu, tr("3D画面を画像で書き出す…"), {}, "image", [this] {
-        if (document().atoms.isEmpty())
+        if (document().isEmpty())
             fail(tr("表示する構造がありません。"));
         ImageOptions options;
         if (!imageOptionsDialog(this, *this, view->size(), options))
@@ -746,12 +746,12 @@ void MainWindow::refreshSummary() {
     const auto *page = workspaceTabs->currentWidget();
     summary->setText(tr("%1%2 · %3 原子 · %4 結合 · 電荷 %5 · 多重度 %6 · 点電荷 %7%8")
                          .arg(page == results || page == calculationHistory ? tr("編集中の分子: ") : "")
-                         .arg(d.atoms.isEmpty() ? tr("原子なし") : d.formula())
-                         .arg(d.atoms.size())
-                         .arg(d.bonds.size())
-                         .arg(d.charge)
-                         .arg(d.multiplicity)
-                         .arg(d.pointCharges.size())
+                         .arg(d.isEmpty() ? tr("原子なし") : d.formula())
+                         .arg(d.atomCount())
+                         .arg(d.bonds().size())
+                         .arg(d.charge())
+                         .arg(d.multiplicity())
+                         .arg(d.pointCharges().size())
                          .arg(session.candidate() ? tr(" · 変更候補あり") : ""));
 }
 void MainWindow::refreshTitle() {
@@ -1044,15 +1044,15 @@ void MainWindow::loadPath(const QString &p, bool ask) {
     refresh();
     // A three-dimensional structure is seen at an angle like in the result viewer, so atoms behind
     // each other along an axis stay visible; flat molecules keep the front view for editing.
-    if (document().atoms.size() >= 4) {
+    if (document().atomCount() >= 4) {
         Vec mean = Vec::Zero();
-        for (const auto &a : document().atoms)
+        for (const auto &a : document().atoms())
             mean += a.position;
-        mean /= document().atoms.size();
+        mean /= document().atomCount();
         Mat spread = Mat::Zero();
-        for (const auto &a : document().atoms)
+        for (const auto &a : document().atoms())
             spread += (a.position - mean) * (a.position - mean).transpose();
-        if (Eigen::SelfAdjointEigenSolver<Mat>(spread / document().atoms.size()).eigenvalues()(0) > 0.1) {
+        if (Eigen::SelfAdjointEigenSolver<Mat>(spread / document().atomCount()).eigenvalues()(0) > 0.1) {
             view->setAngles(-25, 25, 0);
             view->fit();
             emit view->orientationChanged(); // The rotation sliders follow.
@@ -1072,7 +1072,7 @@ bool MainWindow::save(bool as) {
         p = QFileDialog::getSaveFileName(
             this, tr("プロジェクトを保存"),
             p.isEmpty()
-                ? (document().atoms.isEmpty() ? QString("molecule") : document().formula()) + ".molforma.json"
+                ? (document().isEmpty() ? QString("molecule") : document().formula()) + ".molforma.json"
                 : p,
             tr("MolFormaプロジェクト (*.molforma.json)"));
     if (p.isEmpty())
@@ -1096,7 +1096,7 @@ void MainWindow::exportFile() {
     if (!p.isEmpty())
         exportStructure(document(), p);
 }
-void MainWindow::runWorker(const QString &mode, const QString &smiles, const Ids &moving, int count) {
+void MainWindow::runWorker(const QString &mode, const QString &smiles, const AtomIds &moving, int count) {
     chemistry.start({mode, smiles, moving, count, mcp.depth > 0});
     statusBar()->showMessage(tr("構造を生成・整形しています…"));
 }
@@ -1302,7 +1302,7 @@ void MainWindow::offerRecovery() {
                             .arg(QDateTime::fromString(time, Qt::ISODate).toString("yyyy-MM-dd HH:mm:ss"),
                                  origin.isEmpty() ? tr("（未保存の新規プロジェクト）") : origin,
                                  recovered.formula())
-                            .arg(recovered.atoms.size()),
+                            .arg(recovered.atomCount()),
                         QMessageBox::NoButton, this);
         box.setTextFormat(Qt::PlainText);
         box.setObjectName("recoveryDialog");

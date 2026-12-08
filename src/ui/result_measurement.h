@@ -34,6 +34,6 @@ class ResultMeasurement : public QFrame {
     QPushButton *pin, *clearMeasure;
     QVector<int> picked;
     QVector<QVector<int>> pinned;
-    void pickAtom(const QString &id);
+    void pickAtom(AtomId id);
 };
 } // namespace mf

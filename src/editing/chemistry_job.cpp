@@ -40,7 +40,7 @@ void ChemistryJob::start(const ChemistryRequest &request) {
     const auto base = session.document();
     if (request.mode == "smiles") {
         auto replacing = base;
-        replacing.remove(replacing.ids());
+        replacing.removeAtoms(replacing.atomIds());
     }
     auto work = std::make_unique<QTemporaryDir>();
     if (!work->isValid())
@@ -56,7 +56,7 @@ void ChemistryJob::start(const ChemistryRequest &request) {
     } else
         writeFile(input, QJsonDocument(QJsonObject{{"mode", request.mode},
                                                    {"smiles", request.smiles},
-                                                   {"moving", idsToJson(request.moving)},
+                                                   {"moving", idsToJson(base.externalIds(request.moving))},
                                                    {"count", request.count},
                                                    {"document", base.toJson()}})
                              .toJson());
@@ -155,25 +155,25 @@ bool ChemistryJob::propose(const ChemistryResult &result, int conformer) {
             fail(tr("配座が見つかりませんでした。"));
         applyResultGeometry(next, result.conformers[conformer].document);
         double moved = 0;
-        for (int i = 0; i < next.atoms.size(); ++i)
-            moved = std::max(moved, (next.atoms[i].position - result.base.atoms[i].position).norm());
+        for (int i = 0; i < next.atomCount(); ++i)
+            moved = std::max(moved, (next.atomAt(i).position - result.base.atomAt(i).position).norm());
         if (moved < 1e-3)
             return false;
     } else if (mode == "smiles") {
         replaceCoordinateStructure(next, result.document);
-        next.charge = next.formalCharge();
+        next.setCharge(next.formalCharge());
     } else if (mode == "fragment")
         insertFragment(next, result.document);
     else if (mode == "xtb") {
         applyResultGeometry(next, result.document);
         double moved = 0;
-        for (int i = 0; i < next.atoms.size(); ++i)
-            moved = std::max(moved, (next.atoms[i].position - result.base.atoms[i].position).norm());
+        for (int i = 0; i < next.atomCount(); ++i)
+            moved = std::max(moved, (next.atomAt(i).position - result.base.atomAt(i).position).norm());
         if (moved < 1e-4)
             return false;
     } else {
         next = result.document;
-        next.envelope = result.base.envelope;
+        next.setEnvelope(result.base.envelope());
     }
     const auto name = mode == "smiles"       ? tr("SMILESから分子を作成")
                       : mode == "fragment"   ? tr("SMILESから断片を追加")
@@ -195,10 +195,13 @@ int chemistryWorker(const QString &input, const QString &output) {
                     {"document", c.document.toJson()}, {"energy", c.energy}, {"force_field", c.forceField}});
             writeFile(output, QJsonDocument(QJsonObject{{"conformers", list}}).toJson());
         } else {
-            const auto d = mode == "smiles" || mode == "fragment"
-                               ? fromSmiles(request["smiles"].toString())
-                               : refine(Document::fromJson(request["document"].toObject()),
-                                        mode == "regenerate", idsFromJson(request["moving"]));
+            Document d;
+            if (mode == "smiles" || mode == "fragment") {
+                d = fromSmiles(request["smiles"].toString());
+            } else {
+                const auto source = Document::fromJson(request["document"].toObject());
+                d = refine(source, mode == "regenerate", source.resolveAtoms(idsFromJson(request["moving"])));
+            }
             writeFile(output, QJsonDocument(QJsonObject{{"document", d.toJson()}}).toJson());
         }
         return 0;

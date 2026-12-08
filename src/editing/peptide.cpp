@@ -1,82 +1,77 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "editing/peptide.h"
 #include "editing/coordinates.h"
+#include "editing/peptide_geometry.h"
 #include "foundation/i18n.h"
 #include <QRegularExpression>
 #include <cmath>
+
 namespace mf {
 QStringList parseSequence(const QString &text) {
-    QMap<QString, QString> codes;
-    for (auto v : templates()) {
-        auto t = v.toObject();
-        if (t["category"] == "amino")
-            codes[t["one_letter"].toString()] = t["code"].toString();
-    }
+    const auto &lib = templateLibrary();
     auto s = text.toUpper().trimmed();
     QStringList result;
-    bool three = s.contains('-') || s.contains(' ');
+    const bool three = s.contains('-') || s.contains(' ');
     if (three) {
-        for (auto c : s.split(QRegularExpression("[-\\s]+"), Qt::SkipEmptyParts)) {
-            if (!codes.values().contains(c))
+        for (const auto &c : s.split(QRegularExpression("[-\\s]+"), Qt::SkipEmptyParts)) {
+            if (!lib.hasAminoCode(c))
                 fail(tr("未知の3文字残基コード: %1").arg(c));
             result << c;
         }
     } else
-        for (auto c : s) {
-            QString key(c);
-            if (!codes.contains(key))
-                fail(tr("未知の1文字残基コード: %1").arg(key));
-            result << codes[key];
+        for (const auto c : s) {
+            const auto code = lib.threeLetterCode(c);
+            if (code.isEmpty())
+                fail(tr("未知の1文字残基コード: %1").arg(QString(c)));
+            result << code;
         }
     if (result.isEmpty())
         fail(tr("配列を入力してください（AGS または Ala-Gly-Ser）。"));
     return result;
 }
-Residue residue(const Document &d, const QString &id) {
+
+Residue residue(const Document &d, ResidueId id) {
     if (const auto *r = d.findResidue(id))
         return *r;
     fail(tr("残基を選択してください。"));
 }
+
 bool aminoResidue(const Residue &r) {
     return r.atoms.contains("N") && r.atoms.contains("CA") && r.atoms.contains("C");
 }
+
 bool polymerResidue(const Residue &r) {
     return aminoResidue(r) || r.atoms.contains("C1'");
 }
+
 BackboneTrace backboneTrace(const Document &d) {
     BackboneTrace trace;
-    trace.nodes.fill(false, d.atoms.size());
-    QHash<QString, int> atoms;
-    for (int i = 0; i < d.atoms.size(); ++i)
-        atoms.insert(d.atoms[i].id, i);
+    trace.nodes.fill(false, d.atomCount());
     const auto node = [&](const Residue &r) {
         for (const auto *name : {"CA", "P", "C4'"})
             if (r.atoms.contains(name))
-                return atoms.value(r.atoms[name], -1);
+                return d.indexOf(r.atoms[name]);
         return -1;
     };
-    QHash<QString, int> residues;
-    for (int i = 0; i < d.residues.size(); ++i) {
-        const auto &r = d.residues[i];
-        residues.insert(r.id, i);
+    for (const auto &r : d.residues()) {
         if (!polymerResidue(r))
             continue;
         const int n = node(r);
-        for (const auto &id : r.atoms)
-            if (atoms.value(id, -1) != n)
+        for (AtomId id : r.atoms)
+            if (d.indexOf(id) != n)
                 trace.covered.insert(id);
     }
-    for (const auto &chain : std::as_const(d.chains)) {
+    for (const auto &chain : d.chains()) {
         int previous = -1;
-        for (const auto &id : chain) {
-            const int r = residues.value(id, -1);
-            if (r < 0 || !polymerResidue(d.residues[r]))
+        for (ResidueId rid : chain.residues) {
+            const auto *r = d.findResidue(rid);
+            if (!r || !polymerResidue(*r))
                 continue;
-            const int n = node(d.residues[r]);
+            const int n = node(*r);
             // Cα–Cα 3.8 Å; P–P of nucleic acids about 7 Å.
-            const double reach =
-                n >= 0 && d.atoms[n].element == "C" && d.residues[r].atoms.contains("CA") ? 4.3 : 8;
-            if (n >= 0 && previous >= 0 && (d.atoms[n].position - d.atoms[previous].position).norm() < reach)
+            const double reach = n >= 0 && d.atomAt(n).element == "C" && r->atoms.contains("CA") ? 4.3 : 8;
+            if (n >= 0 && previous >= 0 &&
+                (d.atomAt(n).position - d.atomAt(previous).position).norm() < reach)
                 trace.segments.append({previous, n});
             previous = n;
         }
@@ -86,157 +81,129 @@ BackboneTrace backboneTrace(const Document &d) {
         trace.nodes[a] = trace.nodes[b] = true;
     return trace;
 }
+
 bool waterResidue(const QString &code) {
     static const QSet<QString> waters{"HOH", "WAT", "H2O", "DOD", "D2O", "TIP", "TIP3", "TIP4", "SPC", "SOL"};
     return waters.contains(code);
 }
-QString residueForAtom(const Document &d, const QString &id) {
-    for (const auto &r : d.residues)
-        for (const auto &a : r.atoms)
-            if (a == id)
-                return r.id;
-    return {};
+
+ResidueId residueForAtom(const Document &d, AtomId id) {
+    return d.residueOf(id);
 }
-QHash<QString, QString> atomResidues(const Document &d) {
-    QHash<QString, QString> residues;
-    for (const auto &r : d.residues)
-        for (const auto &a : r.atoms)
+
+QHash<AtomId, ResidueId> atomResidues(const Document &d) {
+    QHash<AtomId, ResidueId> residues;
+    for (const auto &r : d.residues())
+        for (AtomId a : r.atoms)
             if (!residues.contains(a))
                 residues.insert(a, r.id);
     return residues;
 }
-QHash<QString, QString> atomPlaces(const Document &d) {
-    QHash<QString, QString> places;
-    for (const auto &r : d.residues) {
+
+QHash<AtomId, QString> atomPlaces(const Document &d) {
+    QHash<AtomId, QString> places;
+    for (const auto &r : d.residues()) {
         const auto code = QString("%1 %2").arg(r.code).arg(r.number);
-        for (auto it = r.atoms.begin(); it != r.atoms.end(); ++it)
+        for (auto it = r.atoms.cbegin(); it != r.atoms.cend(); ++it)
             if (!places.contains(it.value()))
                 places.insert(it.value(), code + " · " + it.key());
     }
     return places;
 }
-QString atomPlace(const Document &d, const QString &atom) {
-    const auto rid = residueForAtom(d, atom);
-    if (rid.isEmpty())
+
+QString atomPlace(const Document &d, AtomId atom) {
+    const ResidueId rid = d.residueOf(atom);
+    if (!rid.valid())
         return {};
     const auto r = residue(d, rid);
-    for (auto it = r.atoms.begin(); it != r.atoms.end(); ++it)
+    for (auto it = r.atoms.cbegin(); it != r.atoms.cend(); ++it)
         if (it.value() == atom)
             return QString("%1 %2 · %3").arg(r.code).arg(r.number).arg(it.key());
     return {};
 }
+
 void updateResidue(Document &d, const Residue &r) {
-    for (auto &row : d.residues)
-        if (row.id == r.id) {
-            row = r;
-            return;
-        }
-    d.residues << r;
+    d.updateResidue(r);
 }
-static QString named(const Residue &r, const QString &name) {
-    auto id = r.atoms.value(name);
-    if (id.isEmpty())
+
+static AtomId named(const Residue &r, const QString &name) {
+    const AtomId id = r.atoms.value(name);
+    if (!id.valid())
         fail(tr("残基に原子 %1 がありません。").arg(name));
     return id;
 }
-static Ids hydrogens(const Document &d, const QString &id) {
-    Ids out;
-    for (auto n : d.neighbors(id))
+
+static AtomIds hydrogens(const Document &d, AtomId id) {
+    AtomIds out;
+    for (AtomId n : d.neighbors(id))
         if (d.atom(n).element == "H")
             out << n;
     return out;
 }
-static QJsonObject aminoTemplate(QString code, QString state, QString chirality) {
-    if (code == "HIS" && state == "default")
-        state = "HIE";
-    auto t = findTemplate("amino:" + code + ":" + state);
+
+static Template aminoTemplate(QString code, QString state, QString chirality) {
+    Template t = templateLibrary().findAmino(code, state);
     if (chirality == "D" && code != "GLY") {
-        auto aa = t["atoms"].toArray();
-        for (int i = 0; i < aa.size(); ++i) {
-            auto a = aa[i].toObject();
-            Vec p = vectorFromJson(a["position"]);
-            p.z() *= -1;
-            a["position"] = vectorToJson(p);
-            a["stereo"] = a["stereo"] == "S" ? "R" : a["stereo"] == "R" ? "S" : "";
-            aa[i] = a;
+        for (auto &a : t.atoms) {
+            a.position.z() *= -1;
+            a.stereo = a.stereo == "S" ? "R" : a.stereo == "R" ? "S" : "";
         }
-        t["atoms"] = aa;
     }
     return t;
 }
-static QString placeAmino(Document &d, const QString &code, const QString &state, const QString &chirality,
-                          const QMap<QString, Vec> &targets, const Vec &position, const QString &chain = {},
-                          int number = 1) {
-    auto t = aminoTemplate(code, state, chirality);
-    auto aa = t["atoms"].toArray();
+
+static ResidueId placeAmino(Document &d, const QString &code, const QString &state, const QString &chirality,
+                            const QMap<QString, Vec> &targets, const Vec &position, ChainId chain = {},
+                            int number = 1) {
+    const auto t = aminoTemplate(code, state, chirality);
     QVector<Vec> points;
+    points.reserve(t.atoms.size());
     QMap<QString, int> names;
-    for (int i = 0; i < aa.size(); ++i) {
-        auto a = aa[i].toObject();
-        names[a["name"].toString()] = i;
-        points << vectorFromJson(a["position"]);
+    for (int i = 0; i < t.atoms.size(); ++i) {
+        names[t.atoms[i].name] = i;
+        points << t.atoms[i].position;
     }
-    if (!targets.isEmpty()) {
-        QVector<Vec> source, dest;
-        for (auto name : {"N", "CA", "C"}) {
-            source << points[names[name]];
-            dest << targets[name];
-        }
-        auto rt = fitPoints(source, dest);
-        for (auto &p : points)
-            p = rt.first * p + rt.second;
-        Vec shift = targets["CA"] - points[names["CA"]];
-        for (auto &p : points)
-            p += shift;
-        for (auto it = targets.begin(); it != targets.end(); ++it)
-            points[names[it.key()]] = it.value();
-    } else {
-        Vec shift = position - points[names["CA"]];
-        for (auto &p : points)
-            p += shift;
-    }
-    auto part = instantiate(d, t, points);
+    const auto fitted = fitResiduePoints(points, names, targets, position);
+    const auto part = instantiate(d, t, fitted);
     Residue r;
-    for (auto it = names.begin(); it != names.end(); ++it)
+    for (auto it = names.cbegin(); it != names.cend(); ++it)
         r.atoms[it.key()] = part.mapping[it.value()];
     r.code = code;
-    r.chain = chain.isEmpty() ? newId() : chain;
+    r.chain = chain.valid() ? chain : d.createChain();
     r.number = number;
     r.chirality = code == "GLY" ? "" : chirality;
     r.state = state;
-    updateResidue(d, r);
-    d.chains[r.chain] << r.id;
-    return r.id;
+    const ResidueId rid = d.addResidue(std::move(r));
+    d.appendResidueInChain(d.findResidue(rid)->chain, rid);
+    return rid;
 }
-static QString addNamedAtom(Document &d, const QString &rid, const QString &parent, const QString &name,
-                            const QString &symbol, const Vec &pos) {
-    Atom a;
-    a.element = symbol;
-    a.name = name;
-    a.position = pos;
-    d.atoms << a;
-    d.setBond(parent, a.id, "single");
+
+static AtomId addNamedAtom(Document &d, ResidueId rid, AtomId parent, const QString &name,
+                           const QString &symbol, const Vec &pos) {
     auto r = residue(d, rid);
     QString unique = name;
     int i = 1;
     while (r.atoms.contains(unique))
         unique = name + QString::number(++i);
-    d.atom(a.id).name = unique;
-    r.atoms[unique] = a.id;
-    updateResidue(d, r);
-    for (auto &p : d.parts)
-        if (p.atoms.contains(parent)) {
-            p.atoms << a.id;
-            break;
-        }
-    return a.id;
+    Atom a;
+    a.element = symbol;
+    a.name = unique;
+    a.position = pos;
+    const AtomId id = d.addAtom(std::move(a));
+    d.setBond(parent, id, BondKind::Single, BondSource::Explicit);
+    d.addAtomToResidue(rid, unique, id);
+    if (const PartId pid = d.partOf(parent); pid.valid())
+        d.addAtomToPart(pid, id);
+    return id;
 }
-static void addH(Document &d, const QString &rid, const QString &parent, const QString &name) {
-    Vec direction = freeDirection(d, parent);
+
+static void addH(Document &d, ResidueId rid, AtomId parent, const QString &name) {
+    const Vec direction = freeDirection(d, parent);
     addNamedAtom(d, rid, parent, name, "H",
                  d.atom(parent).position + unit(direction) * (d.atom(parent).element == "N" ? 1.01 : .98));
 }
-void setTerminals(Document &d, const QString &rid, const QString &n, const QString &c) {
+
+void setTerminals(Document &d, ResidueId rid, const QString &n, const QString &c) {
     if (n == "ACE" || c == "NME") {
         if (n == "ACE")
             addCap(d, rid, "ACE");
@@ -253,129 +220,148 @@ void setTerminals(Document &d, const QString &rid, const QString &n, const QStri
     for (bool nTerminus : {true, false}) {
         if ((nTerminus ? n : c).isEmpty())
             continue;
-        QString kind = nTerminus ? r.nTerminal : r.cTerminal;
-        if (kind != "ACE" && kind != "NME")
+        const TerminalState kind = nTerminus ? r.nTerminal : r.cTerminal;
+        if (kind != TerminalState::Ace && kind != TerminalState::Nme)
             continue;
-        const auto parent = named(r, kind == "ACE" ? "N" : "C");
-        for (auto neighbor : d.neighbors(parent)) {
-            auto capId = residueForAtom(d, neighbor);
-            if (capId.isEmpty() || capId == rid)
+        const AtomId parent = named(r, kind == TerminalState::Ace ? "N" : "C");
+        const QString capCode = kind == TerminalState::Ace ? QStringLiteral("ACE") : QStringLiteral("NME");
+        for (AtomId neighbor : d.neighbors(parent)) {
+            const ResidueId capId = d.residueOf(neighbor);
+            if (!capId.valid() || capId == rid)
                 continue;
-            auto cap = residue(d, capId);
-            if (cap.code != kind)
+            const auto cap = residue(d, capId);
+            if (cap.code != capCode)
                 continue;
-            d.remove(cap.atoms.values());
+            d.removeAtoms(cap.atoms.values());
         }
     }
     if (!n.isEmpty()) {
-        if (!QStringList{"neutral", "charged", "internal"}.contains(n))
+        const auto state = parseTerminalState(n);
+        if (!state || (*state != TerminalState::Neutral && *state != TerminalState::Charged &&
+                       *state != TerminalState::Internal))
             fail(tr("N末端状態が不正です。"));
-        QString id = named(r, "N");
-        int count = n == "charged" ? 3 : n == "neutral" ? 2 : 1;
+        const AtomId id = named(r, "N");
+        int count = *state == TerminalState::Charged ? 3 : *state == TerminalState::Neutral ? 2 : 1;
         if (r.code == "PRO")
             --count;
         auto hs = hydrogens(d, id);
-        while (hs.size() > count)
-            d.remove({hs.takeLast()});
+        if (hs.size() > count) {
+            AtomIds extra;
+            while (hs.size() > count)
+                extra << hs.takeLast();
+            d.removeAtoms(extra);
+        }
         while (hydrogens(d, id).size() < count)
             addH(d, rid, id, "HN" + QString::number(hydrogens(d, id).size() + 1));
-        d.atom(id).charge = n == "charged" ? 1 : 0;
+        d.updateAtom(id, [&](Atom &a) { a.charge = *state == TerminalState::Charged ? 1 : 0; });
         r = residue(d, rid);
-        r.nTerminal = n;
-        updateResidue(d, r);
+        r.nTerminal = *state;
+        d.updateResidue(r);
     }
     if (!c.isEmpty()) {
-        if (!QStringList{"neutral", "charged", "internal"}.contains(c))
+        const auto state = parseTerminalState(c);
+        if (!state || (*state != TerminalState::Neutral && *state != TerminalState::Charged &&
+                       *state != TerminalState::Internal))
             fail(tr("C末端状態が不正です。"));
         r = residue(d, rid);
-        QString carbon = named(r, "C"), oxt = r.atoms.value("OXT");
-        if (c == "internal") {
+        const AtomId carbon = named(r, "C");
+        AtomId oxt = r.atoms.value("OXT");
+        if (*state == TerminalState::Internal) {
             if (d.contains(oxt)) {
                 auto ids = hydrogens(d, oxt);
                 ids << oxt;
-                d.remove(ids);
+                d.removeAtoms(ids);
             }
         } else {
-            if (!d.contains(oxt)) {
-                Vec origin = d.atom(carbon).position;
-                Vec dir = -unit(d.atom(named(r, "CA")).position - origin) -
-                          unit(d.atom(named(r, "O")).position - origin);
-                oxt = addNamedAtom(d, rid, carbon, "OXT", "O", origin + 1.33 * unit(dir));
-            }
-            d.atom(oxt).charge = c == "charged" ? -1 : 0;
-            if (c == "charged")
-                d.remove(hydrogens(d, oxt));
+            if (!d.contains(oxt))
+                oxt = addNamedAtom(d, rid, carbon, "OXT", "O",
+                                   oxtPosition(d.atom(named(r, "CA")).position, d.atom(carbon).position,
+                                               d.atom(named(r, "O")).position));
+            d.updateAtom(oxt, [&](Atom &a) { a.charge = *state == TerminalState::Charged ? -1 : 0; });
+            if (*state == TerminalState::Charged)
+                d.removeAtoms(hydrogens(d, oxt));
             else if (hydrogens(d, oxt).isEmpty())
                 addH(d, rid, oxt, "HOXT1");
         }
         r = residue(d, rid);
-        r.cTerminal = c;
-        updateResidue(d, r);
+        r.cTerminal = *state;
+        d.updateResidue(r);
     }
 }
-static void orientAmideH(Document &d, const QString &rid, const QString &carbon);
-void addCap(Document &d, const QString &rid, const QString &kind) {
+
+static void orientAmideH(Document &d, ResidueId rid, AtomId carbon) {
+    const auto r = residue(d, rid);
+    const AtomId nitrogen = named(r, "N");
+    const Vec target = amideHydrogenPosition(d.atom(nitrogen).position, d.atom(named(r, "CA")).position,
+                                             d.atom(carbon).position);
+    for (AtomId id : hydrogens(d, nitrogen)) {
+        if (d.atom(id).fixed)
+            fail(tr("固定水素を動かせません。"));
+        d.setAtomPosition(id, target);
+    }
+}
+
+void addCap(Document &d, ResidueId rid, const QString &kind) {
     auto r = residue(d, rid);
-    bool ace = kind == "ACE";
+    const bool ace = kind == "ACE";
     if (!ace && kind != "NME")
         fail(tr("対応するキャップはACEとNMEです。"));
-    auto state = ace ? r.nTerminal : r.cTerminal;
-    if (state == kind)
+    const TerminalState state = ace ? r.nTerminal : r.cTerminal;
+    const TerminalState targetState = ace ? TerminalState::Ace : TerminalState::Nme;
+    if (state == targetState)
         return;
-    if (state != "neutral" && state != "charged")
+    if (state != TerminalState::Neutral && state != TerminalState::Charged)
         fail(tr("空いている末端へキャップを付けてください。"));
-    QString parent = named(r, ace ? "N" : "C"), leaving;
+    const AtomId parent = named(r, ace ? "N" : "C");
+    PlacedPart part;
     if (ace) {
         setTerminals(d, rid, "neutral", {});
         auto hs = hydrogens(d, parent);
         if (hs.isEmpty())
             fail(tr("N末端に置換可能なHがありません。"));
-        leaving = hs.last();
-        Vec c = d.atom(named(r, "C")).position, ca = d.atom(named(r, "CA")).position,
-            n = d.atom(parent).position;
+        const AtomId leaving = hs.last();
         if (d.atom(leaving).fixed)
             fail(tr("固定水素にキャップを付けられません。"));
-        d.atom(leaving).position = internalPoint(c, ca, n, 1.01, 121, r.chirality == "D" ? 135 : -135);
+        d.setAtomPosition(leaving,
+                          aceLeavingPosition(d.atom(named(r, "C")).position, d.atom(named(r, "CA")).position,
+                                             d.atom(parent).position, r.chirality == "D"));
+        part = attachPart(d, leaving, findTemplate("substituent:acetyl"));
     } else {
         setTerminals(d, rid, {}, "neutral");
         r = residue(d, rid);
-        QString o = named(r, "OXT");
-        Vec position = d.atom(o).position;
+        const AtomId o = named(r, "OXT");
+        const Vec direction = unit(d.atom(o).position - d.atom(parent).position);
         auto removed = hydrogens(d, o);
         removed << o;
-        d.remove(removed);
-        Atom temporary;
-        temporary.element = "H";
-        temporary.position = position;
-        d.atoms << temporary;
-        d.setBond(parent, temporary.id, "single");
-        leaving = temporary.id;
+        d.removeAtoms(removed);
+        part = attachSubstituent(d, parent, direction, findTemplate("cap:NME"));
     }
-    auto part = attachPart(d, leaving, findTemplate(ace ? "substituent:acetyl" : "cap:NME"));
-    QString connection = part.connections.first(), methyl;
-    QMap<QString, QString> names;
+    const AtomId connection = part.connections.first();
+    AtomId methyl;
+    QMap<QString, AtomId> names;
     int h = 0;
-    for (auto id : part.atoms) {
-        auto &a = d.atom(id);
+    for (AtomId id : part.atoms) {
+        QString atomName;
         if (id == connection)
-            a.name = ace ? "C" : "N";
-        else if (a.element == "C") {
-            a.name = "CH3";
+            atomName = ace ? "C" : "N";
+        else if (d.atom(id).element == "C") {
+            atomName = "CH3";
             methyl = id;
-        } else if (a.element == "O") {
-            a.name = "O";
+        } else if (d.atom(id).element == "O") {
+            atomName = "O";
         } else
-            a.name = "H" + QString::number(++h);
-        names[a.name] = id;
+            atomName = "H" + QString::number(++h);
+        d.updateAtom(id, [&](Atom &a) { a.name = atomName; });
+        names[atomName] = id;
     }
     setDimension(d, {parent, connection}, 1.33);
-    if (!methyl.isEmpty())
+    if (methyl.valid())
         setDimension(d, {named(r, "CA"), parent, connection, methyl}, 180);
     if (!ace) {
-        Vec n = d.atom(connection).position;
-        for (auto id : hydrogens(d, connection))
-            d.atom(id).position =
-                n + 1.01 * unit(-unit(d.atom(parent).position - n) - unit(d.atom(methyl).position - n));
+        const Vec n = d.atom(connection).position;
+        for (AtomId id : hydrogens(d, connection))
+            d.setAtomPosition(
+                id, n + 1.01 * unit(-unit(d.atom(parent).position - n) - unit(d.atom(methyl).position - n)));
     } else
         orientAmideH(d, rid, connection); // The N–H left of the amino group, into the new amide plane.
     Residue cap;
@@ -384,294 +370,299 @@ void addCap(Document &d, const QString &rid, const QString &kind) {
     cap.chain = r.chain;
     cap.number = r.number + (ace ? -1 : 1);
     cap.chirality = "";
-    cap.nTerminal = cap.cTerminal = "internal";
-    updateResidue(d, cap);
+    cap.nTerminal = cap.cTerminal = TerminalState::Internal;
+    const ResidueId capId = d.addResidue(std::move(cap));
     r = residue(d, rid);
-    (ace ? r.nTerminal : r.cTerminal) = kind;
-    updateResidue(d, r);
-    auto &seq = d.chains[r.chain];
-    const auto at = seq.indexOf(rid);
+    (ace ? r.nTerminal : r.cTerminal) = targetState;
+    d.updateResidue(r);
+    const auto *chain = d.findChain(r.chain);
+    const int at = chain ? int(chain->residues.indexOf(rid)) : -1;
     if (at < 0)
         fail(tr("鎖の残基参照が不正です。"));
-    seq.insert(at + (ace ? 0 : 1), cap.id);
+    d.insertResidueInChain(r.chain, at + (ace ? 0 : 1), capId);
 }
-static void orientAmideH(Document &d, const QString &rid, const QString &carbon) {
-    auto r = residue(d, rid);
-    QString nitrogen = named(r, "N");
-    Vec n = d.atom(nitrogen).position;
-    Vec dir = -unit(d.atom(named(r, "CA")).position - n) - unit(d.atom(carbon).position - n);
-    for (auto id : hydrogens(d, nitrogen)) {
-        if (d.atom(id).fixed)
-            fail(tr("固定水素を動かせません。"));
-        d.atom(id).position = n + 1.01 * unit(dir);
-    }
-}
-QString appendResidue(Document &d, const QString &code, const QString &previous, const QString &state,
-                      const QString &chirality, const QString &nstate, const QString &cstate,
-                      const Vec &position) {
-    double sign = chirality == "D" ? -1 : 1;
-    QString result;
-    if (previous.isEmpty()) {
-        Vec n(0, 0, 0), ca(1.46, 0, 0),
-            c = ca + Vec(1.52 * std::cos(69 * M_PI / 180), 1.52 * std::sin(69 * M_PI / 180), 0);
-        Vec o = internalPoint(n, ca, c, 1.23, 120, -45 * sign);
-        result = placeAmino(
-            d, code, state, chirality,
-            {{"N", n + position}, {"CA", ca + position}, {"C", c + position}, {"O", o + position}}, position);
+
+ResidueId appendResidue(Document &d, const QString &code, ResidueId previous, const QString &state,
+                        const QString &chirality, const QString &nstate, const QString &cstate,
+                        const Vec &position) {
+    const bool isD = chirality == "D";
+    if (!previous.valid()) {
+        const auto frame = initialBackboneFrame(position, isD);
+        const ResidueId result =
+            placeAmino(d, code, state, chirality,
+                       {{"N", frame.n}, {"CA", frame.ca}, {"C", frame.c}, {"O", frame.o}}, position);
         setTerminals(d, result, {}, "internal");
         setTerminals(d, result, nstate, cstate);
         return result;
     }
-    auto prev = residue(d, previous);
-    if (!QStringList{"neutral", "charged"}.contains(prev.cTerminal))
+    const auto prev = residue(d, previous);
+    if (prev.cTerminal != TerminalState::Neutral && prev.cTerminal != TerminalState::Charged)
         fail(tr("空いているC末端を選択してください。"));
-    Vec ca = d.atom(named(prev, "CA")).position, c = d.atom(named(prev, "C")).position,
-        o = d.atom(named(prev, "O")).position;
-    Vec nn = c + unit(-unit(ca - c) - unit(o - c)) * 1.33, nca = internalPoint(ca, c, nn, 1.46, 121, 180),
-        nc = internalPoint(c, nn, nca, 1.52, 111, -135 * sign),
-        no = internalPoint(nn, nca, nc, 1.23, 120, -45 * sign);
-    result = placeAmino(d, code, state, chirality, {{"N", nn}, {"CA", nca}, {"C", nc}, {"O", no}},
-                        Vec::Zero(), prev.chain, prev.number + 1);
+    const auto frame =
+        nextBackboneFrame({Vec::Zero(), d.atom(named(prev, "CA")).position, d.atom(named(prev, "C")).position,
+                           d.atom(named(prev, "O")).position},
+                          isD);
+    const ResidueId result = placeAmino(d, code, state, chirality,
+                                        {{"N", frame.n}, {"CA", frame.ca}, {"C", frame.c}, {"O", frame.o}},
+                                        Vec::Zero(), prev.chain, prev.number + 1);
     setTerminals(d, previous, {}, "internal");
     setTerminals(d, result, "internal", "internal");
     setTerminals(d, result, {}, cstate);
-    d.setBond(named(prev, "C"), named(residue(d, result), "N"), "single");
+    d.setBond(named(prev, "C"), named(residue(d, result), "N"), BondKind::Single, BondSource::Explicit);
     orientAmideH(d, result, named(prev, "C"));
     return result;
 }
-QString prependResidue(Document &d, const QString &code, const QString &following, const QString &state,
-                       const QString &chirality, const QString &nstate) {
-    auto next = residue(d, following);
-    if (!QStringList{"neutral", "charged"}.contains(next.nTerminal))
+
+ResidueId prependResidue(Document &d, const QString &code, ResidueId following, const QString &state,
+                         const QString &chirality, const QString &nstate) {
+    const auto next = residue(d, following);
+    if (next.nTerminal != TerminalState::Neutral && next.nTerminal != TerminalState::Charged)
         fail(tr("空いているN末端を選択してください。"));
-    Vec n = d.atom(named(next, "N")).position, ca = d.atom(named(next, "CA")).position,
-        c = d.atom(named(next, "C")).position;
-    double sign = chirality == "D" ? -1 : 1;
-    Vec nc = internalPoint(c, ca, n, 1.33, 121, next.chirality == "D" ? 135 : -135),
-        nca = internalPoint(ca, n, nc, 1.52, 116, 180), nn = internalPoint(n, nc, nca, 1.46, 111, 135 * sign),
-        no = nc + 1.23 * unit(-unit(nca - nc) - unit(n - nc));
-    QString rid = placeAmino(d, code, state, chirality, {{"N", nn}, {"CA", nca}, {"C", nc}, {"O", no}},
-                             Vec::Zero(), next.chain, next.number - 1);
-    auto &seq = d.chains[next.chain];
-    seq.removeAll(rid);
-    seq.prepend(rid);
+    const auto frame =
+        prevBackboneFrame({d.atom(named(next, "N")).position, d.atom(named(next, "CA")).position,
+                           d.atom(named(next, "C")).position, Vec::Zero()},
+                          next.chirality == "D", chirality == "D");
+    const ResidueId rid = placeAmino(d, code, state, chirality,
+                                     {{"N", frame.n}, {"CA", frame.ca}, {"C", frame.c}, {"O", frame.o}},
+                                     Vec::Zero(), next.chain, next.number - 1);
+    if (const auto *chain = d.findChain(next.chain)) {
+        auto seq = chain->residues;
+        seq.removeAll(rid);
+        seq.prepend(rid);
+        d.setChainResidues(next.chain, seq);
+    }
     setTerminals(d, rid, nstate, "internal");
     setTerminals(d, following, "internal", {});
-    d.setBond(named(residue(d, rid), "C"), named(next, "N"), "single");
+    d.setBond(named(residue(d, rid), "C"), named(next, "N"), BondKind::Single, BondSource::Explicit);
     orientAmideH(d, following, named(residue(d, rid), "C"));
     return rid;
 }
-QString addTerminalResidue(Document &d, const QString &rid, bool nTerminus, const QString &code,
-                           const QString &state, const QString &chirality, const QString &n,
-                           const QString &c) {
-    QString added;
+
+ResidueId addTerminalResidue(Document &d, ResidueId rid, bool nTerminus, const QString &code,
+                             const QString &state, const QString &chirality, const QString &n,
+                             const QString &c) {
+    ResidueId added;
     followingCharge(d, [&] {
         added = nTerminus ? prependResidue(d, code, rid, state, chirality, n)
                           : appendResidue(d, code, rid, state, chirality, n, c);
     });
     return added;
 }
+
 void buildPeptide(Document &d, const QStringList &codes, const QString &n, const QString &c,
                   const QString &chirality, const QString &state) {
     if (codes.isEmpty() || codes.size() > 1000)
         fail(tr("配列長は1〜1000残基にしてください。"));
-    QString prev, first;
-    QString nt = n == "ACE" ? "neutral" : n, ct = c == "NME" ? "neutral" : c;
+    const QString nt = n == "ACE" ? "neutral" : n, ct = c == "NME" ? "neutral" : c;
     followingCharge(d, [&] {
-        // The chain grows in a working document that keeps only the newest residue and the bond to it:
-        // the residues before it are finished and move to d in order, so a residue costs the same
-        // however long the chain is. Adding a residue reads only the previous one and its C side.
-        Document work;
-        const auto finish = [&](const QString &kept) {
-            QSet<QString> keep;
-            if (const auto *r = work.findResidue(kept))
-                keep = QSet<QString>(r->atoms.begin(), r->atoms.end());
-            const auto moves = [&](const QString &id) { return !keep.contains(id); };
-            for (const auto &a : std::as_const(work.atoms))
-                if (moves(a.id))
-                    d.atoms << a;
-            work.atoms.removeIf([&](const Atom &a) { return moves(a.id); });
-            const auto finished = [&](const Bond &b) { return moves(b.a) && moves(b.b); };
-            for (const auto &b : std::as_const(work.bonds))
-                if (finished(b))
-                    d.bonds << b;
-            work.bonds.removeIf(finished);
-            const auto done = [&](const Part &p) {
-                return std::all_of(p.atoms.begin(), p.atoms.end(), moves);
-            };
-            for (const auto &p : std::as_const(work.parts))
-                if (done(p))
-                    d.parts << p;
-            work.parts.removeIf(done);
-            for (const auto &r : std::as_const(work.residues))
-                if (r.id != kept) {
-                    d.residues << r;
-                    d.chains[r.chain] << r.id;
-                }
-            work.residues.removeIf([&](const Residue &r) { return r.id != kept; });
-            for (auto &sequence : work.chains)
-                sequence.removeIf([&](const QString &id) { return id != kept; });
-            work.chains.removeIf([](const auto &it) { return it.value().isEmpty(); });
-        };
-        for (const auto &code : codes) {
-            if (codes.size() == 1) {
-                prev = placeAmino(work, code, state, chirality, {}, Vec::Zero());
-                setTerminals(work, prev, nt, ct);
-            } else
-                prev = appendResidue(work, code, prev, state, chirality, nt, ct);
-            if (first.isEmpty())
-                first = prev;
-            finish(prev);
+        ResidueId first, prev;
+        if (codes.size() == 1) {
+            first = prev = placeAmino(d, codes.first(), state, chirality, {}, Vec::Zero());
+            setTerminals(d, prev, nt, ct);
+        } else {
+            for (const auto &code : codes) {
+                prev = appendResidue(d, code, prev, state, chirality, nt, ct);
+                if (!first.valid())
+                    first = prev;
+            }
         }
-        finish({});
         if (n == "ACE")
             addCap(d, first, "ACE");
         if (c == "NME")
             addCap(d, prev, "NME");
     });
 }
-Ids buildSequence(Document &d, const QStringList &codes, const QString &n, const QString &c,
-                  const QString &chirality, const QString &state, bool replace) {
+
+AtomIds buildSequence(Document &d, const QStringList &codes, const QString &n, const QString &c,
+                      const QString &chirality, const QString &state, bool replace) {
     if (replace) // Keep calculation/execution settings and the project envelope.
         replaceCoordinateStructure(d, Document());
-    QSet<QString> before;
+    QSet<AtomId> before;
     double shift = 0;
-    for (const auto &a : d.atoms) {
+    for (const auto &a : d.atoms()) {
         before.insert(a.id);
         shift = std::max(shift, a.position.x() + 6);
     }
     buildPeptide(d, codes, n, c, chirality, state);
-    Ids added;
-    for (const auto &a : d.atoms)
+    AtomIds added;
+    for (const auto &a : d.atoms())
         if (!before.contains(a.id))
             added << a.id;
     if (!before.isEmpty())
         transform(d, added, Mat::Identity(), Vec(shift, 0, 0));
     if (replace)
-        d.charge = d.formalCharge();
+        d.setCharge(d.formalCharge());
     return added;
 }
-void setChainTerminals(Document &d, const QString &rid, const QString &n, const QString &c) {
-    const auto chain = d.chains.value(residue(d, rid).chain);
-    if (chain.isEmpty())
+
+void setChainTerminals(Document &d, ResidueId rid, const QString &n, const QString &c) {
+    const auto *chain = d.findChain(residue(d, rid).chain);
+    if (!chain || chain->residues.isEmpty())
         fail(tr("鎖情報がありません。"));
+    const ResidueId first = chain->residues.first(), last = chain->residues.last();
     followingCharge(d, [&] {
-        setTerminals(d, chain.first(), n, {});
-        setTerminals(d, chain.last(), {}, c);
+        setTerminals(d, first, n, {});
+        setTerminals(d, last, {}, c);
     });
 }
-static void replaceResidue(Document &d, const QString &rid, const QString &code, const QString &state,
+
+static void replaceResidue(Document &d, ResidueId rid, const QString &code, const QString &state,
                            const QString &chirality) {
     const auto old = residue(d, rid);
     const auto oldIds = old.atoms.values();
-    for (const auto &id : oldIds)
+    for (AtomId id : oldIds)
         if (d.atom(id).fixed)
             fail(tr("固定原子を削除できません。"));
     QMap<QString, Vec> targets;
-    for (auto name : {"N", "CA", "C", "O"})
+    for (const auto *name : {"N", "CA", "C", "O"})
         targets[name] = d.atom(named(old, name)).position;
-    const auto snapshot = d;
-    QString fresh = placeAmino(d, code, state, chirality, targets, Vec::Zero());
-    const auto freshPart = d.parts.last().id;
-    setTerminals(d, fresh, old.nTerminal == "ACE" ? "internal" : old.nTerminal,
-                 old.cTerminal == "NME" ? "internal" : old.cTerminal);
-    // The new atoms with an old atom's name take its ID, so that bonds out of the residue, constraints
-    // and coordination sites keep referring to them; the old atoms without one are removed.
-    auto replacement = residue(d, fresh);
-    QHash<QString, QString> preserved;
-    for (auto it = replacement.atoms.begin(); it != replacement.atoms.end(); ++it)
+
+    // Build replacement residue in a scratch Document so we can preserve existing atom IDs cleanly.
+    Document scratch;
+    const ResidueId fresh = placeAmino(scratch, code, state, chirality, targets, Vec::Zero());
+    const QString nTerm =
+        old.nTerminal == TerminalState::Ace ? QStringLiteral("internal") : terminalStateName(old.nTerminal);
+    const QString cTerm =
+        old.cTerminal == TerminalState::Nme ? QStringLiteral("internal") : terminalStateName(old.cTerminal);
+    setTerminals(scratch, fresh, nTerm, cTerm);
+    const auto replacement = residue(scratch, fresh);
+
+    // Check that no external bond attaches to a side-chain atom that disappears.
+    const QSet<AtomId> oldSet(oldIds.begin(), oldIds.end());
+    QSet<AtomId> keptOld;
+    for (auto it = replacement.atoms.cbegin(); it != replacement.atoms.cend(); ++it)
         if (old.atoms.contains(it.key()))
-            preserved[it.value()] = old.atoms[it.key()];
-    const auto kept = QSet<QString>(preserved.begin(), preserved.end());
-    Ids lost;
-    for (const auto &id : oldIds)
-        if (!kept.contains(id))
-            lost << id;
-    d.remove(lost);
-    d.atoms.removeIf([&](const Atom &a) { return kept.contains(a.id); });
-    d.bonds.removeIf([&](const Bond &b) { return kept.contains(b.a) || kept.contains(b.b); });
-    d.renameIds(preserved);
-    for (const auto &b : snapshot.bonds)
-        if (oldIds.contains(b.a) != oldIds.contains(b.b)) {
-            if (d.contains(b.a) && d.contains(b.b))
-                d.setBond(b.a, b.b, b.kind);
-            else
+            keptOld.insert(old.atoms.value(it.key()));
+    for (const auto &b : d.bonds())
+        if (oldSet.contains(b.a) != oldSet.contains(b.b)) {
+            const AtomId inside = oldSet.contains(b.a) ? b.a : b.b;
+            if (!keptOld.contains(inside))
                 fail(tr("置換で失われる側鎖に外部結合があります。"));
         }
-    // The old residue's place takes the new one, in its chain; the new atoms leave the old parts.
-    replacement = residue(d, fresh);
-    d.residues.removeIf([&](const Residue &r) { return r.id == fresh; });
-    d.chains.remove(replacement.chain);
-    replacement.id = rid;
-    replacement.chain = old.chain;
-    replacement.number = old.number;
-    replacement.nTerminal = old.nTerminal;
-    replacement.cTerminal = old.cTerminal;
-    updateResidue(d, replacement);
-    for (auto &p : d.parts)
-        if (p.id != freshPart) {
-            p.atoms.removeIf([&](const QString &id) { return oldIds.contains(id); });
-            p.connections.removeIf([&](const QString &id) { return oldIds.contains(id); });
+
+    // Remove obsolete atoms from the old residue; kept atoms stay with their AtomId and external UUID.
+    AtomIds lost;
+    for (AtomId id : oldIds)
+        if (!keptOld.contains(id))
+            lost << id;
+    d.removeAtoms(lost);
+
+    // Clear internal bonds among kept atoms before applying the replacement residue's bonds.
+    QVector<std::pair<AtomId, AtomId>> internalBonds;
+    for (const auto &b : d.bonds())
+        if (keptOld.contains(b.a) && keptOld.contains(b.b))
+            internalBonds.append({b.a, b.b});
+    for (const auto &[a, b] : internalBonds)
+        d.removeBond(a, b);
+
+    // Update kept atoms in-place (preserving their AtomId & external UUID) and add new atoms.
+    QHash<AtomId, AtomId> scratchToDoc;
+    QMap<QString, AtomId> newNames;
+    AtomIds newPartAtoms;
+    for (const auto &sa : scratch.atoms()) {
+        if (old.atoms.contains(sa.name) && replacement.atoms.value(sa.name) == sa.id) {
+            const AtomId existingId = old.atoms.value(sa.name);
+            d.replaceAtom(existingId, sa);
+            scratchToDoc.insert(sa.id, existingId);
+            newPartAtoms << existingId;
+        } else {
+            const AtomId addedId = d.addAtom(sa);
+            scratchToDoc.insert(sa.id, addedId);
+            newPartAtoms << addedId;
         }
-    d.parts.removeIf([](const Part &p) { return p.atoms.isEmpty(); });
+    }
+    for (auto it = replacement.atoms.cbegin(); it != replacement.atoms.cend(); ++it)
+        newNames.insert(it.key(), scratchToDoc.value(it.value()));
+    for (const auto &b : scratch.bonds()) {
+        const AtomId da = scratchToDoc.value(b.a), db = scratchToDoc.value(b.b);
+        d.setBond(da, db, b.kind, b.source);
+        if (!b.stereo.isEmpty())
+            d.setBondStereo(da, db, b.stereo);
+    }
+
+    // Detach old residue's atoms from previous parts and register the replacement part.
+    const auto partSnapshot = d.parts();
+    for (const auto &p : partSnapshot)
+        d.removeAtomsFromPart(p.id, oldSet);
+    d.pruneEmptyParts();
+    if (!scratch.parts().isEmpty()) {
+        Part freshPart = scratch.parts().first();
+        freshPart.atoms = newPartAtoms;
+        for (AtomId &c : freshPart.connections)
+            c = scratchToDoc.value(c);
+        d.addPart(std::move(freshPart));
+    }
+
+    // Replace residue metadata in place on the same ResidueId & chain.
+    Residue updated = replacement;
+    updated.id = rid;
+    updated.atoms = newNames;
+    updated.chain = old.chain;
+    updated.number = old.number;
+    updated.insertionCode = old.insertionCode;
+    updated.nTerminal = old.nTerminal;
+    updated.cTerminal = old.cTerminal;
+    d.updateResidue(updated);
+
     // Inside a chain the amide hydrogen goes into the peptide plane, as when a residue is added: the
     // template's is one of a free amino group and may point at the previous residue's carbonyl.
-    const auto nitrogen = named(residue(d, rid), "N");
-    for (const auto &neighbor : d.neighbors(nitrogen))
-        if (d.atom(neighbor).element == "C" && residueForAtom(d, neighbor) != rid) {
+    const AtomId nitrogen = named(residue(d, rid), "N");
+    for (AtomId neighbor : d.neighbors(nitrogen))
+        if (d.atom(neighbor).element == "C" && d.residueOf(neighbor) != rid) {
             orientAmideH(d, rid, neighbor);
             break;
         }
 }
-void mutateResidue(Document &d, const QString &rid, const QString &code, const QString &state,
+
+void mutateResidue(Document &d, ResidueId rid, const QString &code, const QString &state,
                    const QString &chirality) {
     followingCharge(d, [&] { replaceResidue(d, rid, code, state, chirality); });
 }
-void deleteResidue(Document &d, const QString &rid) {
+
+void deleteResidue(Document &d, ResidueId rid) {
     auto r = residue(d, rid);
     if (r.code == "ACE" || r.code == "NME") {
         const bool ace = r.code == "ACE";
-        auto connection = named(r, ace ? "C" : "N");
-        for (auto neighbor : d.neighbors(connection)) {
-            auto parent = residueForAtom(d, neighbor);
-            if (!parent.isEmpty() && parent != rid) {
+        const AtomId connection = named(r, ace ? "C" : "N");
+        for (AtomId neighbor : d.neighbors(connection)) {
+            const ResidueId parent = d.residueOf(neighbor);
+            if (parent.valid() && parent != rid) {
                 setTerminals(d, parent, ace ? "neutral" : "", ace ? "" : "neutral");
                 return;
             }
         }
     }
-    if (r.nTerminal == "ACE")
+    if (r.nTerminal == TerminalState::Ace)
         setTerminals(d, rid, "neutral", {});
-    if (r.cTerminal == "NME")
+    if (r.cTerminal == TerminalState::Nme)
         setTerminals(d, rid, {}, "neutral");
     r = residue(d, rid);
-    const auto chain = r.chain;
-    const auto sequence = d.chains.value(chain);
-    int index = sequence.indexOf(rid);
-    if (!chain.isEmpty() && index < 0)
+    const ChainId chainId = r.chain;
+    const auto *chain = d.findChain(chainId);
+    const ResidueIds sequence = chain ? chain->residues : ResidueIds{};
+    const int index = int(sequence.indexOf(rid));
+    if (chainId.valid() && index < 0)
         fail(tr("鎖の残基参照が不正です。"));
-    d.remove(r.atoms.values());
+    d.removeAtoms(r.atoms.values());
     if (index > 0)
         setTerminals(d, sequence[index - 1], {}, "neutral");
     if (index + 1 < sequence.size()) {
-        QString nc = newId();
-        d.chains[chain] = sequence.mid(0, index);
-        d.chains[nc] = sequence.mid(index + 1);
-        for (auto id : sequence.mid(index + 1)) {
-            auto rr = residue(d, id);
-            rr.chain = nc;
-            updateResidue(d, rr);
-        }
+        // After removeAtoms(r), sequence[index] was already removed from chainId;
+        // sequence[0..index-1] are left in chainId, and sequence[index+1..] become a new chain.
+        if (index > 0)
+            d.splitChainAfter(chainId, index - 1);
         setTerminals(d, sequence[index + 1], "neutral", {});
     }
 }
-void setResidueTorsion(Document &d, const QString &rid, const QString &kind, double angle) {
-    auto r = residue(d, rid);
-    auto seq = d.chains.value(r.chain);
-    int i = seq.indexOf(rid);
-    if (!r.chain.isEmpty() && i < 0)
+
+void setResidueTorsion(Document &d, ResidueId rid, const QString &kind, double angle) {
+    const auto r = residue(d, rid);
+    const auto *chain = d.findChain(r.chain);
+    const ResidueIds seq = chain ? chain->residues : ResidueIds{};
+    const int i = int(seq.indexOf(rid));
+    if (r.chain.valid() && i < 0)
         fail(tr("鎖の残基参照が不正です。"));
-    Ids ids;
+    AtomIds ids;
     if (kind == "phi") {
         if (i <= 0)
             fail(tr("N末端にphiは定義できません。"));
@@ -679,132 +670,130 @@ void setResidueTorsion(Document &d, const QString &rid, const QString &kind, dou
     } else if (kind == "psi" || kind == "omega") {
         if (i + 1 >= seq.size())
             fail(tr("C末端にこの二面角は定義できません。"));
-        auto next = residue(d, seq[i + 1]);
-        ids = kind == "psi" ? Ids{named(r, "N"), named(r, "CA"), named(r, "C"), named(next, "N")}
-                            : Ids{named(r, "CA"), named(r, "C"), named(next, "N"), named(next, "CA")};
+        const auto next = residue(d, seq[i + 1]);
+        ids = kind == "psi" ? AtomIds{named(r, "N"), named(r, "CA"), named(r, "C"), named(next, "N")}
+                            : AtomIds{named(r, "CA"), named(r, "C"), named(next, "N"), named(next, "CA")};
     } else {
         QStringList names{"N", "CA", "CB"};
         const auto &map = r.atoms;
-        for (auto candidates :
+        for (const auto &candidates :
              {QStringList{"CG", "CG1", "OG", "OG1", "SG"}, QStringList{"CD", "CD1", "OD1", "ND1", "SD"},
               QStringList{"CE", "CE1", "NE"}, QStringList{"NZ", "CZ"}, QStringList{"NH1"}}) {
-            for (auto name : candidates)
+            for (const auto &name : candidates)
                 if (map.contains(name)) {
                     names << name;
                     break;
                 }
         }
         bool ok = false;
-        int chi = kind.mid(3).toInt(&ok);
+        const int chi = kind.mid(3).toInt(&ok);
         if (!ok || chi < 1 || chi + 3 > names.size())
             fail(tr("この残基に指定のchi二面角はありません。"));
-        for (auto name : names.mid(chi - 1, 4))
+        for (const auto &name : names.mid(chi - 1, 4))
             ids << named(r, name);
     }
     setDimension(d, ids, angle);
 }
-void registerResidue(Document &d, const Ids &ids, const QString &code) {
+
+void registerResidue(Document &d, const AtomIds &ids, const QString &code) {
     if (ids.isEmpty())
         fail(tr("残基の原子を選択してください。"));
     Residue r;
-    for (auto id : ids) {
-        auto a = d.atom(id);
-        QString name = a.name.isEmpty() ? a.element + QString::number(d.index(id) + 1) : a.name;
+    for (AtomId id : ids) {
+        const auto &a = d.atom(id);
+        const QString name = a.name.isEmpty() ? a.element + QString::number(d.indexOf(id) + 1) : a.name;
         if (r.atoms.contains(name))
             fail(tr("原子名が重複しています。"));
         r.atoms[name] = id;
     }
     r.code = code;
-    r.chain = newId();
+    r.chain = d.createChain();
     r.number = 1;
     r.matched = false;
-    updateResidue(d, r);
-    d.chains[r.chain] = {r.id};
+    const ChainId chain = r.chain;
+    const ResidueId rid = d.addResidue(std::move(r));
+    d.setChainResidues(chain, {rid});
 }
-void reconnectResidues(Document &d, const QString &left, const QString &right) {
-    auto a = residue(d, left), b = residue(d, right);
-    if (a.chain == b.chain || a.cTerminal == "internal" || b.nTerminal == "internal")
+
+void reconnectResidues(Document &d, ResidueId left, ResidueId right) {
+    const auto a = residue(d, left), b = residue(d, right);
+    if (a.chain == b.chain || a.cTerminal == TerminalState::Internal ||
+        b.nTerminal == TerminalState::Internal)
         fail(tr("異なる鎖の空いたC末端、N末端を選んでください。"));
-    double distance = (d.atom(named(a, "C")).position - d.atom(named(b, "N")).position).norm();
+    const double distance = (d.atom(named(a, "C")).position - d.atom(named(b, "N")).position).norm();
     if (distance < 1.1 || distance > 1.7)
         fail(tr("C–N距離が %1 Å です。1.1〜1.7 Åに整えてから連結してください（C末端のCとN末端のNを順に選び、"
                 "距離に 1.33 を入れて「寸法を適用」すると、別々の鎖なので後に選んだ側の鎖が動きます）。")
                  .arg(distance, 0, 'f', 2));
     setTerminals(d, left, {}, "internal");
     setTerminals(d, right, "internal", {});
-    d.setBond(named(a, "C"), named(b, "N"), "single");
-    const auto tail = d.chains.take(b.chain);
-    d.chains[a.chain] += tail;
-    for (auto id : tail) {
-        auto rr = residue(d, id);
-        rr.chain = a.chain;
-        updateResidue(d, rr);
-    }
+    d.setBond(named(a, "C"), named(b, "N"), BondKind::Single, BondSource::Explicit);
+    d.mergeChains(a.chain, b.chain);
     orientAmideH(d, right, named(a, "C"));
 }
-QStringList residueDiagnostics(const Document &d, const QString &rid) {
-    auto r = residue(d, rid);
+
+QStringList residueDiagnostics(const Document &d, ResidueId rid) {
+    const auto r = residue(d, rid);
     QStringList result;
-    QJsonObject t;
+    Template t;
     try {
         t = aminoTemplate(r.code, r.state, r.chirality);
     } catch (const std::exception &) {
         return {tr("テンプレートがない残基です。手動で確認してください。")};
     }
     const auto &names = r.atoms;
-    for (auto v : t["atoms"].toArray()) {
-        auto a = v.toObject();
-        QString name = a["name"].toString();
-        if (a["element"] == "H" || (name == "OXT" && r.cTerminal == "internal"))
+    for (const auto &a : t.atoms) {
+        if (a.element == "H" || (a.name == "OXT" && r.cTerminal == TerminalState::Internal))
             continue;
-        if (!names.contains(name) || !d.contains(names[name]))
-            result << tr("欠損原子: %1").arg(name);
-        else if (d.atom(names[name]).element != a["element"].toString())
-            result << tr("原子名と元素が一致しません: %1").arg(name);
+        if (!names.contains(a.name) || !d.contains(names[a.name]))
+            result << tr("欠損原子: %1").arg(a.name);
+        else if (d.atom(names[a.name]).element != a.element)
+            result << tr("原子名と元素が一致しません: %1").arg(a.name);
     }
-    for (auto name : {"N", "CA", "C"})
+    for (const auto *name : {"N", "CA", "C"})
         if (!names.contains(name))
             result << tr("主鎖%1がないため自動補完できません。").arg(name);
     if (result.isEmpty())
         result << tr("主鎖・側鎖の重原子が揃っています。末端状態・水素・電荷を確認してください。");
     return result;
 }
-void repairResidue(Document &d, const QString &rid) {
+
+void repairResidue(Document &d, ResidueId rid) {
     auto r = residue(d, rid);
     QMap<QString, Vec> targets;
-    for (auto name : {"N", "CA", "C"})
+    for (const auto *name : {"N", "CA", "C"})
         targets[name] = d.atom(named(r, name)).position;
     if (r.atoms.contains("O"))
         targets["O"] = d.atom(named(r, "O")).position;
     Document temp;
-    auto fresh = placeAmino(temp, r.code, r.state, r.chirality, targets, Vec::Zero());
-    const auto n = r.nTerminal, c = r.cTerminal;
-    setTerminals(temp, fresh, n == "ACE" ? "internal" : n, c == "NME" ? "internal" : c);
-    QMap<QString, QString> mapping;
-    auto &names = r.atoms;
-    Ids heavy;
-    for (const auto &a : temp.atoms)
+    const ResidueId fresh = placeAmino(temp, r.code, r.state, r.chirality, targets, Vec::Zero());
+    const QString nTerm =
+        r.nTerminal == TerminalState::Ace ? QStringLiteral("internal") : terminalStateName(r.nTerminal);
+    const QString cTerm =
+        r.cTerminal == TerminalState::Nme ? QStringLiteral("internal") : terminalStateName(r.cTerminal);
+    setTerminals(temp, fresh, nTerm, cTerm);
+    QHash<AtomId, AtomId> mapping;
+    AtomIds heavy;
+    for (const auto &a : temp.atoms())
         if (a.element != "H") {
-            QString old = names.value(a.name);
+            const AtomId old = r.atoms.value(a.name);
             if (d.contains(old)) {
                 if (d.atom(old).element != a.element)
                     fail(tr("原子名と元素の不一致を先に修正してください: %1").arg(a.name));
                 mapping[a.id] = old;
             } else {
-                auto copy = a;
-                copy.id = newId();
-                d.atoms << copy;
-                names[a.name] = copy.id;
-                mapping[a.id] = copy.id;
+                const AtomId added = d.addAtom(a);
+                r.atoms[a.name] = added;
+                mapping[a.id] = added;
             }
             heavy << mapping[a.id];
         }
-    for (const auto &b : temp.bonds)
+    for (const auto &b : temp.bonds())
         if (mapping.contains(b.a) && mapping.contains(b.b))
-            d.setBond(mapping[b.a], mapping[b.b], b.kind);
+            d.setBond(mapping[b.a], mapping[b.b], b.kind, b.source);
     r.matched = true;
     r.modified = false;
-    updateResidue(d, r);
+    d.updateResidue(r);
     completeHydrogens(d, heavy);
 }
 } // namespace mf

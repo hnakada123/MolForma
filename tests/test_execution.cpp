@@ -102,17 +102,17 @@ class ExecutionTest : public QObject, RunFixture {
         w.trustCurrentExecution();
         const auto before = w.document().project();
         auto other = d;
-        other.atoms[1].position.x() += .2;
+        other.setAtomPosition(other.atomAt(1).id, other.atomAt(1).position + Vec(.2, 0, 0));
         const auto jobs = w.executionPanel()->enqueueGeometries({d, other}, true);
         QCOMPARE(jobs.size(), 2);
         QCOMPARE(w.document().project(), before);
         const auto first = historyDocument(jobs[0]), second = historyDocument(jobs[1]);
         QCOMPARE(nwchemSettings(first)["task"].toString(), "optimize_frequencies");
-        QCOMPARE(second.ids(), d.ids());
-        QVERIFY((second.atoms[1].position - other.atoms[1].position).norm() < 1e-9);
+        QCOMPARE(second.externalIds(second.atomIds()), d.externalIds(d.atomIds()));
+        QVERIFY((second.atomAt(1).position - other.atomAt(1).position).norm() < 1e-9);
         QVERIFY(!w.executionPanel()->running());
         auto invalid = other;
-        invalid.atoms[1].element = "He";
+        invalid.updateAtomAt(1, [](Atom &a) { a.element = "He"; });
         QVERIFY_THROWS_EXCEPTION(std::runtime_error,
                                  w.executionPanel()->enqueueGeometries({d, invalid}, false));
         QCOMPARE(w.runSession().queue().pending(), 2);
@@ -160,7 +160,7 @@ class ExecutionTest : public QObject, RunFixture {
         Document fresh;
         applyExecutionPreferences(fresh);
         QCOMPARE(executionSettings(fresh)["executable"].toString(), helper);
-        QVERIFY(!fresh.data["nwchem_execution"].toObject().contains("launcher")); // Defaults stay implicit.
+        QVERIFY(!fresh.data()["nwchem_execution"].toObject().contains("launcher")); // Defaults stay implicit.
         const auto xyz = files.filePath("preferred.xyz"), project = files.filePath("own.molforma.json");
         writeFile(xyz, "3\nwater\nO 0 0 0\nH .76 0 .5\nH -.76 0 .5\n");
         auto own = water();
@@ -256,7 +256,13 @@ class ExecutionTest : public QObject, RunFixture {
         QTRY_COMPARE(
             executionSettings(w.document())["environment"].toArray()[1].toObject()["value"].toString(),
             "a b");
-        w.edit("candidate", [](Document &next) { next.atoms[1].position.x() += 0.2; }, true);
+        w.edit(
+            "candidate",
+            [](Document &next) {
+                const auto &a = next.atomAt(1);
+                next.setAtomPosition(a.id, a.position + Vec(0.2, 0, 0));
+            },
+            true);
         QVERIFY(checks->text().contains("完了待ち"));
         QVERIFY(!button(w, "executionPrepare")->isEnabled());
         w.cancelCandidate();
@@ -359,7 +365,7 @@ class ExecutionTest : public QObject, RunFixture {
         auto d = configured("optimize");
         auto s = nwchemSettings(d);
         s["task"] = "optimize_frequencies";
-        d.data["nwchem"] = s;
+        d.setDataEntry("nwchem", s);
         w.loadDocument(d);
         w.trustCurrentExecution(); // As if the user confirmed the test engine before the first run.
         auto *tabs = w.findChild<QTabWidget *>("workspaceTabs");
@@ -510,7 +516,7 @@ class ExecutionTest : public QObject, RunFixture {
             auto d = configured("optimize");
             auto s = nwchemSettings(d);
             s["task"] = "optimize_frequencies";
-            d.data["nwchem"] = s;
+            d.setDataEntry("nwchem", s);
             w.loadDocument(d);
             w.trustCurrentExecution(); // As if the user confirmed the test engine before the first run.
             w.resize(1380, 900);
@@ -1307,7 +1313,7 @@ class ExecutionTest : public QObject, RunFixture {
         setExecutionSetting(d, "job_root", root);
         auto s = nwchemSettings(d);
         s["memory_mb"] = 256;
-        d.data["nwchem"] = s;
+        d.setDataEntry("nwchem", s);
         MainWindow w;
         w.loadDocument(d);
         w.trustCurrentExecution(); // As if the user confirmed the engine before the first run.
@@ -1331,7 +1337,7 @@ class ExecutionTest : public QObject, RunFixture {
         calculation["method"] = "dft";
         calculation["basis"] = "cc-pvtz";
         calculation["task"] = "optimize_frequencies";
-        longer.data["nwchem"] = calculation;
+        longer.setDataEntry("nwchem", calculation);
         w.loadDocument(longer);
         w.trustCurrentExecution();
         panel->startCalculation();

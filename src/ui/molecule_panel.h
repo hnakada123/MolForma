@@ -56,10 +56,10 @@ class MoleculePanel : public QWidget {
     CoordinatesPanel *coordinatePanel() const {
         return coordinates;
     }
-    const Ids &selection() const {
+    const AtomIds &selection() const {
         return selected;
     }
-    void setSelection(const Ids &ids);
+    void setSelection(const AtomIds &ids);
     void pruneSelection(const Document &document);
     bool keepsSelection() const;
     void cancelGrowth();
@@ -91,8 +91,8 @@ class MoleculePanel : public QWidget {
     EditorContext &editorContext;
     UiServices &uiContext;
     WorkspaceActions &workspace;
-    Ids selected;
-    QVector<Ids> monitors;
+    AtomIds selected;
+    QVector<AtomIds> monitors;
     bool refreshing = false;
     MoleculeView *view = nullptr;
     CoordinatesPanel *coordinates = nullptr;
@@ -138,7 +138,7 @@ class MoleculePanel : public QWidget {
     QLineEdit *siteInput = nullptr, *sequenceInput = nullptr;
     QComboBox *geometryBox = nullptr, *aminoState = nullptr, *chiralityBox = nullptr, *nTerm = nullptr,
               *cTerm = nullptr;
-    QString growthResidue;
+    ResidueId growthResidue;
     bool growthN = false;
     int ligandCandidate = 0; // The candidate serial of the ligand proposed last (proposeLigand).
     // The parts of the workspace, built once by the constructor in this order.
@@ -164,30 +164,29 @@ class MoleculePanel : public QWidget {
     // Delete, the bond-order keys and similar: a missing selection is a hint, not an error dialog.
     bool hasSelection(int count = 0);
     void showProperties(const QString &title);
-    Ids requireSelection(int count = 0) const;
-    QString selectedResidue() const;
-    QString selectedCenter() const;
-    QString selectedPart() const;
+    AtomIds requireSelection(int count = 0) const;
+    ResidueId selectedResidue() const;
+    AtomId selectedCenter() const;
+    PartId selectedPart() const;
     QList<int> sites() const;
-    QJsonObject currentTemplate() const; // The part chosen in the palette.
+    Template currentTemplate() const; // The part chosen in the palette.
     // The palette's part was chosen: takes the tool that places it and shows the page of its options.
     void paletteChosen(const PaletteEntry &entry);
-    void place(const QString &atom, const Vec &position);
-    void atomClicked(const QString &id, Qt::KeyboardModifiers modifiers);
-    Ids expandedSelection(const Ids &ids) const;
+    void place(AtomId atom, const Vec &position);
+    void atomClicked(AtomId id, Qt::KeyboardModifiers modifiers);
+    AtomIds expandedSelection(const AtomIds &ids) const;
     void applyMoleculeLayout();
     QString selectionUnit() const;
     void showPalette(bool show);
     void refreshSelection();
-    void contextMenu(const QPoint &p, const QString &id);
+    void contextMenu(const QPoint &p, AtomId id);
     void selectNumbers();
-    void deleteAtoms(const Ids &ids);
+    void deleteAtoms(const AtomIds &ids);
     // The edits that the tools, buttons, keys and menus share, with the options of the panel.
-    void bondAtoms(const QString &a, const QString &b, const QString &kind);
-    void replaceElements(const Ids &ids, const QString &symbol);
+    void bondAtoms(AtomId a, AtomId b, const QString &kind);
+    void replaceElements(const AtomIds &ids, const QString &symbol);
     // A ligand placed as a candidate; clicking the sites for the next one confirms it.
-    void proposeLigand(const QString &center, const QList<int> &sites, const QJsonObject &t,
-                       double twist = 0);
+    void proposeLigand(AtomId center, const QList<int> &sites, const Template &t, double twist = 0);
     void selectAll();
     void copySelection();
     void pasteFragment();
@@ -195,7 +194,7 @@ class MoleculePanel : public QWidget {
     void setTool(EditorTool tool);
     PaletteEntry paletteChoice() const; // What the palette row chosen places.
     void refreshToolHint();
-    void addAmino(const QString &rid, bool n);
+    void addAmino(ResidueId rid, bool n);
 
     const Document &document() const {
         return editorContext.document();
@@ -210,7 +209,8 @@ class MoleculePanel : public QWidget {
     void safe(const std::function<void()> &operation);
     void showMessage(const QString &message, int timeout = 0) const;
     bool chemistryRunning() const;
-    void runWorker(const QString &mode, const QString &smiles = {}, const Ids &moving = {}, int count = 10);
+    void runWorker(const QString &mode, const QString &smiles = {}, const AtomIds &moving = {},
+                   int count = 10);
     void cancelWorker();
     void confirmCandidate();
     void cancelCandidate();

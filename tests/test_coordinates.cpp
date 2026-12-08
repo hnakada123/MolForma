@@ -17,6 +17,7 @@
 #include <QtTest>
 #include <QtWidgets>
 #include <atomic>
+#include <numeric>
 #include <thread>
 using namespace mf;
 // Older Qt6 versions only accept integer positions for drag-enter events (as in McpGui).
@@ -30,7 +31,7 @@ class CoordinatesTest : public QObject {
     QTemporaryDir settingsDir;
     static Document water() {
         auto d = Document::fromXyz("3\nwater\nO 0 0 0\nH 0.758 0 0.504\nH -0.758 0 0.504\n");
-        d.envelope["result_reference"] = QJsonObject{{"path", "existing-result.out"}};
+        d.setEnvelopeEntry("result_reference", QJsonObject{{"path", "existing-result.out"}});
         return d;
     }
     static QTableView *table(MainWindow &w) {
@@ -176,7 +177,7 @@ class CoordinatesTest : public QObject {
         QVERIFY(options);
         QCOMPARE(options->selection.chains, QStringList{"A"});
         QVERIFY(options->selection.polymer && options->selection.ligands && !options->selection.water);
-        QCOMPARE(importStructure(path, options->selection).atoms.size(), 1);
+        QCOMPARE(importStructure(path, options->selection).atomCount(), 1);
         // Without asking, as a screenshot from the command line reads: all of it.
         const auto quiet = chooseStructureImport(&parent, path, false);
         QVERIFY(quiet && quiet->selection.chains.isEmpty() && quiet->selection.water);
@@ -199,8 +200,8 @@ class CoordinatesTest : public QObject {
         QVERIFY(options && options->mmcif);
         writeFile(path, "data_ENTRY\n"); // Changed after the choice: not read again.
         const auto imported = importChosenStructure(path, *options);
-        QCOMPARE(imported.document.atoms.size(), 2);
-        QCOMPARE(imported.document.data["metadata"].toObject()["source_file"].toString(), path);
+        QCOMPARE(imported.document.atomCount(), 2);
+        QCOMPARE(imported.document.data()["metadata"].toObject()["source_file"].toString(), path);
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, importStructure(path));
     }
     // Opening an entry names the atoms of unknown elements it leaves out; a screenshot, with nobody to close
@@ -225,7 +226,7 @@ class CoordinatesTest : public QObject {
             answer(&w);
             w.loadPath(path, ask);
             QCOMPARE(shown.contains("UNX A 1005 の原子 UNK"), ask);
-            QCOMPARE(w.document().atoms.size(), 1);
+            QCOMPARE(w.document().atomCount(), 1);
         }
         // The coordinate table's replacement too (and a fragment or the structure compared with, read alike).
         MainWindow w;
@@ -234,7 +235,7 @@ class CoordinatesTest : public QObject {
         w.findChild<CoordinatesPanel *>()->importPath(path);
         QVERIFY(shown.contains("UNX A 1005 の原子 UNK"));
         QVERIFY(w.hasCandidate());
-        QCOMPARE(w.candidate()->atoms.size(), 1);
+        QCOMPARE(w.candidate()->atomCount(), 1);
         // What an NWChem input holds that is not taken over is said only where its calculation is.
         QWidget parent;
         const auto nw = dir.filePath("input.nw");
@@ -350,9 +351,9 @@ class CoordinatesTest : public QObject {
     }
     static double nearest(const Document &d, int i) {
         double best = 1e9;
-        for (int j = 0; j < d.atoms.size(); ++j)
+        for (int j = 0; j < d.atomCount(); ++j)
             if (j != i)
-                best = std::min(best, (d.atoms[j].position - d.atoms[i].position).norm());
+                best = std::min(best, (d.atomAt(j).position - d.atomAt(i).position).norm());
         return best;
     }
     void crystalStructures() {
@@ -382,8 +383,8 @@ class CoordinatesTest : public QObject {
         QCOMPARE(contents.cellMolecules, 1);
         auto d = crystalStructure(c);
         QCOMPARE(d.formula(), QString("C2H6"));
-        QCOMPARE(d.bonds.size(), 7);
-        QVERIFY(std::abs((d.atoms[0].position - d.atoms[4].position).norm() - 1.53) < .01);
+        QCOMPARE(d.bonds().size(), 7);
+        QVERIFY(std::abs((d.atomAt(0).position - d.atomAt(4).position).norm() - 1.53) < .01);
         // With a cation in a general position, the ethane on its inversion center takes two of them: a
         // formula unit, not the asymmetric unit alone.
         c = readCrystal(crystal(cubic, {"x,y,z", "-x,-y,-z"},
@@ -409,13 +410,14 @@ class CoordinatesTest : public QObject {
         QCOMPARE(contents.cellAtoms, 12);
         d = crystalStructure(c);
         QCOMPARE(d.formula(), QString("H2O"));
-        QCOMPARE(d.bonds.size(), 2);
+        QCOMPARE(d.bonds().size(), 2);
         for (int i = 0; i < 3; ++i)
             QVERIFY(nearest(d, i) < 1.1); // Whole across the edge (the first H lies in the next cell).
         d = crystalStructure(c, {.cell = true});
-        QCOMPARE(d.atoms.size(), 12);
-        QCOMPARE(d.bonds.size(), 8);
-        QCOMPARE(d.data["metadata"].toObject()["crystal"].toObject()["contents"].toString(), QString("cell"));
+        QCOMPARE(d.atomCount(), 12);
+        QCOMPARE(d.bonds().size(), 8);
+        QCOMPARE(d.data()["metadata"].toObject()["crystal"].toObject()["contents"].toString(),
+                 QString("cell"));
         // Disorder: group 1 by default, both on request; a counterion comes along, next to the cation.
         const auto salt = crystal(cubic, {"x,y,z"},
                                   "N1 N 0.5 0.5 0.5 1 .\nH1 H 0.6 0.5 0.5 1 .\nH2 H 0.4667 0.5943 0.5 1 .\n"
@@ -428,15 +430,15 @@ class CoordinatesTest : public QObject {
         QCOMPARE(contents.molecules, 2);
         d = crystalStructure(c);
         QCOMPARE(d.formula(), QString("ClH4N"));
-        QVERIFY((d.atoms.last().position - d.atoms.first().position).norm() < 4);
-        QCOMPARE(crystalStructure(c, {.minor = true}).atoms.size(), 7);
+        QVERIFY((d.atoms().back().position - d.atoms().front().position).norm() < 4);
+        QCOMPARE(crystalStructure(c, {.minor = true}).atomCount(), 7);
         // The molecules of the cell are those of the document read from it: atoms are bonded at the
         // distances that bond them there (a C and an H 1.40 Å apart are not, 1.25 Å apart they are).
         for (const auto &[x, molecules] : {std::pair{"0.640", 2}, {"0.625", 1}}) {
             c = readCrystal(
                 crystal(cubic, {"x,y,z"}, QString("C1 C 0.5 0.5 0.5 1\nH1 H %1 0.5 0.5 1\n").arg(x)));
             QCOMPARE(crystalContents(c).cellMolecules, molecules);
-            QCOMPARE(crystalStructure(c).bonds.size(), 2 - molecules);
+            QCOMPARE(crystalStructure(c).bonds().size(), 2 - molecules);
         }
         // The files that are not read.
         QVERIFY_THROWS_EXCEPTION(
@@ -453,8 +455,8 @@ class CoordinatesTest : public QObject {
         QCOMPARE(importStructure(path).formula(), QString("H2O"));
         const auto options = chooseStructureImport(nullptr, path, false);
         QVERIFY(options && !options->crystal.cell);
-        QCOMPARE(importStructure(path, {}, -1, {.cell = true}).atoms.size(), 12);
-        QCOMPARE(importStructure(path).data["metadata"].toObject()["source_format"].toString(),
+        QCOMPARE(importStructure(path, {}, -1, {.cell = true}).atomCount(), 12);
+        QCOMPARE(importStructure(path).data()["metadata"].toObject()["source_format"].toString(),
                  QString("cif"));
         writeFile(dir.filePath("water.cif.gz"), gzip(water));
         QCOMPARE(importStructure(dir.filePath("water.cif.gz")).formula(), QString("H2O"));
@@ -467,7 +469,7 @@ class CoordinatesTest : public QObject {
             }
         });
         w.loadPath(path);
-        QCOMPARE(w.document().atoms.size(), 12);
+        QCOMPARE(w.document().atomCount(), 12);
     }
     void pdbDownloads() {
         QCOMPARE(pdbId(" 7dmu "), QString("7DMU"));
@@ -489,7 +491,7 @@ class CoordinatesTest : public QObject {
         const auto path = downloadPdb(&parent, "7DMU", folder, url);
         QCOMPARE(path, QDir(folder).filePath("7DMU.cif.gz"));
         QCOMPARE(readFile(path), gzip(entry));
-        QCOMPARE(importStructure(path).atoms.size(), 1);
+        QCOMPARE(importStructure(path).atomCount(), 1);
         // A missing entry fails with its ID and leaves nothing behind.
         try {
             downloadPdb(&parent, "1ABC", folder, url);
@@ -583,7 +585,7 @@ class CoordinatesTest : public QObject {
             if (choice == "first")
                 dialog->findChild<QComboBox *>()->setCurrentIndex(0);
             if (choice == "stale")
-                w.edit("intervening edit", [](Document &d) { d.charge = 1; });
+                w.edit("intervening edit", [](Document &d) { d.setCharge(1); });
             dialog->accept();
         });
         const auto load = [&] {
@@ -594,8 +596,8 @@ class CoordinatesTest : public QObject {
         };
         if (choice == "stale") {
             QVERIFY_THROWS_EXCEPTION(std::runtime_error, load());
-            QCOMPARE(w.document().charge, 1);
-            QCOMPARE(w.document().ids(), before.ids());
+            QCOMPARE(w.document().charge(), 1);
+            QCOMPARE(w.document().atomIds(), before.atomIds());
             QVERIFY(!w.hasCandidate());
         } else {
             load();
@@ -607,9 +609,9 @@ class CoordinatesTest : public QObject {
                 QVERIFY(w.hasCandidate());
                 QCOMPARE(w.document().project(), before.project());
                 QCOMPARE(w.displayDocument().formula(), choice == "first" ? QString("He") : QString("Ne"));
-                QCOMPARE(w.displayDocument().envelope, before.envelope);
-                QCOMPARE(w.displayDocument().charge, before.charge);
-                QCOMPARE(w.displayDocument().multiplicity, before.multiplicity);
+                QCOMPARE(w.displayDocument().envelope(), before.envelope());
+                QCOMPARE(w.displayDocument().charge(), before.charge());
+                QCOMPARE(w.displayDocument().multiplicity(), before.multiplicity());
                 w.confirmCandidate();
                 w.history()->undo();
                 QCOMPARE(w.document().project(), before.project());
@@ -627,13 +629,14 @@ class CoordinatesTest : public QObject {
         QSignalSpy resets(t->model(), &QAbstractItemModel::modelReset);
         QSignalSpy cells(t->model(), &QAbstractItemModel::dataChanged);
         item(t, 1, 1)->setText("1.5");
-        QCOMPARE(w.document().atoms[1].position.x(), 1.5);
+        QCOMPARE(w.document().atomAt(1).position.x(), 1.5);
         QCOMPARE(item(t, 1, 1)->text(), QString("1.5"));
         QCOMPARE(resets.count(), 0);
         QVERIFY(cells.count() > 0);
         w.edit("add", [](Document &d) {
-            d.atoms << Atom{};
-            d.atoms.last().position = Vec(3, 3, 3);
+            Atom a;
+            a.position = Vec(3, 3, 3);
+            d.addAtom(a);
         });
         QCOMPARE(t->model()->rowCount(), 4);
         QCOMPARE(resets.count(), 1);
@@ -641,7 +644,7 @@ class CoordinatesTest : public QObject {
     void tabEditingUnitsUndoAndPrecision() {
         MainWindow w;
         auto d = water();
-        d.atoms[0].position = Vec(0.12345678901234567, -0.4321987654321987, 0.33333333333333331);
+        d.setAtomPosition(d.atomAt(0).id, Vec(0.12345678901234567, -0.4321987654321987, 0.33333333333333331));
         w.loadDocument(d);
         auto *tabs = w.findChild<QTabWidget *>("workspaceTabs");
         QVERIFY(tabs);
@@ -658,28 +661,28 @@ class CoordinatesTest : public QObject {
             units->setCurrentIndex(i % 2);
         QCOMPARE(w.document().toJson(), d.toJson());
         QCOMPARE(w.history()->count(), 0);
-        QVERIFY(std::abs(item(t, 0, 1)->text().toDouble() - d.atoms[0].position.x() / BohrToAngstrom) <
+        QVERIFY(std::abs(item(t, 0, 1)->text().toDouble() - d.atomAt(0).position.x() / BohrToAngstrom) <
                 1e-13);
         // Shown with six decimals; the cell (and its editor) keeps the full value.
         auto *delegate = qobject_cast<QStyledItemDelegate *>(t->itemDelegateForColumn(1));
         QVERIFY(delegate);
         QCOMPARE(delegate->displayText(item(t, 0, 1)->text(), QLocale()),
-                 QString::number(d.atoms[0].position.x() / BohrToAngstrom, 'f', 6));
+                 QString::number(d.atomAt(0).position.x() / BohrToAngstrom, 'f', 6));
         item(t, 0, 1)->setText("2");
-        QCOMPARE(w.document().atoms[0].position.x(), 2 * BohrToAngstrom);
-        QCOMPARE(w.document().atoms[0].position.y(), d.atoms[0].position.y());
-        QCOMPARE(w.document().atoms[0].position.z(), d.atoms[0].position.z());
-        QCOMPARE(w.document().atoms[0].id, d.atoms[0].id);
-        QCOMPARE(w.document().bonds.size(), d.bonds.size());
-        QCOMPARE(w.document().envelope, d.envelope);
+        QCOMPARE(w.document().atomAt(0).position.x(), 2 * BohrToAngstrom);
+        QCOMPARE(w.document().atomAt(0).position.y(), d.atomAt(0).position.y());
+        QCOMPARE(w.document().atomAt(0).position.z(), d.atomAt(0).position.z());
+        QCOMPARE(w.document().atomAt(0).id, d.atomAt(0).id);
+        QCOMPARE(w.document().bonds().size(), d.bonds().size());
+        QCOMPARE(w.document().envelope(), d.envelope());
         QCOMPARE(w.history()->count(), 1);
         button(w, "editorUndo")->click();
         QCOMPARE(w.document().toJson(), d.toJson());
         button(w, "editorRedo")->click();
-        QCOMPARE(w.document().atoms[0].position.x(), 2 * BohrToAngstrom);
+        QCOMPARE(w.document().atomAt(0).position.x(), 2 * BohrToAngstrom);
         action(w, "coordinateCopyXyz")->trigger();
         auto copied = Document::fromXyz(QApplication::clipboard()->text());
-        QVERIFY(std::abs(copied.atoms[0].position.x() - 2 * BohrToAngstrom) < 1e-9);
+        QVERIFY(std::abs(copied.atomAt(0).position.x() - 2 * BohrToAngstrom) < 1e-9);
         // View operations never change physical geometry or add history.
         auto before = w.document().toJson();
         button(w, "viewAxisX")->click();
@@ -690,7 +693,7 @@ class CoordinatesTest : public QObject {
     void validationAndFixedAtoms() {
         MainWindow w;
         auto d = water();
-        d.atoms[0].fixed = true;
+        d.updateAtomAt(0, [](Atom &a) { a.fixed = true; });
         w.loadDocument(d);
         auto *t = table(w);
         QVERIFY(!(item(t, 0, 1)->flags() & Qt::ItemIsEditable));
@@ -708,7 +711,7 @@ class CoordinatesTest : public QObject {
         QCOMPARE(w.document().toJson(), d.toJson());
         QCOMPARE(w.history()->count(), 0);
         // "原点へ" is "向きをそろえる" of "変形" with one atom, and refuses to move the fixed atom.
-        w.setSelection({d.atoms[1].id});
+        w.setSelection({d.atomAt(1).id});
         QTimer::singleShot(0, [] {
             if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
                 box->accept();
@@ -718,15 +721,15 @@ class CoordinatesTest : public QObject {
         action(w, "coordinateClear")->trigger();
         QVERIFY(!w.hasCandidate());
         item(t, 0, 6)->setCheckState(Qt::Unchecked);
-        QVERIFY(!w.document().atoms[0].fixed);
+        QVERIFY(!w.document().atomAt(0).fixed);
         // Moving H1 to the origin translates the entire molecule rigidly.
-        w.setSelection({d.atoms[1].id});
-        const double distance = measure(w.document(), {d.atoms[0].id, d.atoms[1].id});
+        w.setSelection({d.atomAt(1).id});
+        const double distance = measure(w.document(), {d.atomAt(0).id, d.atomAt(1).id});
         button(w, "orientSelection")->click();
-        QVERIFY(w.document().atoms[1].position.isZero(1e-14));
-        QCOMPARE(measure(w.document(), {d.atoms[0].id, d.atoms[1].id}), distance);
+        QVERIFY(w.document().atomAt(1).position.isZero(1e-14));
+        QCOMPARE(measure(w.document(), {d.atomAt(0).id, d.atomAt(1).id}), distance);
         w.history()->undo();
-        QCOMPARE(w.document().atoms[1].position, d.atoms[1].position);
+        QCOMPARE(w.document().atomAt(1).position, d.atomAt(1).position);
     }
     void keyboardEditingAndMoleculeSelection() {
         MainWindow w;
@@ -745,14 +748,14 @@ class CoordinatesTest : public QObject {
         QTest::keyClick(editor, Qt::Key_Return);
         // QStyledItemDelegate queues Return-key commits; wait before inspecting
         // the document or destroying the editor's parent window.
-        QTRY_COMPARE(w.document().atoms[1].position.x(), 1.125);
+        QTRY_COMPARE(w.document().atomAt(1).position.x(), 1.125);
         QCOMPARE(w.history()->count(), 1);
         // The 3D view above the table selects its rows.
         auto *v = w.canvas();
         w.setSelection({});
         v->fit();
-        QTest::mouseClick(v, Qt::LeftButton, Qt::NoModifier, v->atomScreenPosition(d.atoms[2].id).toPoint());
-        QCOMPARE(w.canvas()->selection(), Ids{d.atoms[2].id});
+        QTest::mouseClick(v, Qt::LeftButton, Qt::NoModifier, v->atomScreenPosition(d.atomAt(2).id).toPoint());
+        QCOMPARE(w.canvas()->selection(), AtomIds{d.atomAt(2).id});
         QVERIFY(item(t, 2, 0)->isSelected());
         // Switching tabs and layouts cannot commit rounded display values.
         auto before = w.document().toJson();
@@ -822,18 +825,18 @@ class CoordinatesTest : public QObject {
         w.loadDocument(d);
         auto *t = table(w);
         item(t, 1, 0)->setText("D");
-        QCOMPARE(w.document().atoms[1].isotope, 2);
-        QCOMPARE(w.document().atoms[1].element, QString("H"));
+        QCOMPARE(w.document().atomAt(1).isotope, 2);
+        QCOMPARE(w.document().atomAt(1).element, QString("H"));
         item(t, 1, 0)->setText("C");
-        QCOMPARE(w.document().atoms[1].isotope, 0);
+        QCOMPARE(w.document().atomAt(1).isotope, 0);
         item(t, 1, 4)->setText("13");
         item(t, 1, 5)->setCheckState(Qt::Checked);
-        QVERIFY(w.document().atoms[1].ghost);
+        QVERIFY(w.document().atomAt(1).ghost);
         action(w, "copyNwchemGeometry")->trigger();
         QVERIFY(QApplication::clipboard()->text().contains("bqC"));
         QVERIFY(QApplication::clipboard()->text().contains("mass 13.003"));
         item(t, 1, 5)->setCheckState(Qt::Unchecked);
-        QVERIFY(!w.document().atoms[1].ghost);
+        QVERIFY(!w.document().atomAt(1).ghost);
         auto previous = w.document().toJson();
         int count = w.history()->count();
         item(t, 1, 1)->setText("-0.758");
@@ -850,16 +853,16 @@ class CoordinatesTest : public QObject {
         QTest::qWait(30);
         auto *t = table(w);
         t->selectRow(1);
-        QCOMPARE(w.canvas()->selection(), Ids{d.atoms[1].id});
-        w.setSelection({d.atoms[2].id, d.atoms[0].id});
+        QCOMPARE(w.canvas()->selection(), AtomIds{d.atomAt(1).id});
+        w.setSelection({d.atomAt(2).id, d.atomAt(0).id});
         QVERIFY(item(t, 2, 0)->isSelected());
         QVERIFY(item(t, 0, 0)->isSelected());
         QVERIFY(!item(t, 1, 0)->isSelected());
         // Deleting from the pages at the right is a candidate to confirm, shown in the table.
-        w.setSelection({d.atoms[1].id});
+        w.setSelection({d.atomAt(1).id});
         button(w, "deleteSelection")->click();
         QVERIFY(w.hasCandidate());
-        QCOMPARE(w.document().atoms.size(), 3);
+        QCOMPARE(w.document().atomCount(), 3);
         QCOMPARE(t->model()->rowCount(), 2);
         QVERIFY(!action(w, "copyNwchemGeometry")->isEnabled());
         QVERIFY(!action(w, "coordinateImport")->isEnabled());
@@ -868,16 +871,21 @@ class CoordinatesTest : public QObject {
         button(w, "editorUndo")->click(); // Cancels the candidate.
         QVERIFY(!w.hasCandidate());
         QCOMPARE(t->model()->rowCount(), 3);
-        w.setSelection({d.atoms[1].id});
+        w.setSelection({d.atomAt(1).id});
         button(w, "deleteSelection")->click();
         w.confirmCandidate();
-        QCOMPARE(w.document().atoms.size(), 2);
+        QCOMPARE(w.document().atomCount(), 2);
         w.history()->undo();
         QCOMPARE(w.document().toJson(), d.toJson());
-        w.edit("reorder", [](Document &d) { std::reverse(d.atoms.begin(), d.atoms.end()); });
+        w.edit("reorder", [](Document &d) {
+            QVector<int> order(d.atomCount());
+            std::iota(order.begin(), order.end(), 0);
+            std::reverse(order.begin(), order.end());
+            d.reorderAtoms(order);
+        });
         item(t, 0, 3)->setText("2.5");
-        QCOMPARE(w.document().atom(d.atoms[2].id).position.z(), 2.5);
-        QCOMPARE(w.document().atom(d.atoms[0].id).position.z(), 0.0);
+        QCOMPARE(w.document().atom(d.atomAt(2).id).position.z(), 2.5);
+        QCOMPARE(w.document().atom(d.atomAt(0).id).position.z(), 0.0);
     }
     void selectionScrollsIntoTable() {
         // Atoms chosen in the 3D view bring their rows into view when none of them is shown.
@@ -895,10 +903,10 @@ class CoordinatesTest : public QObject {
             return t->visualRect(t->model()->index(row, 0)).intersects(t->viewport()->rect());
         };
         QVERIFY(shown(0) && !shown(110));
-        w.setSelection({w.document().atoms[110].id, w.document().atoms[111].id});
+        w.setSelection({w.document().atomAt(110).id, w.document().atomAt(111).id});
         QVERIFY(shown(110));
         const int scroll = t->verticalScrollBar()->value();
-        w.setSelection({w.document().atoms[111].id}); // Already shown: the table stays.
+        w.setSelection({w.document().atomAt(111).id}); // Already shown: the table stays.
         QCOMPARE(t->verticalScrollBar()->value(), scroll);
     }
     void selectionShownWithTable() {
@@ -912,7 +920,7 @@ class CoordinatesTest : public QObject {
         w.show();
         button(w, "moleculeLayout_view")->click();
         QTest::qWait(30);
-        w.setSelection({w.document().atoms[11].id});
+        w.setSelection({w.document().atomAt(11).id});
         button(w, "moleculeLayout_both")->click();
         QTest::qWait(30);
         auto *t = table(w);
@@ -952,22 +960,22 @@ class CoordinatesTest : public QObject {
         QSignalSpy fit(w.findChild<CoordinatesPanel *>(), &CoordinatesPanel::fitRequested);
         button(w, "coordinateAdd")->click();
         QCOMPARE(fit.count(), 1);
-        QCOMPARE(w.document().atoms.size(), 4);
-        QCOMPARE(w.document().atoms.last().element, QString("He"));
-        QCOMPARE(w.document().atoms.last().position.x(), 4 * BohrToAngstrom);
-        QCOMPARE(w.document().bonds.size(), 2);
-        QCOMPARE(w.canvas()->selection(), Ids{w.document().atoms.last().id});
+        QCOMPARE(w.document().atomCount(), 4);
+        QCOMPARE(w.document().atoms().back().element, QString("He"));
+        QCOMPARE(w.document().atoms().back().position.x(), 4 * BohrToAngstrom);
+        QCOMPARE(w.document().bonds().size(), 2);
+        QCOMPARE(w.canvas()->selection(), AtomIds{w.document().atoms().back().id});
         w.history()->undo();
-        QCOMPARE(w.document().atoms.size(), 3);
+        QCOMPARE(w.document().atomCount(), 3);
         action(w, "coordinateClear")->trigger();
         QVERIFY(w.hasCandidate());
         QCOMPARE(table(w)->model()->rowCount(), 0);
         w.confirmCandidate();
-        QVERIFY(w.document().atoms.isEmpty());
+        QVERIFY(w.document().atoms().empty());
         QVERIFY(!action(w, "copyNwchemGeometry")->isEnabled());
         QVERIFY(!button(w, "coordinateExport")->isEnabled());
         w.history()->undo();
-        QCOMPARE(w.document().atoms.size(), 3);
+        QCOMPARE(w.document().atomCount(), 3);
     }
     void tableAsksItsWorkspace() {
         // The table is part of "1 分子": what it cannot do itself it asks of the workspace that
@@ -1008,15 +1016,15 @@ class CoordinatesTest : public QObject {
         button(w, "moleculeLayout_both")->click();
         // Sorting is the workspace's edit, with its selection; one step of the history.
         QSignalSpy sorted(panel, &CoordinatesPanel::sortRequested);
-        w.setSelection({d.atoms[2].id});
+        w.setSelection({d.atomAt(2).id});
         action(w, "coordinateSort_selected")->trigger();
         QCOMPARE(sorted.count(), 1);
         QCOMPARE(sorted.first().first().toString(), QString("selected"));
-        QCOMPARE(w.document().atoms.first().id, d.atoms[2].id);
+        QCOMPARE(w.document().atoms().front().id, d.atomAt(2).id);
         QCOMPARE(w.history()->undoText(), QString("原子を並べ替え"));
         w.history()->undo();
         action(w, "coordinateSort_element")->trigger();
-        QCOMPARE(w.document().atoms.first().element, QString("H"));
+        QCOMPARE(w.document().atoms().front().element, QString("H"));
         w.history()->undo();
         QCOMPARE(w.document().toJson(), d.toJson());
         // A refusal of the workspace comes back to the table, which shows it like one of its own.
@@ -1025,8 +1033,8 @@ class CoordinatesTest : public QObject {
         // Keeping the structure in view: an atom outside the picture is brought back into it.
         auto *view = w.canvas();
         QTest::qWait(40);
-        const auto far = d.atoms[1].id;
-        w.edit("far", [&](Document &x) { x.atom(far).position = Vec(400, 0, 0); });
+        const auto far = d.atomAt(1).id;
+        w.edit("far", [&](Document &x) { x.setAtomPosition(far, Vec(400, 0, 0)); });
         QTest::qWait(40);
         QVERIFY(!QRectF(view->rect()).contains(view->atomScreenPosition(far)));
         emit panel->fitRequested();
@@ -1039,8 +1047,8 @@ class CoordinatesTest : public QObject {
         Residue water;
         water.code = "HOH";
         water.number = 1;
-        water.atoms = {{"O", d.atoms[0].id}, {"HA", d.atoms[1].id}, {"HB", d.atoms[2].id}};
-        d.residues = {water};
+        water.atoms = {{"O", d.atomAt(0).id}, {"HA", d.atomAt(1).id}, {"HB", d.atomAt(2).id}};
+        d.addResidue(water);
         w.loadDocument(d);
         w.showCoordinateTable();
         auto *t = table(w);
@@ -1049,7 +1057,7 @@ class CoordinatesTest : public QObject {
         QCOMPARE(header->visualIndex(0), 1);
         QCOMPARE(header->visualIndex(7), 2);
         QCOMPARE(item(t, 1, 7)->text(), QString("HOH 1 · HA"));
-        QCOMPARE(atomPlace(w.document(), d.atoms[2].id), QString("HOH 1 · HB"));
+        QCOMPARE(atomPlace(w.document(), d.atomAt(2).id), QString("HOH 1 · HB"));
         QVERIFY(t->isColumnHidden(8));
         auto *filter = w.findChild<QLineEdit *>("coordinateFilter");
         filter->setText("h2");
@@ -1060,7 +1068,7 @@ class CoordinatesTest : public QObject {
         filter->clear();
         // The selection bar shows the selection, and measures it only while the 3D view (with its
         // measurement panel) is hidden. Acting on the selection is for the pages at the right.
-        w.setSelection({d.atoms[1].id, d.atoms[0].id});
+        w.setSelection({d.atomAt(1).id, d.atomAt(0).id});
         QCOMPARE(w.findChild<QLabel *>("coordinateSelectionTitle")->text(), QString("2 原子を選択"));
         QVERIFY(w.findChild<QLabel *>("coordinateSelectionAtom0")->text().contains("HOH 1 · HA"));
         auto *measurement = w.findChild<QLabel *>("coordinateMeasurement");
@@ -1068,7 +1076,7 @@ class CoordinatesTest : public QObject {
         button(w, "moleculeLayout_table")->click();
         QVERIFY(!measurement->isHidden());
         QCOMPARE(measurement->text(),
-                 QString("距離 %1 Å").arg(measure(d, {d.atoms[1].id, d.atoms[0].id}), 0, 'f', 4));
+                 QString("距離 %1 Å").arg(measure(d, {d.atomAt(1).id, d.atomAt(0).id}), 0, 'f', 4));
         button(w, "moleculeLayout_both")->click();
         QVERIFY(measurement->isHidden());
         for (auto *name :
@@ -1076,17 +1084,18 @@ class CoordinatesTest : public QObject {
             QVERIFY(!button(w, name));
         // The pages at the right fix and ghost the selection; the table shows it.
         button(w, "fixSelectedAtoms")->click();
-        QVERIFY(w.document().atoms[0].fixed && w.document().atoms[1].fixed && !w.document().atoms[2].fixed);
+        QVERIFY(w.document().atomAt(0).fixed && w.document().atomAt(1).fixed &&
+                !w.document().atomAt(2).fixed);
         QCOMPARE(w.history()->count(), 1);
         QVERIFY(item(t, 0, 0)->data(Qt::UserRole + 1).toBool()); // The lock in the atom cell.
         QVERIFY(!(item(t, 0, 1)->flags() & Qt::ItemIsEditable));
         button(w, "ghostSelectedAtoms")->click();
-        QVERIFY(w.document().atoms[0].ghost && w.document().atoms[1].ghost);
+        QVERIFY(w.document().atomAt(0).ghost && w.document().atomAt(1).ghost);
         QCOMPARE(item(t, 0, 5)->checkState(), Qt::Checked);
         action(w, "copyNwchemGeometry")->trigger();
         QVERIFY(QApplication::clipboard()->text().contains("bqO"));
         button(w, "unfixSelectedAtoms")->click();
-        QVERIFY(!w.document().atoms[0].fixed && !w.document().atoms[1].fixed);
+        QVERIFY(!w.document().atomAt(0).fixed && !w.document().atomAt(1).fixed);
         // "座標（1原子）" waits while the table shows the same values.
         auto *position = w.findChild<QWidget *>("moleculeCard_座標（1原子）");
         QVERIFY(position->isHidden());
@@ -1116,23 +1125,23 @@ class CoordinatesTest : public QObject {
         QCOMPARE(t->model()->headerData(9, Qt::Horizontal).toString(), QString("形式電荷"));
         QCOMPARE(item(t, 0, 9)->text(), QString("0"));
         item(t, 0, 9)->setText("-1");
-        QCOMPARE(w.document().atoms[0].charge, -1);
+        QCOMPARE(w.document().atomAt(0).charge, -1);
         item(t, 0, 10)->setText("1");
-        QCOMPARE(w.document().atoms[0].radical, 1);
+        QCOMPARE(w.document().atomAt(0).radical, 1);
         item(t, 1, 11)->setText(" HW1 ");
-        QCOMPARE(w.document().atoms[1].name, QString("HW1"));
+        QCOMPARE(w.document().atomAt(1).name, QString("HW1"));
         QCOMPARE(w.history()->count(), 3);
         // Invalid values are refused with a message and leave the document as it was.
         item(t, 0, 10)->setText("9");
-        QCOMPARE(w.document().atoms[0].radical, 1);
+        QCOMPARE(w.document().atomAt(0).radical, 1);
         QVERIFY(!w.findChild<QLabel *>("coordinateMessage")->isHidden());
         QCOMPARE(item(t, 0, 10)->text(), QString("1"));
         item(t, 0, 9)->setText("x");
-        QCOMPARE(w.document().atoms[0].charge, -1);
+        QCOMPARE(w.document().atomAt(0).charge, -1);
         QCOMPARE(w.history()->count(), 3);
         w.history()->undo();
-        QCOMPARE(w.document().atoms[1].name, d.atoms[1].name);
-        QCOMPARE(item(t, 1, 11)->text(), d.atoms[1].name);
+        QCOMPARE(w.document().atomAt(1).name, d.atomAt(1).name);
+        QCOMPARE(item(t, 1, 11)->text(), d.atomAt(1).name);
         // The columns stay as chosen (a preference of the table).
         button(w, "coordinateAttributeColumns")->click();
         QVERIFY(t->isColumnHidden(9));
@@ -1174,7 +1183,7 @@ class CoordinatesTest : public QObject {
         QDropEvent drop(QPointF(5, 5), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
         QApplication::sendEvent(panel, &drop);
         QTRY_VERIFY(w.hasCandidate());
-        QCOMPARE(w.displayDocument().atoms.size(), 2);
+        QCOMPARE(w.displayDocument().atomCount(), 2);
         w.cancelCandidate();
         // Without atoms the table gives way to what to do first.
         auto *empty = w.findChild<QWidget *>("coordinateEmpty");
@@ -1189,9 +1198,9 @@ class CoordinatesTest : public QObject {
     void importPreservesEnvelopeAndSettings() {
         MainWindow w;
         auto d = water();
-        d.charge = 1;
-        d.multiplicity = 2;
-        d.data["nwchem"] = QJsonObject{{"geometry_units", "bohr"}, {"future", 42}};
+        d.setCharge(1);
+        d.setMultiplicity(2);
+        d.setDataEntry("nwchem", QJsonObject{{"geometry_units", "bohr"}, {"future", 42}});
         w.loadDocument(d);
         auto *panel = w.findChild<CoordinatesPanel *>();
         auto imported = Document::fromXyz("2\nH2\nH 0 0 0\nH 0 0 0.74\n");
@@ -1199,28 +1208,28 @@ class CoordinatesTest : public QObject {
         QVERIFY(w.hasCandidate());
         QCOMPARE(w.document().toJson(), d.toJson());
         w.confirmCandidate();
-        QCOMPARE(w.document().atoms.size(), 2);
-        QCOMPARE(w.document().envelope, d.envelope);
-        QCOMPARE(w.document().charge, 1);
-        QCOMPARE(w.document().multiplicity, 2);
-        QCOMPARE(w.document().data["nwchem"], d.data["nwchem"]);
+        QCOMPARE(w.document().atomCount(), 2);
+        QCOMPARE(w.document().envelope(), d.envelope());
+        QCOMPARE(w.document().charge(), 1);
+        QCOMPARE(w.document().multiplicity(), 2);
+        QCOMPARE(w.document().data()["nwchem"], d.data()["nwchem"]);
         auto roundtrip = Document::fromProject(w.document().project());
-        QCOMPARE(roundtrip.data["nwchem"], d.data["nwchem"]);
-        QCOMPARE(roundtrip.envelope["result_reference"], d.envelope["result_reference"]);
+        QCOMPARE(roundtrip.data()["nwchem"], d.data()["nwchem"]);
+        QCOMPARE(roundtrip.envelope()["result_reference"], d.envelope()["result_reference"]);
         w.history()->undo();
         QCOMPARE(w.document().toJson(), d.toJson());
-        w.edit("fix", [](Document &d) { d.atoms[0].fixed = true; });
+        w.edit("fix", [](Document &d) { d.updateAtomAt(0, [](Atom &a) { a.fixed = true; }); });
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, panel->previewStructure(imported));
         QVERIFY(!w.hasCandidate());
-        QCOMPARE(w.document().atoms.size(), 3);
+        QCOMPARE(w.document().atomCount(), 3);
     }
     void nwchemExportAndSettings() {
         auto d = water();
-        d.atoms[1].isotope = 2;
-        d.atoms[0].fixed = true;
+        d.updateAtomAt(1, [](Atom &a) { a.isotope = 2; });
+        d.updateAtomAt(0, [](Atom &a) { a.fixed = true; });
         auto ghost = coordinateAtom("@C", {"3", "0", "0"}, "13", CoordinateUnit::Angstrom);
         ghost.charge = -1; // Formal charge must never become a nuclear charge override.
-        d.atoms << ghost;
+        d.addAtom(ghost);
         const auto text = nwchemGeometry(d, CoordinateUnit::Angstrom);
         QVERIFY(text.contains("geometry units angstrom nocenter noautosym noautoz angstrom_to_au"));
         QVERIFY(text.contains("mass 2.014"));
@@ -1229,7 +1238,10 @@ class CoordinatesTest : public QObject {
         QVERIFY(text.contains("bqC library C <basis-name>"));
         QVERIFY(text.contains("constraints\n  clear\n  fix atom 1\nend"));
         QVERIFY(!text.contains("charge -1"));
-        std::reverse(d.atoms.begin(), d.atoms.end());
+        QVector<int> order(d.atomCount());
+        std::iota(order.begin(), order.end(), 0);
+        std::reverse(order.begin(), order.end());
+        d.reorderAtoms(order);
         QVERIFY(nwchemGeometry(d, CoordinateUnit::Bohr).contains("fix atom 4"));
         MainWindow w;
         w.loadDocument(d);
@@ -1238,9 +1250,9 @@ class CoordinatesTest : public QObject {
         auto *copy = action(w, "copyNwchemGeometry");
         QCOMPARE(copy->text(), QString("NWChem座標ブロックをコピー（Å）"));
         units->setCurrentIndex(units->findData("bohr"));
-        QCOMPARE(w.document().data["nwchem"].toObject()["geometry_units"], QJsonValue("bohr"));
+        QCOMPARE(w.document().data()["nwchem"].toObject()["geometry_units"], QJsonValue("bohr"));
         QCOMPARE(copy->text(), QString("NWChem座標ブロックをコピー（Bohr）"));
-        QCOMPARE(w.document().atoms[0].position, d.atoms[0].position);
+        QCOMPARE(w.document().atomAt(0).position, d.atomAt(0).position);
         copy->trigger();
         const auto copied = QApplication::clipboard()->text();
         QCOMPARE(copied, nwchemGeometry(w.document(), CoordinateUnit::Bohr));

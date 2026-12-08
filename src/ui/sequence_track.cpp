@@ -92,16 +92,16 @@ QChar residueLetter(const Residue &residue) {
 QVector<SequenceToken> sequenceTokens(const Document &document) {
     // Chains by the name in the structure file (residues keep an ID of their chain), else by number.
     QStringList chains;
-    QHash<QString, int> chainIndex;
-    for (const auto &r : document.residues)
+    QHash<ChainId, int> chainIndex;
+    for (const auto &r : document.residues())
         if (!chainIndex.contains(r.chain)) {
-            chainIndex.insert(r.chain, chains.size());
+            chainIndex.insert(r.chain, int(chains.size()));
             const auto name = r.metadata["pdb_chain"].toString();
             chains << (name.isEmpty() ? QString::number(chains.size() + 1) : name);
         }
     QVector<const Residue *> order;
-    order.reserve(document.residues.size());
-    for (const auto &r : document.residues)
+    order.reserve(document.residues().size());
+    for (const auto &r : document.residues())
         order << &r;
     std::stable_sort(order.begin(), order.end(), [&](const Residue *a, const Residue *b) {
         const int ca = chainIndex.value(a->chain), cb = chainIndex.value(b->chain);
@@ -248,16 +248,16 @@ void SequenceStrip::layoutTokens() {
     update();
 }
 void SequenceStrip::refreshStates() {
-    const QSet<QString> chosen(selectedAtoms.begin(), selectedAtoms.end());
+    const QSet<AtomId> chosen(selectedAtoms.begin(), selectedAtoms.end());
     states.fill(0, list.size());
     for (int i = 0; !chosen.isEmpty() && i < list.size(); ++i) {
         const auto &atoms = list[i].atoms;
         const auto count =
-            std::count_if(atoms.begin(), atoms.end(), [&](const auto &id) { return chosen.contains(id); });
+            std::count_if(atoms.begin(), atoms.end(), [&](AtomId id) { return chosen.contains(id); });
         states[i] = !count ? 0 : count == atoms.size() ? 2 : 1;
     }
 }
-void SequenceStrip::setSelection(const Ids &atoms) {
+void SequenceStrip::setSelection(const AtomIds &atoms) {
     const bool changed = atoms != selectedAtoms;
     selectedAtoms = atoms;
     refreshStates();
@@ -553,7 +553,7 @@ void SequenceStrip::wheelEvent(QWheelEvent *event) {
     event->accept();
 }
 void SequenceStrip::select(int from, int to) {
-    Ids atoms;
+    AtomIds atoms;
     for (int i = std::min(from, to); i <= std::max(from, to); ++i)
         atoms += list[i].atoms;
     request(atoms);
@@ -561,17 +561,17 @@ void SequenceStrip::select(int from, int to) {
 void SequenceStrip::toggle(int index) {
     auto atoms = selectedAtoms;
     if (states.value(index) == 2) {
-        const QSet<QString> remove(list[index].atoms.begin(), list[index].atoms.end());
-        atoms.removeIf([&](const QString &id) { return remove.contains(id); });
+        const QSet<AtomId> remove(list[index].atoms.begin(), list[index].atoms.end());
+        atoms.removeIf([&](AtomId id) { return remove.contains(id); });
     } else {
-        const QSet<QString> have(atoms.begin(), atoms.end());
-        for (const auto &id : list[index].atoms)
+        const QSet<AtomId> have(atoms.begin(), atoms.end());
+        for (AtomId id : list[index].atoms)
             if (!have.contains(id))
                 atoms << id;
     }
     request(atoms);
 }
-void SequenceStrip::request(const Ids &atoms) {
+void SequenceStrip::request(const AtomIds &atoms) {
     emitting = true;
     emit selectionRequested(atoms);
     emitting = false;
@@ -639,7 +639,7 @@ void SequenceTrack::setCollapsed(bool collapsed) {
 }
 void SequenceTrack::setDocument(const Document &document) {
     const auto tokens = sequenceTokens(document);
-    residues = document.residues.size();
+    residues = int(document.residues().size());
     chainStarts.clear();
     for (int i = 0; i < tokens.size(); ++i)
         if (!i || tokens[i].chainIndex != tokens[i - 1].chainIndex)
@@ -675,7 +675,7 @@ void SequenceTrack::setDocument(const Document &document) {
     setVisible(!tokens.isEmpty());
     refreshSummary();
 }
-void SequenceTrack::setSelection(const Ids &atoms) {
+void SequenceTrack::setSelection(const AtomIds &atoms) {
     sequence->setSelection(atoms);
     refreshSummary();
 }

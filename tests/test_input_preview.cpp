@@ -41,9 +41,9 @@ class InputPreviewTest : public QObject {
     }
     void nativeTabReadOnlyCopyAndSave() {
         auto d = water();
-        d.envelope["execution"] = QJsonObject{{"legacy_exe", "preserved"}};
-        d.envelope["result_reference"] = QJsonObject{{"job_dir", "old-result"}};
-        d.data["future_field"] = QJsonObject{{"value", 42}};
+        d.setEnvelopeEntry("execution", QJsonObject{{"legacy_exe", "preserved"}});
+        d.setEnvelopeEntry("result_reference", QJsonObject{{"job_dir", "old-result"}});
+        d.setDataEntry("future_field", QJsonObject{{"value", 42}});
         MainWindow w;
         w.loadDocument(d);
         const auto before = w.document().project();
@@ -90,7 +90,13 @@ class InputPreviewTest : public QObject {
         QCOMPARE(text(w)->toPlainText(), original);
         w.history()->redo();
         QVERIFY(text(w)->toPlainText().contains("task dft energy"));
-        w.edit("move candidate", [](Document &d) { d.atoms[1].position.x() += 0.1; }, true);
+        w.edit(
+            "move candidate",
+            [](Document &d) {
+                const auto &a = d.atomAt(1);
+                d.setAtomPosition(a.id, a.position + Vec(0.1, 0, 0));
+            },
+            true);
         QCOMPARE(text(w)->toPlainText(), nwchemInput(w.displayDocument()));
         QVERIFY(!widget<QPushButton>(w, "inputPreviewCopy")->isEnabled());
         const auto path = files.filePath("protect.nw");
@@ -100,11 +106,17 @@ class InputPreviewTest : public QObject {
         w.cancelCandidate();
         QCOMPARE(text(w)->toPlainText(), nwchemInput(w.document()));
         QVERIFY(widget<QPushButton>(w, "inputPreviewSave")->isEnabled());
-        w.edit("confirm candidate", [](Document &d) { d.atoms[1].position.x() += 0.2; }, true);
+        w.edit(
+            "confirm candidate",
+            [](Document &d) {
+                const auto &a = d.atomAt(1);
+                d.setAtomPosition(a.id, a.position + Vec(0.2, 0, 0));
+            },
+            true);
         w.confirmCandidate();
         QCOMPARE(text(w)->toPlainText(), nwchemInput(w.document()));
         QVERIFY(widget<QPushButton>(w, "inputPreviewSave")->isEnabled());
-        w.edit("invalid spin", [](Document &d) { d.multiplicity = 2; });
+        w.edit("invalid spin", [](Document &d) { d.setMultiplicity(2); });
         QVERIFY(text(w)->toPlainText().isEmpty());
         QVERIFY(!widget<QPushButton>(w, "inputPreviewSave")->isEnabled());
         QVERIFY(widget<QTextBrowser>(w, "inputPreviewDiagnostics")->toPlainText().contains("多重度"));
@@ -316,7 +328,7 @@ class InputPreviewTest : public QObject {
         auto d = water();
         auto invalid = nwchemSettings(d);
         invalid["memory_mb"] = 1; // Below the least memory: an error of the settings.
-        d.data["nwchem"] = invalid;
+        d.setDataEntry("nwchem", invalid);
         MainWindow w;
         w.loadDocument(d);
         w.show();

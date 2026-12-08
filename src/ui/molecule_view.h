@@ -28,7 +28,7 @@ class MoleculeView : public QWidget {
     static void configureDefaultSurfaceFormat();
     QString rendererName() const;
     void setDocument(const Document &d);
-    void setSelection(const Ids &ids);
+    void setSelection(const AtomIds &ids);
     void setSurface(const QVector<SurfaceTriangle> &triangles, const QVector<QColor> &colors = {});
     void setOverlayLines(const QVector<std::pair<Vec, Vec>> &lines) {
         overlayLines = lines;
@@ -53,28 +53,28 @@ class MoleculeView : public QWidget {
         return displayStyle;
     }
     // Atoms left out of the picture (view only; they stay in the molecule and calculations).
-    void setHidden(const QSet<QString> &ids);
-    const QSet<QString> &hiddenAtoms() const {
+    void setHidden(const QSet<AtomId> &ids);
+    const QSet<AtomId> &hiddenAtoms() const {
         return hidden;
     }
     // Measurements kept on screen: 2–4 ordered atom IDs each, drawn with their current value.
-    void setMonitors(const QVector<Ids> &list) {
+    void setMonitors(const QVector<AtomIds> &list) {
         monitors = list;
         scheduleOverlay();
     }
-    QVector<Ids> monitorList() const {
+    QVector<AtomIds> monitorList() const {
         return monitors;
     }
     void setHydrogenBonds(bool on);
     // Hydrogen bonds X–H···Y (X, Y = N, O, F) found by distance and angle in the shown molecule.
-    QVector<std::pair<QString, QString>> hydrogenBonds() const {
+    QVector<std::pair<AtomId, AtomId>> hydrogenBonds() const {
         return hbonds;
     }
     void setEmptyMessage(const QString &message) {
         emptyMessage = message;
         scheduleRender();
     }
-    Ids selection() const {
+    AtomIds selection() const {
         return selected;
     }
     const Document &documentRef() const {
@@ -102,8 +102,8 @@ class MoleculeView : public QWidget {
         return labelMode;
     }
     // Candidate changes: atoms that would be removed (drawn at their old place), added or moved.
-    void setChanges(const QVector<std::pair<Vec, QString>> &removed, const QSet<QString> &added,
-                    const QSet<QString> &moved) {
+    void setChanges(const QVector<std::pair<Vec, QString>> &removed, const QSet<AtomId> &added,
+                    const QSet<AtomId> &moved) {
         removedAtoms = removed;
         addedAtoms = added;
         movedAtoms = moved;
@@ -113,8 +113,8 @@ class MoleculeView : public QWidget {
         tool = t;
     }
     // The atoms a drag with the move tool carries along (set when dragStarted is emitted).
-    void setDragAtoms(const Ids &ids) {
-        dragAtoms = QSet<QString>(ids.begin(), ids.end());
+    void setDragAtoms(const AtomIds &ids) {
+        dragAtoms = QSet<AtomId>(ids.begin(), ids.end());
     }
     void setShowHydrogens(bool value) {
         showHydrogens = value;
@@ -137,8 +137,8 @@ class MoleculeView : public QWidget {
         refreshColors();
         scheduleRender();
     }
-    QColor atomColor(const QString &id) const {
-        return atomColors.value(atomIndices.value(id, -1));
+    QColor atomColor(AtomId id) const {
+        return atomColors.value(doc.indexOf(id));
     }
     // The line of the backbone style: pairs of atom indices.
     const QVector<std::pair<int, int>> &traceSegments() const {
@@ -151,14 +151,15 @@ class MoleculeView : public QWidget {
         aminoHandles = value;
         scheduleOverlay();
     }
-    QPointF atomScreenPosition(const QString &id) const;
+    QPointF atomScreenPosition(AtomId id) const;
     Vec worldPosition(const QPointF &p) const;
     // The handles to click beside the molecule, where they are in the view now: the free sites of the
-    // coordination centers (site >= 0, owner = the center's atom ID) and, while an amino acid is placed,
-    // the termini of the residues (site < 0, owner = residue ID).
+    // coordination centers (site >= 0, center = the center's atom ID) and, while an amino acid is placed,
+    // the termini of the residues (site < 0, residue = residue ID).
     struct Marker {
         QPointF point;
-        QString owner;
+        AtomId center;
+        ResidueId residue;
         int site = -1;
         bool n = false;
     };
@@ -169,18 +170,18 @@ class MoleculeView : public QWidget {
   signals:
     // The user rotated the view with the mouse or a +X/+Y/+Z button (not from setAngles).
     void orientationChanged();
-    void atomClicked(QString id, Qt::KeyboardModifiers modifiers);
+    void atomClicked(mf::AtomId id, Qt::KeyboardModifiers modifiers);
     void blankClicked(mf::Vec position);
-    void bondClicked(QString a, QString b);
-    void siteClicked(QString center, int site);
-    void terminusClicked(QString residue, bool nTerminal);
+    void bondClicked(mf::AtomId a, mf::AtomId b);
+    void siteClicked(mf::AtomId center, int site);
+    void terminusClicked(mf::ResidueId residue, bool nTerminal);
     // Move tool: a drag starts on this atom (the receiver answers with setDragAtoms), then ends.
-    void dragStarted(QString id);
-    void atomDragged(QString id, mf::Vec delta);
-    void rectangleSelected(mf::Ids ids, bool append);
-    void templateDropped(QString key, QString atom, mf::Vec position, QString center, int site,
-                         QString residue, bool nTerminal);
-    void contextRequested(QPoint globalPosition, QString atom);
+    void dragStarted(mf::AtomId id);
+    void atomDragged(mf::AtomId id, mf::Vec delta);
+    void rectangleSelected(mf::AtomIds ids, bool append);
+    void templateDropped(QString key, mf::AtomId atom, mf::Vec position, mf::AtomId center, int site,
+                         mf::ResidueId residue, bool nTerminal);
+    void contextRequested(QPoint globalPosition, mf::AtomId atom);
     void shortcut(int key);
 
   protected:
@@ -197,8 +198,8 @@ class MoleculeView : public QWidget {
 
   private:
     Document doc;
-    Ids selected;
-    QSet<QString> selectedIds; // The same atoms, for lookups while drawing.
+    AtomIds selected;
+    QSet<AtomId> selectedIds; // The same atoms, for lookups while drawing.
     EditorTool tool = EditorTool::Select;
     QString colorMode = "element";
     QColor uniformColor = Qt::gray;
@@ -207,10 +208,10 @@ class MoleculeView : public QWidget {
     Mat orientation = Mat::Identity(); // Camera rotation; mouse drags turn it about screen axes.
     QString labelMode = "all";
     QVector<std::pair<Vec, QString>> removedAtoms;
-    QSet<QString> addedAtoms, movedAtoms;
+    QSet<AtomId> addedAtoms, movedAtoms;
     QPointF pan, press, last;
-    QString pressedAtom;
-    QSet<QString> dragAtoms;
+    AtomId pressedAtom;
+    QSet<AtomId> dragAtoms;
     std::optional<Document> dragOrigin; // The document before a move-tool drag shown in progress.
     bool showHydrogens = true, showIndices = true, aminoHandles = false, dragging = false, boxing = false;
     Qt::MouseButton pressedButton = Qt::NoButton;
@@ -220,17 +221,17 @@ class MoleculeView : public QWidget {
     QVector<std::pair<Vec, Vec>> overlayLines;
     QVector<std::pair<Vec, Vec>> arrows;
     QString displayStyle = "ball_and_stick";
-    QSet<QString> hidden;
-    QVector<Ids> monitors;
+    QSet<AtomId> hidden;
+    QVector<AtomIds> monitors;
     bool showHydrogenBonds = false;
     // Painting a figure (renderImage): its background, and no marks of editing.
     bool figure = false;
     ImageBackground figureBackground = ImageBackground::Screen;
-    QVector<std::pair<QString, QString>> hbonds; // (hydrogen, acceptor)
+    QVector<std::pair<AtomId, AtomId>> hbonds; // (hydrogen, acceptor)
     void findHydrogenBonds();
     // The atoms of polymer residues that the backbone style leaves out, its line and the atoms it runs
     // through.
-    QSet<QString> traced;
+    QSet<AtomId> traced;
     QVector<std::pair<int, int>> trace;
     QVector<bool> traceNodes;
     void indexTrace();
@@ -251,7 +252,6 @@ class MoleculeView : public QWidget {
     bool moleculeDirty = true, surfaceDirty = true;
     bool positionsDirty = false; // Only atom positions changed since the scene was built.
     QVector<QColor> atomColors;
-    QHash<QString, int> atomIndices;
     QVector<std::pair<int, int>> bondEnds; // The atom indices of each bond (−1: no such atom).
     QVector<bool> bondedAtoms;             // Wireframe draws atoms only where no bond line shows them.
     QVector<double> vdwRadii;              // Van der Waals radii (Å), for the spacefill style.
@@ -266,7 +266,7 @@ class MoleculeView : public QWidget {
     void paintContents(QPainter &painter, bool overlayOnly);
     Mat camera() const;
     QPointF project(const Vec &p) const;
-    QString hitAtom(const QPointF &p) const;
+    AtomId hitAtom(const QPointF &p) const;
     const Bond *hitBond(const QPointF &p) const;
     std::optional<Marker> hitMarker(const QPointF &p) const;
 };

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "ui/template_delegate.h"
+#include "editing/library.h"
 #include "foundation/i18n.h"
 #include "model/document.h"
 #include "ui/theme.h"
 #include <QApplication>
+#include <QCryptographicHash>
+#include <QDataStream>
 #include <QFontMetrics>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
+#include <QIODevice>
 #include <QListView>
 #include <QPainter>
 #include <QSet>
@@ -22,7 +23,7 @@ constexpr int minimumTile = 70;
 bool fullWidth(const QModelIndex &index) {
     return index.data(TemplateDelegate::HeadingRole).toBool() ||
            (index.data(TemplateDelegate::ElementRole).toString().isEmpty() &&
-            index.data(TemplateDelegate::TemplateRole).toJsonObject()["atoms"].toArray().isEmpty());
+            index.data(TemplateDelegate::TemplateRole).value<Template>().isEmpty());
 }
 // The width a row of tiles may use: the list's viewport less the spacing at both ends, and less
 // the room QListView keeps for a vertical scroll bar when it wraps items into rows.
@@ -62,23 +63,38 @@ QIcon elementThumbnail(const Element &e, const QFont &font, qreal ratio) {
     return QIcon(pixmap);
 }
 
-QIcon thumbnail(const QJsonObject &t, qreal ratio) {
+QByteArray templateIconKey(const Template &t, qreal ratio) {
+    if (!t.isCustom())
+        return t.id.toUtf8() + '/' + QByteArray::number(ratio);
+    // Include contents so reloading a custom part with the same ID updates its icon.
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    QByteArray buf;
+    QDataStream out(&buf, QIODevice::WriteOnly);
+    out << t.id << qint32(t.atoms.size()) << qint32(t.bonds.size()) << qint32(t.connections.size());
+    for (const auto &a : t.atoms)
+        out << a.element << a.position.x() << a.position.y();
+    for (const auto &b : t.bonds)
+        out << qint32(b.a) << qint32(b.b);
+    for (int c : t.connections)
+        out << qint32(c);
+    hash.addData(buf);
+    return "custom/" + hash.result().toHex() + '/' + QByteArray::number(ratio);
+}
+
+QIcon thumbnail(const Template &t, qreal ratio) {
     QPixmap pixmap(qRound(thumbnailSize.width() * ratio), qRound(thumbnailSize.height() * ratio));
     pixmap.setDevicePixelRatio(ratio);
     pixmap.fill(Qt::transparent);
-    const auto atoms = t["atoms"].toArray();
+    if (t.atoms.isEmpty())
+        return QIcon(pixmap);
     QVector<QPointF> points;
+    points.reserve(t.atoms.size());
     QPointF center;
-    for (const auto &v : atoms) {
-        auto position = v.toObject()["position"].toArray();
-        if (position.size() < 2)
-            return QIcon(pixmap);
-        QPointF point(position[0].toDouble(), position[1].toDouble());
+    for (const auto &a : t.atoms) {
+        const QPointF point(a.position.x(), a.position.y());
         points << point;
         center += point;
     }
-    if (points.isEmpty())
-        return QIcon(pixmap);
     center /= points.size();
     qreal minX = points.first().x(), maxX = minX, minY = points.first().y(), maxY = minY;
     for (const auto &point : points) {
@@ -93,17 +109,12 @@ QIcon thumbnail(const QJsonObject &t, qreal ratio) {
     QPainter painter(&pixmap);
     painter.setRenderHint(QPainter::Antialiasing);
     painter.setPen(QPen(QColor("#94a3b8"), 1));
-    for (const auto &v : t["bonds"].toArray()) {
-        const auto bond = v.toObject();
-        int a = bond["a"].toInt(-1), b = bond["b"].toInt(-1);
-        if (a >= 0 && a < points.size() && b >= 0 && b < points.size())
-            painter.drawLine(points[a], points[b]);
-    }
-    QSet<int> connections;
-    for (const auto &v : t["connections"].toArray())
-        connections.insert(v.toInt());
-    for (int i = 0; i < atoms.size(); ++i) {
-        if (atoms[i].toObject()["element"] == "H")
+    for (const auto &bond : t.bonds)
+        if (bond.a >= 0 && bond.a < points.size() && bond.b >= 0 && bond.b < points.size())
+            painter.drawLine(points[bond.a], points[bond.b]);
+    QSet<int> connections(t.connections.begin(), t.connections.end());
+    for (int i = 0; i < t.atoms.size(); ++i) {
+        if (t.atoms[i].element == "H")
             continue;
         painter.setBrush(QColor(connections.contains(i) ? "#16a34a" : "#475569"));
         painter.drawEllipse(points[i], 3, 3);
@@ -132,11 +143,10 @@ void TemplateDelegate::initStyleOption(QStyleOptionViewItem *option, const QMode
         option->features |= QStyleOptionViewItem::HasDecoration;
         return;
     }
-    const auto t = index.data(TemplateRole).toJsonObject();
-    if (t["atoms"].toArray().isEmpty())
+    const auto t = index.data(TemplateRole).value<Template>();
+    if (t.isEmpty())
         return;
-    // Include contents so reloading a custom part with the same ID updates its icon.
-    const auto key = QJsonDocument(t).toJson(QJsonDocument::Compact) + '/' + QByteArray::number(ratio);
+    const auto key = templateIconKey(t, ratio);
     auto *icon = icons.object(key);
     if (!icon) {
         icon = new QIcon(thumbnail(t, ratio));

@@ -7,8 +7,8 @@
 // fifth column gives an isotope (a whole number) or a mass.
 namespace mf {
 QString Document::xyz() const {
-    QString s = QString::number(atoms.size()) + "\nMolForma | " + formula() + " | angstrom\n";
-    for (const auto &a : atoms)
+    QString s = QString::number(m_atoms.size()) + "\nMolForma | " + formula() + " | angstrom\n";
+    for (const auto &a : m_atoms)
         s += QString("%1 %2 %3 %4%5\n")
                  .arg((a.ghost ? "@" : "") + a.element)
                  .arg(a.position.x(), 0, 'f', 10)
@@ -63,7 +63,7 @@ Document Document::fromXyz(const QString &text) {
                              .arg(QString::number(i + 3), lines[i + 2].trimmed()));
             }
         }
-        d.atoms.append(a);
+        d.addAtom(std::move(a));
     }
     for (int i = n + 2; i < lines.size(); ++i)
         if (!lines[i].trimmed().isEmpty())

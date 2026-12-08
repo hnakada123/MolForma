@@ -72,7 +72,7 @@ AttributesPage::AttributesPage(EditorContext &editorServices, UiServices &uiServ
         enableWithSelection(b, 1);
     }
 }
-void AttributesPage::fixAtoms(const Ids &ids, bool fixed) {
+void AttributesPage::fixAtoms(const AtomIds &ids, bool fixed) {
     AtomProperties properties;
     properties.fixed = fixed;
     editorContext.edit(fixed ? tr("選択原子を固定") : tr("選択原子の固定を解除"),

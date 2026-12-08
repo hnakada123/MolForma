@@ -176,7 +176,7 @@ double evaluate(const MoldenWavefunction &w, const QVector<QVector<MoldenTerm>> 
 } // namespace
 MoldenWavefunction moldenWavefunction(const QMap<QString, QStringList> &blocks, const Document &atoms,
                                       const QVector<QVector<double>> &coefficients, const QString &mode) {
-    if (atoms.atoms.isEmpty() || !blocks.contains("GTO") || coefficients.isEmpty())
+    if (atoms.isEmpty() || !blocks.contains("GTO") || coefficients.isEmpty())
         fail(tr("軌道の形状表示にはMOLDENの[Atoms]・[GTO]・[MO]が必要です。"));
     MoldenWavefunction w;
     QMap<QChar, int> angular;
@@ -207,7 +207,7 @@ MoldenWavefunction moldenWavefunction(const QMap<QString, QStringList> &blocks, 
         if (row.isEmpty())
             continue;
         if (row[0][0].isDigit()) {
-            atom = count(row[0], atoms.atoms.size()) - 1;
+            atom = count(row[0], atoms.atomCount()) - 1;
             if (row.size() > 2 || (row.size() == 2 && real(row[1]) != 0) || centers.contains(atom))
                 fail(tr("MOLDEN基底の中心指定が不正または重複しています。"));
             centers.insert(atom);
@@ -221,7 +221,7 @@ MoldenWavefunction moldenWavefunction(const QMap<QString, QStringList> &blocks, 
         if (row.size() == 3)
             real(row[2]); // Obsolete scale field; NWChem writes 0, standard writers use 1.
         MoldenShell s;
-        s.center = atoms.atoms[atom].position / BohrToAngstrom;
+        s.center = atoms.atomAt(atom).position / BohrToAngstrom;
         s.angularMomentum = label == "sp" ? 0 : l;
         auto p = s;
         p.angularMomentum = 1;

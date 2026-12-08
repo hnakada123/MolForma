@@ -157,7 +157,7 @@ NwchemImport importNwchemInput(const QString &text) {
         } else if (keyword == "charge") {
             double q;
             if (number(w.value(1), q) && q == std::floor(q) && std::abs(q) <= 1000)
-                d.charge = int(q);
+                d.setCharge(int(q));
         } else if (keyword == "memory") {
             // memory [total] <n> <unit> [heap <n> <unit>] [stack ...] [global ...]: MolForma keeps the
             // total in MB; without "total", heap + stack + global.
@@ -237,7 +237,7 @@ NwchemImport importNwchemInput(const QString &text) {
                     notes << tr("元素を判定できない中心を取り込みません: %1").arg(row[0]);
                     continue;
                 }
-                atomOfCenter[centers] = d.atoms.size();
+                atomOfCenter[centers] = d.atomCount();
                 Atom a;
                 a.element = symbol;
                 a.ghost = ghost;
@@ -248,7 +248,7 @@ NwchemImport importNwchemInput(const QString &text) {
                         if (number(row[k + 1], m) && m > 0)
                             a.mass = m;
                     }
-                d.atoms << a;
+                d.addAtom(std::move(a));
             }
         } else if (keyword == "basis") {
             QString name =
@@ -577,7 +577,7 @@ NwchemImport importNwchemInput(const QString &text) {
         else if (!QStringList{"echo", "print", "noprint", "scratch_dir", "permanent_dir"}.contains(keyword))
             notes << tr("取り込まない指示: %1").arg(lines[i].left(80));
     }
-    if (d.atoms.isEmpty())
+    if (d.isEmpty())
         fail(tr("NWChem入力にCartesian座標のGEOMETRYがありません。"));
     if (ordWavelengths.size() >= 2 && ordWavelengths.size() <= 50) {
         std::sort(ordWavelengths.begin(), ordWavelengths.end());
@@ -677,31 +677,32 @@ NwchemImport importNwchemInput(const QString &text) {
     if (!overrides.isEmpty())
         settings["basis_overrides"] = overrides;
     if (multiplicity > 0)
-        d.multiplicity = multiplicity;
+        d.setMultiplicity(multiplicity);
     // Store only values that differ from the defaults, as the calculation tab does.
     QJsonObject stored;
     const auto defaults = nwchemDefaults();
     for (auto it = settings.begin(); it != settings.end(); ++it)
         if (defaults[it.key()] != it.value())
             stored[it.key()] = it.value();
-    d.data["nwchem"] = stored;
+    d.setDataEntry("nwchem", stored);
     // Bonds and their orders from the geometry, as for XYZ files.
     perceiveBonds(d);
     for (int n : fixedAtoms)
         if (atomOfCenter.contains(n))
-            d.atoms[atomOfCenter[n]].fixed = true;
+            d.updateAtomAt(atomOfCenter[n], [](Atom &a) { a.fixed = true; });
     // The end of an NEB path, atom by atom in the same order as the geometry.
     if (!nebEnd.isEmpty()) {
-        bool same = nebEnd.size() == d.atoms.size();
+        bool same = nebEnd.size() == d.atomCount();
         QJsonObject end;
-        for (int i = 0; same && i < d.atoms.size(); ++i) {
-            same = nebEnd[i].element == d.atoms[i].element && nebEnd[i].ghost == d.atoms[i].ghost;
-            end[d.atoms[i].id] = vectorToJson(nebEnd[i].position);
+        for (int i = 0; same && i < d.atomCount(); ++i) {
+            const auto &atom = d.atomAt(i);
+            same = nebEnd[i].element == atom.element && nebEnd[i].ghost == atom.ghost;
+            end[d.externalId(atom.id)] = vectorToJson(nebEnd[i].position);
         }
         if (same) {
-            auto stored = d.data["nwchem"].toObject();
+            auto stored = d.data()["nwchem"].toObject();
             stored["neb_end"] = end;
-            d.data["nwchem"] = stored;
+            d.setDataEntry("nwchem", stored);
         } else
             notes << tr("NEBの終点（geometry endgeom）の原子が始点と一致しないため、終点を取り込みません。");
     }

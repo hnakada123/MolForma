@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 using namespace mf;
 
 // NWChem input without a window: the settings and their checks, the task plan, the generated input with
@@ -61,7 +62,7 @@ class NwchemTest : public QObject {
              {"task scf energy", "task scf gradient", "task scf energy"}}};
         for (const auto &[settings, expected] : cases) {
             auto d = water();
-            d.data["nwchem"] = settings;
+            d.setDataEntry("nwchem", settings);
             const auto report = validateNwchem(d);
             QVERIFY2(report.errors.isEmpty(), qPrintable(report.errors.join('\n')));
             QCOMPARE(nwchemTaskPlan(d).commands(), expected);
@@ -287,7 +288,7 @@ class NwchemTest : public QObject {
         auto d = water();
         set(d, "task", task);
         if (key.startsWith("scan2_"))
-            set(d, "scan2_atoms", idsToJson({d.atoms[0].id, d.atoms[1].id}));
+            set(d, "scan2_atoms", idsToJson({d.externalId(d.atomAt(0).id), d.externalId(d.atomAt(1).id)}));
         const auto rangeError = [&](const Document &document) {
             const auto check = validateNwchem(document);
             return std::any_of(check.diagnostics.begin(), check.diagnostics.end(), [&](const auto &item) {
@@ -369,10 +370,10 @@ class NwchemTest : public QObject {
         QVERIFY(nwchemInput(d).contains("geometry units angstrom nocenter noautosym angstrom_to_au "));
         set(d, "task", "optimize");
         auto fixed = d;
-        fixed.atoms[0].fixed = true;
+        fixed.updateAtomAt(0, [](Atom &a) { a.fixed = true; });
         QVERIFY(!nwchemAutoz(fixed) && nwchemInput(fixed).contains(" noautoz "));
         auto ghost = d;
-        ghost.atoms[2].ghost = true;
+        ghost.updateAtomAt(2, [](Atom &a) { a.ghost = true; });
         QVERIFY(!nwchemAutoz(ghost));
         auto cartesian = d;
         setNwchemAdvanced(cartesian, "driver_cartesian", true);
@@ -422,7 +423,7 @@ class NwchemTest : public QObject {
         set(d, "prop_epr", true);
         QVERIFY(errorContains(d, "ESR物性"));
         d = Document::fromXyz("2\nOH\nO 0 0 0\nH 0 0 .97\n");
-        d.multiplicity = 2;
+        d.setMultiplicity(2);
         set(d, "method", "dft");
         set(d, "relativistic", "zora");
         set(d, "prop_epr", true);
@@ -486,9 +487,9 @@ class NwchemTest : public QObject {
     }
     void spinAndReferenceCompatibility() {
         auto d = water();
-        d.charge = 1;
+        d.setCharge(1);
         QVERIFY(errorContains(d, "整合しません"));
-        d.multiplicity = 2;
+        d.setMultiplicity(2);
         QCOMPARE(validateNwchem(d).electrons, 9);
         QCOMPARE(validateNwchem(d).alpha, 5);
         QCOMPARE(validateNwchem(d).beta, 4);
@@ -505,8 +506,8 @@ class NwchemTest : public QObject {
         set(d, "reference", "auto");
         set(d, "method", "ccsd");
         QVERIFY(errorContains(d, "閉殻RHF"));
-        d.charge = 0;
-        d.multiplicity = 1;
+        d.setCharge(0);
+        d.setMultiplicity(1);
         for (const auto &method : {"ccsd", "ccsd(t)"}) {
             set(d, "method", method);
             const auto text = nwchemInput(d);
@@ -520,13 +521,13 @@ class NwchemTest : public QObject {
         QVERIFY(nwchemInput(d).contains("mp2\n  freeze atomic\nend"));
         set(d, "task", "frequencies");
         QVERIFY(nwchemInput(d).endsWith("task mp2 frequencies numerical\n"));
-        d.multiplicity = 12;
+        d.setMultiplicity(12);
         QVERIFY(errorContains(d, "整合しません"));
     }
     void basisCoverageAndEcp() {
         auto d = Document::fromXyz("1\nrubidium ion\nRb 0 0 0\n");
         set(d, "basis", "def2-svp");
-        d.charge = 1;
+        d.setCharge(1);
         QCOMPARE(validateNwchem(d).ecpElectrons, 28);
         QCOMPARE(validateNwchem(d).electrons, 8);
         QVERIFY(nwchemInput(d).contains("ecp\n  Rb library \"def2-ecp\"\nend"));
@@ -536,35 +537,35 @@ class NwchemTest : public QObject {
         QCOMPARE(validateNwchem(d).frozenOrbitals, 0);
         set(d, "freeze_core", false);
         QVERIFY(validateNwchem(d).errors.isEmpty());
-        d.atoms[0].element = "Hf";
-        d.charge = 0;
+        d.updateAtomAt(0, [](Atom &a) { a.element = "Hf"; });
+        d.setCharge(0);
         QCOMPARE(validateNwchem(d).ecpElectrons, 60);
         QCOMPARE(validateNwchem(d).electrons, 12);
-        d.atoms[0].element = "La";
-        d.charge = 1;
+        d.updateAtomAt(0, [](Atom &a) { a.element = "La"; });
+        d.setCharge(1);
         QCOMPARE(validateNwchem(d).ecpElectrons, 46);
         QCOMPARE(validateNwchem(d).electrons, 10);
-        d.atoms[0].element = "Ce";
+        d.updateAtomAt(0, [](Atom &a) { a.element = "Ce"; });
         QVERIFY(errorContains(d, "対応元素"));
         for (const auto &symbol : {"U", "Og"}) {
-            d.atoms[0].element = symbol;
-            d.charge = 0;
+            d.updateAtomAt(0, [&](Atom &a) { a.element = symbol; });
+            d.setCharge(0);
             QCOMPARE(validateNwchem(d).electrons, element(symbol).number);
             QVERIFY(nwchemGeometry(d, CoordinateUnit::Angstrom).contains(QString(symbol) + " "));
             QVERIFY(errorContains(d, "対応元素"));
             QVERIFY_THROWS_EXCEPTION(std::runtime_error, nwchemInput(d));
         }
-        d.atoms[0].element = "Kr";
-        d.charge = 0;
+        d.updateAtomAt(0, [](Atom &a) { a.element = "Kr"; });
+        d.setCharge(0);
         set(d, "basis", "6-31g");
         QVERIFY(errorContains(d, "対応元素"));
         set(d, "basis", "6-31g*");
         QVERIFY(validateNwchem(d).errors.isEmpty());
-        d.atoms[0].element = "K";
+        d.updateAtomAt(0, [](Atom &a) { a.element = "K"; });
         set(d, "basis", "cc-pvdz");
         QVERIFY(errorContains(d, "対応元素"));
         d = Document::fromXyz("1\nlithium ion\nLi 0 0 0\n");
-        d.charge = 1;
+        d.setCharge(1);
         set(d, "method", "mp2");
         set(d, "freeze_core", true);
         QVERIFY(errorContains(d, "相関電子が不足"));
@@ -572,11 +573,14 @@ class NwchemTest : public QObject {
     }
     void geometryGhostsAndFixedIds() {
         auto d = water();
-        d.atoms[0].fixed = true;
-        d.atoms[1].isotope = 2;
+        d.updateAtomAt(0, [](Atom &a) { a.fixed = true; });
+        d.updateAtomAt(1, [](Atom &a) { a.isotope = 2; });
         auto ghost = coordinateAtom("@C", {"0", "0", "3"}, "", CoordinateUnit::Angstrom);
-        d.atoms << ghost;
-        std::reverse(d.atoms.begin(), d.atoms.end());
+        d.addAtom(ghost);
+        QVector<int> order(d.atomCount());
+        std::iota(order.begin(), order.end(), 0);
+        std::reverse(order.begin(), order.end());
+        d.reorderAtoms(order);
         set(d, "geometry_units", "bohr");
         set(d, "task", "optimize");
         const auto text = nwchemInput(d);
@@ -589,20 +593,20 @@ class NwchemTest : public QObject {
         set(d, "task", "energy");
         QVERIFY(nwchemInput(d).contains("constraints\n  clear\n  fix atom 4\nend"));
         set(d, "task", "optimize");
-        for (auto &a : d.atoms)
-            a.fixed = !a.ghost;
+        for (int i = 0; i < d.atomCount(); ++i)
+            d.updateAtomAt(i, [](Atom &a) { a.fixed = !a.ghost; });
         QVERIFY(errorContains(d, "全原子が固定"));
-        for (auto &a : d.atoms)
-            a.fixed = a.element == "O";
+        for (int i = 0; i < d.atomCount(); ++i)
+            d.updateAtomAt(i, [](Atom &a) { a.fixed = a.element == "O"; });
         QVERIFY(text.contains("mass 2.014"));
         QVERIFY(!text.contains("Ghost basis required"));
         set(d, "task", "frequencies");
         QVERIFY(errorContains(d, "固定原子・ゴースト"));
-        for (auto &a : d.atoms)
-            a.ghost = true;
+        for (int i = 0; i < d.atomCount(); ++i)
+            d.updateAtomAt(i, [](Atom &a) { a.ghost = true; });
         QVERIFY(errorContains(d, "実原子"));
         d = water();
-        d.atoms[0].isotope = 999;
+        d.updateAtomAt(0, [](Atom &a) { a.isotope = 999; });
         QVERIFY(!validateNwchem(d).errors.isEmpty());
     }
     void solventAndExternalCharges() {
@@ -648,10 +652,10 @@ class NwchemTest : public QObject {
             QVERIFY_THROWS_EXCEPTION(std::runtime_error, nwchemInput(d));
         }
         auto d = water();
-        d.data["nwchem"] = "invalid";
+        d.setDataEntry("nwchem", "invalid");
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, nwchemInput(d));
         d = water();
-        d.charge = 2000;
+        d.setCharge(2000);
         QVERIFY(errorContains(d, "整数"));
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, setNwchemSetting(d, "charge", 0.5));
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, nwchemInput(Document()));
@@ -670,8 +674,8 @@ class NwchemTest : public QObject {
         QVERIFY(nwchemInput(d).contains("\ntddft\n  nroots 5\n  cis\nend\n"));
         // Open shells: unrestricted excited states, no singlet/triplet keywords.
         auto cation = d;
-        cation.charge = 1;
-        cation.multiplicity = 2;
+        cation.setCharge(1);
+        cation.setMultiplicity(2);
         QVERIFY(nwchemInput(cation).contains("  odft\n"));
         QVERIFY(nwchemInput(cation).contains("\ntddft\n  nroots 5\n  cis\nend\n"));
         QVERIFY(validateNwchem(cation).warnings.join('\n').contains("一重項・三重項を分けずに"));
@@ -748,7 +752,7 @@ class NwchemTest : public QObject {
         set(fit, "method", "dft");
         set(fit, "basis", "def2-svp");
         set(fit, "ri_j", true);
-        fit.atoms.append(coordinateAtom("He", {"0", "0", "3"}, "", CoordinateUnit::Angstrom, true));
+        fit.addAtom(coordinateAtom("He", {"0", "0", "3"}, "", CoordinateUnit::Angstrom, true));
         const auto text = nwchemInput(fit);
         QVERIFY(text.contains("\nbasis \"cd basis\" spherical\n  * library \"weigend coulomb fitting\"\n"
                               "  bqHe library He \"weigend coulomb fitting\"\nend\n"));
@@ -791,10 +795,10 @@ class NwchemTest : public QObject {
         }
         // The pasted basis replaces the library's for its element, also for its ghost.
         auto d = water();
-        d.atoms << d.atoms[1];
-        d.atoms.last().id = newId();
-        d.atoms.last().ghost = true;
-        d.atoms.last().position += Vec(0, 3, 0);
+        auto extra = d.atomAt(1);
+        extra.ghost = true;
+        extra.position += Vec(0, 3, 0);
+        d.addAtom(extra);
         set(d, "basis", "6-31g*");
         set(d, "basis_custom", hydrogen);
         QVERIFY2(validateNwchem(d).errors.isEmpty(), qPrintable(validateNwchem(d).errors.join('\n')));
@@ -844,7 +848,7 @@ class NwchemTest : public QObject {
     }
     void freeInternalCoordinates() {
         auto d = Document::fromXyz("4\nH2O2\nO 0 0.7 0\nO 0 -0.7 0\nH 0.9 0.9 0.3\nH -0.9 -0.9 0.3\n");
-        const auto ids = d.ids();
+        const auto ids = d.externalIds(d.atomIds());
         set(d, "task", "optimize");
         set(d, "constraints",
             QJsonArray{QJsonObject{{"atoms", idsToJson({ids[2], ids[0], ids[1], ids[3]})}, {"free", true}}});
@@ -870,7 +874,7 @@ class NwchemTest : public QObject {
         auto d = Document::fromXyz("8\nethane\nC 0.7554 0 0\nC -0.7554 0 0\nH 1.1367 0 1.0279\n"
                                    "H 1.1367 0.8902 -0.5140\nH 1.1367 -0.8902 -0.5140\nH -1.1367 0 -1.0279\n"
                                    "H -1.1367 -0.8902 0.5140\nH -1.1367 0.8902 0.5140\n");
-        const auto ids = d.ids();
+        const auto ids = d.externalIds(d.atomIds());
         set(d, "task", "scan");
         set(d, "scan_atoms", idsToJson({ids[0], ids[1]}));
         set(d, "scan_start", 1.45);
@@ -914,13 +918,14 @@ class NwchemTest : public QObject {
         QVERIFY(errorContains(d, "同じ原子を動かす"));
         // Deleting an atom of the second coordinate drops it; the scan becomes one-dimensional.
         auto smaller = d;
-        smaller.remove({ids[3]});
+        smaller.removeAtoms({smaller.atomAt(3).id});
         QVERIFY(nwchemSettings(smaller)["scan2_atoms"].toArray().isEmpty());
     }
     void fragmentInitialOrbitals() {
         const auto dimer = Document::fromXyz("6\ndimer\nO 0 0 0\nH 0.758 0 0.504\nH -0.758 0 0.504\n"
                                              "O 0 0 3\nH 0.758 0 3.504\nH -0.758 0 3.504\n");
-        const auto ids = dimer.ids();
+        const auto ids = dimer.externalIds(dimer.atomIds());
+        const auto atomIds = dimer.atomIds();
         const auto fragments = [&](const QVector<std::tuple<Ids, int, int>> &list) {
             QJsonArray array;
             for (const auto &[atoms, charge, multiplicity] : list)
@@ -950,13 +955,13 @@ class NwchemTest : public QObject {
             "scf\n  rhf\n  nopen 0\n  vectors input atomic output molforma_frag1.movecs\nend\n"));
         // High spin from two open-shell fragments: their unpaired electrons add up.
         set(d, "method", "dft");
-        d.charge = 2;
-        d.multiplicity = 3;
+        d.setCharge(2);
+        d.setMultiplicity(3);
         set(d, "fragment_guess", fragments({{ids.mid(0, 3), 1, 2}, {ids.mid(3), 1, 2}}));
         QVERIFY2(validateNwchem(d).errors.isEmpty(), qPrintable(validateNwchem(d).errors.join('\n')));
         QVERIFY(nwchemInput(d).contains("dft\n  mult 2\n  odft\n  vectors input atomic"));
         // Broken symmetry (two doublets in a singlet) is what NWChem refuses.
-        d.multiplicity = 1;
+        d.setMultiplicity(1);
         QVERIFY(errorContains(d, "broken-symmetry"));
         d = dimer;
         set(d, "fragment_guess", fragments({{ids.mid(0, 3), 0, 1}, {ids.mid(3, 2), 0, 1}}));
@@ -978,9 +983,9 @@ class NwchemTest : public QObject {
         // Deleting atoms takes them out of their fragment; a fragment without atoms goes.
         d = dimer;
         set(d, "fragment_guess", fragments({{ids.mid(0, 3), 0, 1}, {ids.mid(3), 0, 1}}));
-        d.remove(ids.mid(3));
+        d.removeAtoms(atomIds.mid(3));
         QCOMPARE(nwchemSettings(d)["fragment_guess"].toArray().size(), 1);
-        d.remove({ids[2]});
+        d.removeAtoms({atomIds[2]});
         QCOMPARE(idsFromJson(nwchemSettings(d)["fragment_guess"].toArray()[0].toObject()["atoms"]).size(), 2);
     }
     void spinSpinCouplings() {
@@ -1002,8 +1007,8 @@ class NwchemTest : public QObject {
         QVERIFY(nwchemInput(d).contains("property\n  spinspin\nend\n"));
         // An open shell is UKS already; HF is refused.
         auto cation = d;
-        cation.charge = 1;
-        cation.multiplicity = 2;
+        cation.setCharge(1);
+        cation.setMultiplicity(2);
         QVERIFY(!nwchemInput(cation).section("unset prop:*", 1).contains("odft"));
         set(d, "method", "hf");
         QVERIFY(errorContains(d, "DFTのとき"));
@@ -1021,7 +1026,7 @@ class NwchemTest : public QObject {
     }
     void pathsConstraintsAndScans() {
         auto d = water();
-        const auto ids = d.ids();
+        const auto ids = d.externalIds(d.atomIds());
         set(d, "task", "saddle_frequencies");
         auto text = nwchemInput(d);
         QVERIFY(text.contains("\ndriver\n"));
@@ -1039,7 +1044,7 @@ class NwchemTest : public QObject {
         text = nwchemInput(d);
         QVERIFY(text.contains("\nmepgs\n  maxmep 12\n  maxiter 100\n  stride 0.05\n  backward\nend\n"));
         QVERIFY(validateNwchem(d).warnings.join('\n').contains("指定した方向だけ"));
-        QCOMPARE(importNwchemInput(text).document.data["nwchem"].toObject()["irc_direction"].toString(),
+        QCOMPARE(importNwchemInput(text).document.data()["nwchem"].toObject()["irc_direction"].toString(),
                  QString("backward"));
         set(d, "irc_direction", "sideways");
         QVERIFY(validateNwchem(d).errors.join('\n').contains("irc_direction"));
@@ -1058,7 +1063,7 @@ class NwchemTest : public QObject {
             QString("    bond 1 2 %1 mfc1 constant\n").arg(QString::number(1 / BohrToAngstrom, 'g', 17))));
         set(d, "geometry_units", "angstrom");
         auto fixed = d;
-        fixed.atoms[2].fixed = true;
+        fixed.updateAtomAt(2, [](Atom &a) { a.fixed = true; });
         QVERIFY(errorContains(fixed, "固定原子・ゴーストと併用できません"));
         set(d, "task", "energy");
         QVERIFY(errorContains(d, "構造最適化・遷移状態探索・緩和スキャン"));
@@ -1072,12 +1077,12 @@ class NwchemTest : public QObject {
                        QJsonObject{{"atoms", idsToJson({ids[0], ids[2]})}, {"value", 1.0}}});
         set(d, "scan_atoms", idsToJson({ids[0], ids[1]}));
         auto removed = d;
-        removed.remove({ids[1]});
+        removed.removeAtoms({removed.atomAt(1).id});
         QCOMPARE(nwchemSettings(removed)["constraints"].toArray().size(), 1);
         QVERIFY(nwchemSettings(removed)["scan_atoms"].toArray().isEmpty());
         // Scans: a named geometry and a title marker per point; the later atom's side moves.
         auto scan = water();
-        const auto sids = scan.ids();
+        const auto sids = scan.externalIds(scan.atomIds());
         set(scan, "task", "scan");
         QVERIFY(errorContains(scan, "スキャンする座標"));
         set(scan, "scan_atoms", idsToJson({sids[0], sids[1]}));
@@ -1101,19 +1106,20 @@ class NwchemTest : public QObject {
         set(scan, "scan_end", 60.0);
         QVERIFY(errorContains(scan, "スキャン終了値: 距離は"));
         set(scan, "scan_end", 1.2);
-        scan.atoms[1].fixed = true;
+        scan.updateAtomAt(1, [](Atom &a) { a.fixed = true; });
         QVERIFY(errorContains(scan, "スキャン: 固定原子"));
     }
     void nebPathInput() {
         auto d = Document::fromXyz("3\nHCN\nC 0 0 0\nN 0 0 1.156\nH -0.9 0 -0.7\n");
-        const auto ids = d.ids();
+        const auto ids = d.externalIds(d.atomIds());
         set(d, "task", "neb");
         QVERIFY(errorContains(d, "NEBの終点の構造を"));
         // The end is kept by atom ID, fitted onto the start: a turned and shifted copy gives the same end.
         const auto product = Document::fromXyz("3\nHNC\nC 0 0 0\nN 0 0 1.17\nH 0.8 0 1.85\n");
         auto turned = product;
-        for (auto &a : turned.atoms)
-            a.position = Eigen::AngleAxisd(0.7, Vec::UnitY()).toRotationMatrix() * a.position + Vec(1, 2, 3);
+        for (const auto &a : turned.atoms())
+            turned.setAtomPosition(
+                a.id, Eigen::AngleAxisd(0.7, Vec::UnitY()).toRotationMatrix() * a.position + Vec(1, 2, 3));
         const auto end = nwchemNebEndSetting(d, product, true);
         const auto other = nwchemNebEndSetting(d, turned, true);
         QCOMPARE(end.size(), 3);
@@ -1140,22 +1146,23 @@ class NwchemTest : public QObject {
         const auto imported = importNwchemInput(text).document;
         QCOMPARE(nwchemSettings(imported)["task"].toString(), QString("neb"));
         QVERIFY(nwchemNebEnd(imported).document);
-        QVERIFY((nwchemNebEnd(imported).document->atoms[2].position - Vec(0.8, 0, 1.85)).norm() < 1e-12);
+        QVERIFY((nwchemNebEnd(imported).document->atomAt(2).position - Vec(0.8, 0, 1.85)).norm() < 1e-12);
         // NEB's first path is the straight line between the ends.
         const auto path = nwchemNebInitialPath(d, *nwchemNebEnd(d).document, 3);
         QCOMPARE(path.size(), 3);
-        QVERIFY((path[1].atoms[2].position - Vec(-0.05, 0, 0.575)).norm() < 1e-12);
+        QVERIFY((path[1].atomAt(2).position - Vec(-0.05, 0, 0.575)).norm() < 1e-12);
         // Atoms added later have no end; deleted ones leave it; renamed IDs follow.
         auto added = d;
-        added.atoms << Atom{};
-        added.atoms.last().element = "H";
-        added.atoms.last().position = Vec(3, 0, 0);
+        Atom extraH;
+        extraH.element = "H";
+        extraH.position = Vec(3, 0, 0);
+        added.addAtom(extraH);
         QVERIFY(errorContains(added, "位置のない原子が 1 個"));
         auto removed = d;
-        removed.remove({ids[2]});
+        removed.removeAtoms({removed.atomAt(2).id});
         QVERIFY(!nwchemSettings(removed)["neb_end"].toObject().contains(ids[2]));
         auto renamed = d;
-        renamed.renameIds({{ids[0], "carbon"}});
+        renamed.renameExternalIds({{ids[0], "carbon"}});
         QVERIFY(nwchemSettings(renamed)["neb_end"].toObject().contains("carbon"));
         QVERIFY(nwchemNebEnd(renamed).document.has_value());
         // The same structure at both ends, atoms meeting on the straight line, fixed atoms.
@@ -1165,18 +1172,21 @@ class NwchemTest : public QObject {
         auto through = Document::fromXyz("3\nHCN\nC 0 0 0\nN 0 0 1.156\nH 0 0 -1.07\n");
         set(through, "task", "neb");
         auto across = through;
-        across.atoms[2].position = Vec(0, 0, 2.2);
+        across.setAtomPosition(across.atomAt(2).id, Vec(0, 0, 2.2));
         set(through, "neb_end", nwchemNebEndSetting(through, across, false));
         QVERIFY(validateNwchem(through).warnings.join('\n').contains("近づきます"));
         auto fixed = d;
-        fixed.atoms[0].fixed = true;
+        fixed.updateAtomAt(0, [](Atom &a) { a.fixed = true; });
         QVERIFY(errorContains(fixed, "NEBは固定原子"));
         auto properties = d;
         set(properties, "prop_mulliken", true);
         QVERIFY(errorContains(properties, "物性計算はスキャン・IRC・NEB"));
         QVERIFY_THROWS_EXCEPTION(std::exception, nwchemNebEndSetting(d, water(), true));
         auto swapped = product;
-        std::swap(swapped.atoms[0], swapped.atoms[1]);
+        QVector<int> swapOrder(swapped.atomCount());
+        std::iota(swapOrder.begin(), swapOrder.end(), 0);
+        std::swap(swapOrder[0], swapOrder[1]);
+        swapped.reorderAtoms(swapOrder);
         QVERIFY_THROWS_EXCEPTION(std::exception, nwchemNebEndSetting(d, swapped, true));
     }
     void bsseFollowupPropertiesAndExtraInput() {
@@ -1194,7 +1204,7 @@ class NwchemTest : public QObject {
         set(dimer, "task", "frequencies");
         QVERIFY(errorContains(dimer, "BSSE補正は一点エネルギー"));
         set(dimer, "task", "energy");
-        dimer.multiplicity = 3;
+        dimer.setMultiplicity(3);
         QVERIFY(errorContains(dimer, "閉殻の単量体"));
         auto single = water();
         set(single, "bsse", true);
@@ -1271,7 +1281,9 @@ class NwchemTest : public QObject {
         set(e, "extra_input", "");
         // Presets keep the method, not atom references or additional input.
         set(e, "constraints",
-            QJsonArray{QJsonObject{{"atoms", idsToJson({e.ids()[0], e.ids()[1]})}, {"value", 1.0}}});
+            QJsonArray{QJsonObject{
+                {"atoms", idsToJson({e.externalId(e.atomAt(0).id), e.externalId(e.atomAt(1).id)})},
+                {"value", 1.0}}});
         const auto preset = nwchemPresetSettings(nwchemSettings(e));
         QVERIFY(!preset.contains("extra_input") && !preset.contains("constraints") &&
                 !preset.contains("scan_atoms"));
@@ -1375,14 +1387,15 @@ class NwchemTest : public QObject {
                     for (const auto &[setting, contextValue] : context) {
                         if (contextValue == "<end>") { // The end of an NEB: the hydrogens moved.
                             auto end = d;
-                            for (auto &a : end.atoms)
+                            for (const auto &a : end.atoms())
                                 if (a.element == "H")
-                                    a.position.z() -= 1;
+                                    end.setAtomPosition(a.id, a.position - Vec(0, 0, 1));
                             set(d, setting, nwchemNebEndSetting(d, end, false));
                         } else
                             set(d, setting,
                                 contextValue == "<atoms>"
-                                    ? QJsonValue(QJsonArray{d.atoms[0].id, d.atoms[1].id})
+                                    ? QJsonValue(QJsonArray{d.externalId(d.atomAt(0).id),
+                                                            d.externalId(d.atomAt(1).id)})
                                     : contextValue);
                         named << QString(setting) + "=" + nwchemAdvancedText(contextValue);
                         skipped |= notImported.contains(setting) || notImported.contains(named.last());
@@ -1393,8 +1406,8 @@ class NwchemTest : public QObject {
                     set(d, spec.key, value);
                     // Values that need another setting with them.
                     if (spec.key == "prop_epr") {
-                        d.charge = 1;
-                        d.multiplicity = 2;
+                        d.setCharge(1);
+                        d.setMultiplicity(2);
                         set(d, "method", "dft");
                         set(d, "relativistic", "zora");
                     }
@@ -1432,8 +1445,8 @@ class NwchemTest : public QObject {
     void nwchemImportRoundTrip() {
         // MolForma's own inputs read back to the same structure and settings.
         auto d = water();
-        d.charge = 1;
-        d.multiplicity = 2;
+        d.setCharge(1);
+        d.setMultiplicity(2);
         for (const auto &[key, value] : {std::pair<const char *, QJsonValue>{"method", "dft"},
                                          {"functional", "pbe0"},
                                          {"dispersion", "d3bj"},
@@ -1451,11 +1464,11 @@ class NwchemTest : public QObject {
         set(d, "relativistic", "none"); // Relativity needs all-electron bases; tested separately.
         const auto imported = importNwchemInput(nwchemInput(d));
         const auto &r = imported.document;
-        QCOMPARE(r.atoms.size(), d.atoms.size());
-        for (int i = 0; i < d.atoms.size(); ++i)
-            QVERIFY((r.atoms[i].position - d.atoms[i].position).norm() < 1e-9);
-        QCOMPARE(r.charge, 1);
-        QCOMPARE(r.multiplicity, 2);
+        QCOMPARE(r.atomCount(), d.atomCount());
+        for (int i = 0; i < d.atomCount(); ++i)
+            QVERIFY((r.atomAt(i).position - d.atomAt(i).position).norm() < 1e-9);
+        QCOMPARE(r.charge(), 1);
+        QCOMPARE(r.multiplicity(), 2);
         const auto a = nwchemSettings(d), b = nwchemSettings(r);
         for (const auto *key :
              {"method", "functional", "dispersion", "basis", "task", "solvent", "solvent_name", "grid",
@@ -1471,17 +1484,17 @@ class NwchemTest : public QObject {
             "scf; uhf; triplet; end\nnwpw\n  cutoff 30\nend\nconstraints\n  clear\n  fix atom 1 3:4\nend\n"
             "task scf optimize\ntask scf freq\ntask esp\n");
         const auto &o = other.document;
-        QCOMPARE(o.atoms.size(), 4);
-        QVERIFY(std::abs(o.atoms[1].position.z() - 1.1 * BohrToAngstrom) < 1e-9);
-        QCOMPARE(o.atoms[1].mass, 2.014);
-        QVERIFY(o.atoms[0].fixed && !o.atoms[1].fixed && o.atoms[2].fixed && o.atoms[3].fixed);
-        QVERIFY(o.atoms[3].ghost && o.atoms[3].element == "He");
+        QCOMPARE(o.atomCount(), 4);
+        QVERIFY(std::abs(o.atomAt(1).position.z() - 1.1 * BohrToAngstrom) < 1e-9);
+        QCOMPARE(o.atomAt(1).mass, 2.014);
+        QVERIFY(o.atomAt(0).fixed && !o.atomAt(1).fixed && o.atomAt(2).fixed && o.atomAt(3).fixed);
+        QVERIFY(o.atomAt(3).ghost && o.atomAt(3).element == "He");
         const auto os = nwchemSettings(o);
         QCOMPARE(os["basis"].toString(), QString("6-31g*"));
         QCOMPARE(os["basis_overrides"].toObject()["O"].toString(), QString("cc-pvdz"));
         QCOMPARE(os["basis_functions"].toString(), QString("cartesian"));
         QCOMPARE(os["reference"].toString(), QString("uhf"));
-        QCOMPARE(o.multiplicity, 3);
+        QCOMPARE(o.multiplicity(), 3);
         QCOMPARE(os["task"].toString(), QString("optimize_frequencies"));
         QVERIFY(os["prop_esp"].toBool());
         QVERIFY(other.notes.join('\n').contains("nwpw"));
@@ -1490,8 +1503,8 @@ class NwchemTest : public QObject {
                                                "geometry\n bq 0 0 5 charge 0.5\n O 0 0 0\n H 0 0.76 0.5\n"
                                                " H 0 -0.76 0.5\nend\nconstraints\n fix atom 2\nend\n"
                                                "mp2\n freeze 0\nend\ntask mp2 energy\n");
-        QCOMPARE(charges.document.atoms.size(), 3);
-        QVERIFY(charges.document.atoms[0].fixed && !charges.document.atoms[1].fixed);
+        QCOMPARE(charges.document.atomCount(), 3);
+        QVERIFY(charges.document.atomAt(0).fixed && !charges.document.atomAt(1).fixed);
         QVERIFY(!nwchemSettings(charges.document)["freeze_core"].toBool());
         QCOMPARE(nwchemSettings(charges.document)["memory_mb"].toInt(), 3500);
         QVERIFY(nwchemSettings(importNwchemInput("geometry\n Ne 0 0 0\nend\nccsd\n freeze atomic\nend\n")
@@ -1585,8 +1598,8 @@ class NwchemTest : public QObject {
                  QString("cartesian"));
         // NWChem's COSMO has no UHF energy; ROHF (the automatic HF choice) and UKS work.
         auto open = water();
-        open.charge = 1;
-        open.multiplicity = 2;
+        open.setCharge(1);
+        open.setMultiplicity(2);
         set(open, "solvent", "cosmo");
         QVERIFY(validateNwchem(open).errors.isEmpty());
         set(open, "reference", "uhf");
@@ -1598,7 +1611,7 @@ class NwchemTest : public QObject {
         set(frequencies, "task", "frequencies");
         auto hint = validateNwchem(frequencies).warnings.join('\n');
         QVERIFY2(hint.contains("回転対称数σ=2と") && hint.contains("1.377"), qPrintable(hint));
-        frequencies.atoms[1].isotope = 2; // HDO is Cs
+        frequencies.updateAtomAt(1, [](Atom &a) { a.isotope = 2; }); // HDO is Cs
         QVERIFY(!validateNwchem(frequencies).warnings.join('\n').contains("回転対称数"));
         auto methane = Document::fromXyz("5\nmethane\nC 0 0 0\nH .629 .629 .629\nH -.629 -.629 .629\n"
                                          "H -.629 .629 -.629\nH .629 -.629 -.629\n");
@@ -1609,9 +1622,9 @@ class NwchemTest : public QObject {
     }
     void projectAndPresetPreservation() {
         auto d = water();
-        d.envelope["result_reference"] = QJsonObject{{"path", "existing.out"}};
-        d.charge = 2; // Presets leave the structure's charge and multiplicity.
-        d.multiplicity = 1;
+        d.setEnvelopeEntry("result_reference", QJsonObject{{"path", "existing.out"}});
+        d.setCharge(2); // Presets leave the structure's charge and multiplicity.
+        d.setMultiplicity(1);
         set(d, "future", QJsonObject{{"engine", 99}});
         set(d, "start", "saved_name");
         set(d, "title", "saved title");
@@ -1619,8 +1632,8 @@ class NwchemTest : public QObject {
         set(d, "geometry_units", "bohr");
         const auto atoms = d.toJson().value("atoms");
         applyNwchemPreset(d, nwchemPresets()[1].settings);
-        QCOMPARE(d.charge, 2);
-        QCOMPARE(d.multiplicity, 1);
+        QCOMPARE(d.charge(), 2);
+        QCOMPARE(d.multiplicity(), 1);
         QCOMPARE(d.toJson()["atoms"], atoms);
         QCOMPARE(nwchemSettings(d)["start"].toString(), "saved_name");
         QCOMPARE(nwchemSettings(d)["title"].toString(), "saved title");
@@ -1628,9 +1641,9 @@ class NwchemTest : public QObject {
         QCOMPARE(nwchemSettings(d)["geometry_units"].toString(), "bohr");
         QCOMPARE(nwchemSettings(d)["future"].toObject()["engine"].toInt(), 99);
         const auto restored = Document::fromProject(d.project());
-        QCOMPARE(restored.data["nwchem"], d.data["nwchem"]);
-        QCOMPARE(restored.envelope["result_reference"], d.envelope["result_reference"]);
-        QCOMPARE(restored.charge, 2);
+        QCOMPARE(restored.data()["nwchem"], d.data()["nwchem"]);
+        QCOMPARE(restored.envelope()["result_reference"], d.envelope()["result_reference"]);
+        QCOMPARE(restored.charge(), 2);
         QCOMPARE(nwchemInput(restored), nwchemInput(d));
         QVERIFY(nwchemInput(d).contains("charge 2\n"));
         QVERIFY(nwchemInput(d).contains("task dft optimize"));
@@ -1675,8 +1688,8 @@ class NwchemTest : public QObject {
         QCOMPARE(text.count("  thresh "), 1);
         QVERIFY(text.contains("  thresh 1e-08\n"));
         QVERIFY(text.contains("  direct\n  diis\n  diisbas 7\n"));
-        d.charge = 1;
-        d.multiplicity = 2;
+        d.setCharge(1);
+        d.setMultiplicity(2);
         QVERIFY(errors(d, "閉殻RHF"));
         base(d, "method", "dft");
         values(d, {{"dft_energy", 1e-8},
@@ -1801,8 +1814,8 @@ class NwchemTest : public QObject {
     }
     void inactiveAndUnknownDataSurvive() {
         auto d = water();
-        d.envelope["future_result"] = QJsonObject{{"id", "result-1"}};
-        d.data["future_document"] = QJsonObject{{"scf", QJsonObject{{"future", 99}}}};
+        d.setEnvelopeEntry("future_result", QJsonObject{{"id", "result-1"}});
+        d.setDataEntry("future_document", QJsonObject{{"scf", QJsonObject{{"future", 99}}}});
         values(d,
                {{"future", QJsonObject{{"option", "keep"}}}, {"dft_damp", "invalid"}, {"scf_thresh", 1e-8}});
         QVERIFY(validateNwchem(d).errors.isEmpty());
@@ -1812,14 +1825,14 @@ class NwchemTest : public QObject {
         QVERIFY(errors(d, "ダンピング"));
         auto restored = Document::fromProject(d.project());
         QCOMPARE(nwchemAdvanced(restored), nwchemAdvanced(d));
-        QCOMPARE(restored.envelope["future_result"], d.envelope["future_result"]);
-        QCOMPARE(restored.data["future_document"], d.data["future_document"]);
+        QCOMPARE(restored.envelope()["future_result"], d.envelope()["future_result"]);
+        QCOMPARE(restored.data()["future_document"], d.data()["future_document"]);
         resetNwchemAdvanced(d, "scf");
         QVERIFY(nwchemAdvanced(d).contains("dft_damp"));
         resetNwchemAdvanced(d);
         QCOMPARE(nwchemAdvanced(d).size(), 1);
         QCOMPARE(nwchemAdvanced(d)["future"].toObject()["option"].toString(), "keep");
-        QCOMPARE(d.data["future_document"].toObject()["scf"].toObject()["future"].toInt(), 99);
+        QCOMPARE(d.data()["future_document"].toObject()["scf"].toObject()["future"].toInt(), 99);
         base(d, "advanced", "malformed");
         QVERIFY(errors(d, "オブジェクト"));
     }
@@ -1944,7 +1957,7 @@ class NwchemTest : public QObject {
     }
     void generatedProvenanceKeepsRepeatedLinesSeparate() {
         auto d = water();
-        d.atoms[0].isotope = 18;
+        d.updateAtomAt(0, [](Atom &a) { a.isotope = 18; });
         set(d, "method", "mp2");
         set(d, "extra_input", "mp2\n  freeze 0\nend");
         set(d, "extra_tasks", "task mp2 energy");
@@ -2063,8 +2076,8 @@ class NwchemTest : public QObject {
         setNwchemAdvanced(d, "cube_spin", "beta");
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, nwchemInput(d));
         base(d, "reference", "uhf");
-        d.charge = 1;
-        d.multiplicity = 2;
+        d.setCharge(1);
+        d.setMultiplicity(2);
         setNwchemAdvanced(d, "cube_orbital", "homo");
         QVERIFY(nwchemInput(d).contains("spin beta\n  orbitals view; 1; 4"));
         setNwchemAdvanced(d, "cube_orbital", "index");
@@ -2083,7 +2096,7 @@ class NwchemTest : public QObject {
             QVERIFY(nwchemInput(d).contains("spin " + it.value()));
         }
         auto h = Document::fromXyz("1\nH\nH 0 0 0\n");
-        h.multiplicity = 2;
+        h.setMultiplicity(2);
         base(h, "reference", "uhf");
         both(h);
         setNwchemAdvanced(h, "cube_type", "orbital");
@@ -2139,8 +2152,8 @@ class NwchemTest : public QObject {
         QVERIFY(validateNwchem(d).warnings.join('\n').contains(tr("一重項")));
         // An open shell writes one file of CI vectors.
         base(d, "tddft_triplets", false);
-        d.charge = 1;
-        d.multiplicity = 2;
+        d.setCharge(1);
+        d.setMultiplicity(2);
         QVERIFY2(nwchemInput(d).contains("  civecs \"./molforma.civecs\"\n  root 2\n"),
                  qPrintable(nwchemInput(d)));
         // Without the CUBE, TDDFT is written as before.
@@ -2151,7 +2164,7 @@ class NwchemTest : public QObject {
     void validationAndPreservation() {
         auto d = water();
         both(d);
-        d.envelope["future"] = "keep";
+        d.setEnvelopeEntry("future", "keep");
         for (const auto &bad : {QJsonValue(QJsonArray{-3, 3}), QJsonValue(QJsonArray{3, -3, 20}),
                                 QJsonValue(QJsonArray{-3, 3, 1.5}), QJsonValue("NaN")}) {
             setNwchemAdvanced(d, "cube_x", bad);
@@ -2174,7 +2187,7 @@ class NwchemTest : public QObject {
         const auto saved = d.project();
         auto next = Document::fromProject(saved);
         QCOMPARE(nwchemAdvanced(next), nwchemAdvanced(d));
-        QCOMPARE(next.envelope["future"].toString(), "keep");
+        QCOMPARE(next.envelope()["future"].toString(), "keep");
         applyNwchemPreset(next, nwchemPresets().first().settings);
         QCOMPARE(nwchemAdvanced(next), nwchemAdvanced(d)); // Output choices are not numerical presets.
         setNwchemAdvanced(next, "cube_output", QJsonValue::Undefined);

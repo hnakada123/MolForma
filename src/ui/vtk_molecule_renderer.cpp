@@ -59,7 +59,6 @@ struct VtkMoleculeRenderer::Scene {
     Mesh trace;                // The line of the backbone style.
     QVector<std::pair<int, int>> traceSegments;
     Document document;
-    QHash<QString, int> atomIndices;
     struct DrawnBond {
         int a, b;
         const BondStyle *style;
@@ -70,9 +69,9 @@ struct VtkMoleculeRenderer::Scene {
     QVector<double> vdw;
     QVector<int> visibleAtoms;
     QVector<QColor> colors;
-    QSet<QString> bonded; // Atoms with a bond: drawn as lines only in the wireframe style.
+    QSet<AtomId> bonded; // Atoms with a bond: drawn as lines only in the wireframe style.
     QString style = "ball_and_stick";
-    QSet<QString> hidden;
+    QSet<AtomId> hidden;
     bool hydrogens = true, bondsDirty = true, plainDirty = true;
     double atomScale = -1;
     Mat bondRotation = Mat::Zero();
@@ -85,7 +84,7 @@ struct VtkMoleculeRenderer::Scene {
     void updateBounds() {
         low = hasSurface ? surfaceLow : Vec::Zero();
         high = hasSurface ? surfaceHigh : Vec::Zero();
-        for (const auto &atom : document.atoms) {
+        for (const auto &atom : document.atoms()) {
             low = low.cwiseMin(atom.position);
             high = high.cwiseMax(atom.position);
         }
@@ -155,7 +154,7 @@ VtkMoleculeRenderer::~VtkMoleculeRenderer() {
     setRenderWindow(static_cast<vtkGenericOpenGLRenderWindow *>(nullptr));
 }
 void VtkMoleculeRenderer::setMolecule(const Document &document, const QVector<QColor> &colors, bool hydrogens,
-                                      const QString &style, const QSet<QString> &hidden,
+                                      const QString &style, const QSet<AtomId> &hidden,
                                       const QVector<std::pair<int, int>> &trace) {
     auto &s = *scene;
     s.document = document;
@@ -168,23 +167,21 @@ void VtkMoleculeRenderer::setMolecule(const Document &document, const QVector<QC
     s.style = style;
     s.hidden = hidden;
     s.bonded.clear();
-    for (const auto &bond : document.bonds)
+    for (const auto &bond : document.bonds())
         s.bonded << bond.a << bond.b;
     s.plain.actor->SetVisibility(style != "spacefill");
     s.bonds.actor->SetVisibility(style != "spacefill");
     s.arrows.actor->SetVisibility(style == "ball_and_stick" || style == "backbone");
     s.trace.actor->SetVisibility(style == "backbone");
     s.visibleAtoms.clear();
-    s.atomIndices.clear();
     s.sizes.clear();
     s.vdw.clear();
     vtkNew<vtkPoints> points;
     points->SetDataTypeToDouble();
     vtkNew<vtkUnsignedCharArray> rgb;
     rgb->SetNumberOfComponents(3);
-    for (int i = 0; i < document.atoms.size(); ++i) {
-        const auto &atom = document.atoms[i];
-        s.atomIndices.insert(atom.id, i);
+    for (int i = 0; i < document.atomCount(); ++i) {
+        const auto &atom = document.atomAt(i);
         // Ghosts and hidden-hydrogen handles retain their established 2D notation.
         if (!atomSphere(atom, hydrogens) || hidden.contains(atom.id))
             continue;
@@ -195,11 +192,11 @@ void VtkMoleculeRenderer::setMolecule(const Document &document, const QVector<QC
         s.vdw << element(atom.element).vdw;
     }
     s.drawnBonds.clear();
-    for (const auto &bond : document.bonds) {
-        const int ai = s.atomIndices.value(bond.a, -1), bi = s.atomIndices.value(bond.b, -1);
+    for (const auto &bond : document.bonds()) {
+        const int ai = document.indexOf(bond.a), bi = document.indexOf(bond.b);
         if (ai < 0 || bi < 0)
             continue;
-        const auto &a = document.atoms[ai], &b = document.atoms[bi];
+        const auto &a = document.atomAt(ai), &b = document.atomAt(bi);
         if (!bondShown(a, b, hydrogens) || hidden.contains(a.id) || hidden.contains(b.id))
             continue;
         s.drawnBonds.append({ai, bi, &bondStyle(bond.kind)});
@@ -215,7 +212,7 @@ void VtkMoleculeRenderer::setPositions(const Document &document) {
     s.document = document;
     auto *points = s.atoms->GetPoints();
     for (int k = 0; k < s.visibleAtoms.size(); ++k)
-        points->SetPoint(k, document.atoms[s.visibleAtoms[k]].position.data());
+        points->SetPoint(k, document.atomAt(s.visibleAtoms[k]).position.data());
     points->Modified();
     s.bondsDirty = s.plainDirty = true;
     s.updateBounds();
@@ -368,7 +365,7 @@ void VtkMoleculeRenderer::setCamera(const Mat &rotation, const Vec &center, doub
         for (const auto &bond : std::as_const(s.drawnBonds)) {
             if (!plain(bond))
                 continue;
-            const auto &a = s.document.atoms[bond.a].position, &b = s.document.atoms[bond.b].position;
+            const auto &a = s.document.atomAt(bond.a).position, &b = s.document.atomAt(bond.b).position;
             if (halves) {
                 // Half bonds in the atom colors, one line per bond.
                 const Vec middle = (a + b) / 2;
@@ -381,7 +378,7 @@ void VtkMoleculeRenderer::setCamera(const Mat &rotation, const Vec &center, doub
         // The trace in the colors of its residues, half a segment each.
         Lines trace;
         for (const auto &[a, b] : std::as_const(s.traceSegments)) {
-            const auto &from = s.document.atoms[a].position, &to = s.document.atoms[b].position;
+            const auto &from = s.document.atomAt(a).position, &to = s.document.atomAt(b).position;
             const Vec middle = (from + to) / 2;
             trace.add(from, middle, s.colors.value(a));
             trace.add(middle, to, s.colors.value(b));
@@ -401,7 +398,7 @@ void VtkMoleculeRenderer::setCamera(const Mat &rotation, const Vec &center, doub
     for (const auto &bond : std::as_const(s.drawnBonds)) {
         if (plain(bond))
             continue;
-        const auto &a = s.document.atoms[bond.a], &b = s.document.atoms[bond.b];
+        const auto &a = s.document.atomAt(bond.a), &b = s.document.atomAt(bond.b);
         const Vec delta = rotation * (b.position - a.position);
         const double length = std::hypot(delta.x(), delta.y());
         if (length * scale < 1)

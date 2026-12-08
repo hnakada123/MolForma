@@ -119,7 +119,7 @@ class RunsTest : public QObject, RunFixture {
         QVERIFY_THROWS_EXCEPTION(std::runtime_error,
                                  queue.enqueue(next, files.path(), {}, QueueChain{first, "highest", {}}));
         auto other = configured();
-        other.atoms[1].element = "F";
+        other.updateAtomAt(1, [](Atom &a) { a.element = "F"; });
         QVERIFY_THROWS_EXCEPTION(std::runtime_error,
                                  queue.enqueue(other, files.path(), {}, QueueChain{first, "final", {}}));
         QCOMPARE(queue.entries().size(), 2);
@@ -130,8 +130,8 @@ class RunsTest : public QObject, RunFixture {
         const auto job = queue.entries()[1].plan.directory;
         QCOMPARE(saved, QStringList{job});
         const auto taken = historyDocument(job);
-        QCOMPARE(taken.ids(), next.ids());
-        QVERIFY((taken.atoms[1].position - Vec(0.8, 0, 0.55)).norm() < 1e-9);
+        QCOMPARE(taken.externalIds(taken.atomIds()), next.externalIds(next.atomIds()));
+        QVERIFY((taken.atomAt(1).position - Vec(0.8, 0, 0.55)).norm() < 1e-9);
         QVERIFY(readFile(job + "/input.nw").contains("chained"));
         QVERIFY(readFile(job + "/input.nw").contains("  H 0.8 0 0.55\n"));
         // A source that failed: what goes on from it does not start.
@@ -187,11 +187,11 @@ class RunsTest : public QObject, RunFixture {
         queue.setStore(store);
         QCOMPARE(queue.restore(), 2);
         QCOMPARE(queue.entries()[1].chain.from, first);
-        QCOMPARE(queue.entries()[1].document.atoms.size(), 3);
+        QCOMPARE(queue.entries()[1].document.atomCount(), 3);
         queue.resume();
         QTRY_COMPARE_WITH_TIMEOUT(queue.entries()[1].state, RunState::Finished, 10000);
         QVERIFY(
-            (historyDocument(queue.entries()[1].plan.directory).atoms[0].position - Vec(0, 0, 0.1)).norm() <
+            (historyDocument(queue.entries()[1].plan.directory).atomAt(0).position - Vec(0, 0, 0.1)).norm() <
             1e-9);
     }
     void queueFailurePauseAndCancellation() {
@@ -259,8 +259,8 @@ class RunsTest : public QObject, RunFixture {
     }
     void defaultsAndCompatibility() {
         auto d = water();
-        d.envelope["execution"] = QJsonObject{{"legacy_exe", "keep"}, {"future", 12}};
-        d.envelope["result_reference"] = QJsonObject{{"job_dir", "old-result"}};
+        d.setEnvelopeEntry("execution", QJsonObject{{"legacy_exe", "keep"}, {"future", 12}});
+        d.setEnvelopeEntry("result_reference", QJsonObject{{"job_dir", "old-result"}});
         const auto before = d.project();
         QCOMPARE(executionSettings(d)["mpi_ranks"].toInt(), 2);
         QVERIFY(validateExecution(d, files.path(), false).errors.isEmpty());
@@ -272,8 +272,8 @@ class RunsTest : public QObject, RunFixture {
         QCOMPARE(executionSettings(d), persisted);
         const auto restored = Document::fromProject(d.project());
         QCOMPARE(executionSettings(restored), persisted);
-        QCOMPARE(restored.envelope["execution"], before["execution"]);
-        QCOMPARE(restored.envelope["result_reference"], before["result_reference"]);
+        QCOMPARE(restored.envelope()["execution"], before["execution"]);
+        QCOMPARE(restored.envelope()["result_reference"], before["result_reference"]);
     }
     void validationAndEnvironment() {
         auto d = configured();
@@ -307,7 +307,7 @@ class RunsTest : public QObject, RunFixture {
         setExecutionSetting(d, "executable", files.filePath("missing"));
         QVERIFY(!validateExecution(d, files.path()).errors.isEmpty());
         QVERIFY(validateExecution(d, files.path(), false).errors.isEmpty());
-        d.data["nwchem_execution"] = "malformed";
+        d.setDataEntry("nwchem_execution", "malformed");
         QVERIFY(validateExecution(d, files.path(), false).errors.join('\n').contains("オブジェクト"));
         // A network location (UNC) that the document names and Preferences do not is not looked at:
         // on Windows that would offer the user's credentials to the server.
@@ -389,7 +389,7 @@ class RunsTest : public QObject, RunFixture {
         run.start(d, files.path());
         const auto directory = run.plan().directory;
         const auto input = nwchemInput(d);
-        d.atoms[1].position.x() += 5;
+        d.setAtomPosition(d.atomAt(1).id, d.atomAt(1).position + Vec(5, 0, 0));
         setExecutionSetting(d, "omp_threads", 9);
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, run.start(d, files.path()));
         QTRY_VERIFY_WITH_TIMEOUT(!run.active(), 5000);
@@ -559,7 +559,7 @@ class RunsTest : public QObject, RunFixture {
         QVERIFY(!choices[2].available());
         QCOMPARE(restartDatabase(job), job + "/molforma.db");
         const auto next = restartDocument(job, "continue");
-        QCOMPARE(next.atoms[0].position.z(), 0.125);
+        QCOMPARE(next.atomAt(0).position.z(), 0.125);
         const auto restart = nwchemRestart(nwchemSettings(next));
         QCOMPARE(restart.mode, "continue");
         QCOMPARE(restart.job, job);
@@ -608,7 +608,7 @@ class RunsTest : public QObject, RunFixture {
         }
         // What the database fixes cannot change; releasing the restart makes it an ordinary job.
         auto moved = next;
-        moved.atoms[1].position.x() += .1;
+        moved.setAtomPosition(moved.atomAt(1).id, moved.atomAt(1).position + Vec(.1, 0, 0));
         QVERIFY(validateNwchem(moved).errors.join('\n').contains(tr("再開元と異なります")));
         setNwchemSetting(moved, "restart", QJsonObject());
         QVERIFY(validateNwchem(moved).errors.isEmpty());
@@ -682,15 +682,14 @@ class RunsTest : public QObject, RunFixture {
                  QStringList({"TASK scf energy", "task scf frequencies"}));
         // With an initial guess from fragments, whose tasks follow those of the additional input and are
         // not done again.
-        auto dimer = configured();
-        const auto two = Document::fromXyz("6\ndimer\nO 0 0 0\nH 0.758 0 0.504\nH -0.758 0 0.504\n"
-                                           "O 0 0 3\nH 0.758 0 3.504\nH -0.758 0 3.504\n");
-        dimer.atoms = two.atoms;
-        dimer.bonds = two.bonds;
-        const auto ids = dimer.ids();
+        auto dimer = Document::fromXyz("6\ndimer\nO 0 0 0\nH 0.758 0 0.504\nH -0.758 0 0.504\n"
+                                       "O 0 0 3\nH 0.758 0 3.504\nH -0.758 0 3.504\n");
+        dimer.setData(configured().data());
+        const auto ids = dimer.externalIds(dimer.atomIds());
         QJsonArray fragments;
         for (const auto &atoms : {ids.mid(0, 3), ids.mid(3)})
-            fragments << QJsonObject{{"atoms", idsToJson(atoms)}, {"charge", 0}, {"multiplicity", 1}};
+            fragments << QJsonObject{
+                {"atoms", QJsonArray::fromStringList(atoms)}, {"charge", 0}, {"multiplicity", 1}};
         setNwchemSetting(dimer, "fragment_guess", fragments);
         setNwchemSetting(dimer, "task", "optimize_frequencies");
         setNwchemSetting(dimer, "extra_input", "task scf energy");
@@ -713,7 +712,7 @@ class RunsTest : public QObject, RunFixture {
         auto d = configured();
         setNwchemSetting(d, "task", "optimize_frequencies");
         setNwchemSetting(d, "prop_mulliken", true);
-        d.atoms[1].isotope = 2;
+        d.updateAtomAt(1, [](Atom &a) { a.isotope = 2; });
         const auto log = logTask(logGeometry(0) + logGeometry(0.03)) + logTask(logGeometry(0.03)) +
                          " Total times  cpu:        0.1s     wall:        0.1s\n";
         const auto job = leftJob(d, {}, log, {"db", "movecs", "hess", "drv.hess"});
@@ -742,15 +741,17 @@ class RunsTest : public QObject, RunFixture {
         // Frequencies and thermochemistry again: other temperatures and isotopes, no new Hessian.
         auto reuse = restartDocument(job, "reuse");
         setNwchemAdvanced(reuse, "freq_temperatures", QJsonArray{298.15, 350.});
-        reuse.atoms[2].isotope = 2;
-        reuse.atoms[1].isotope = 0;
-        reuse.atoms[1].mass = 3.5;
+        reuse.updateAtomAt(2, [](Atom &a) { a.isotope = 2; });
+        reuse.updateAtomAt(1, [](Atom &a) {
+            a.isotope = 0;
+            a.mass = 3.5;
+        });
         QVERIFY2(validateNwchem(reuse).errors.isEmpty(), qPrintable(validateNwchem(reuse).errors.join('\n')));
         const auto again = nwchemInput(reuse);
         QVERIFY2(again.contains("\nfreq\n  reuse\n  mass 2 3.5\n  mass 3 2.014101778\n"), qPrintable(again));
         QVERIFY(again.contains("temp 2 298.15 350"));
         QCOMPARE(nwchemTaskLines(again), QStringList{"task scf frequencies"});
-        reuse.atoms[0].position.z() += .2;
+        reuse.setAtomPosition(reuse.atomAt(0).id, reuse.atomAt(0).position + Vec(0, 0, .2));
         QVERIFY(validateNwchem(reuse).errors.join('\n').contains(tr("同位体・質量だけ")));
         const auto plan = saveExecutionBundle(saddle, files.path(), true);
         QCOMPARE(readFile(plan.directory + "/molforma.hess"), QByteArray("data hess"));
@@ -762,7 +763,7 @@ class RunsTest : public QObject, RunFixture {
         const auto a = nwchemAdvanced(next);
         QCOMPARE(a["vectors_guess"].toString(), "file");
         QCOMPARE(a["vectors_input"].toString(), job + "/molforma.movecs");
-        QCOMPARE(next.atoms[0].position.z(), 0.2);
+        QCOMPARE(next.atomAt(0).position.z(), 0.2);
         QVERIFY(!nwchemRestart(nwchemSettings(next)).active());
         QVERIFY2(validateNwchem(next).errors.isEmpty(), qPrintable(validateNwchem(next).errors.join('\n')));
         const auto plan = saveExecutionBundle(next, files.path(), true);
@@ -796,11 +797,11 @@ class RunsTest : public QObject, RunFixture {
             auto titled = d;
             auto s = nwchemSettings(titled);
             s["title"] = "water HF";
-            titled.data["nwchem"] = s;
+            titled.setDataEntry("nwchem", s);
             QCOMPARE(readHistoryEntry(saveExecutionBundle(titled, tmp.path()).directory).name,
                      QString("water HF"));
             s["start"] = "water_hf";
-            titled.data["nwchem"] = s;
+            titled.setDataEntry("nwchem", s);
             QCOMPARE(readHistoryEntry(saveExecutionBundle(titled, tmp.path()).directory).name,
                      QString("water_hf"));
         }
@@ -812,9 +813,9 @@ class RunsTest : public QObject, RunFixture {
         QCOMPARE(historyJobCount(tmp.filePath("missing")), -1);
         const auto before = readFile(p.directory + "/project.molforma.json");
         auto next = historyDocument(p.directory);
-        QCOMPARE(next.atoms[0].id, d.atoms[0].id);
-        QVERIFY(next.atoms[0].fixed);
-        QCOMPARE(next.envelope["future"], d.envelope["future"]);
+        QCOMPARE(next.externalId(next.atomAt(0).id), d.externalId(d.atomAt(0).id));
+        QVERIFY(next.atomAt(0).fixed);
+        QCOMPARE(next.envelope()["future"], d.envelope()["future"]);
         QCOMPARE(nwchemSettings(next), nwchemSettings(d));
         QCOMPARE(executionSettings(next)["reference_directory"].toString(), tmp.path());
         QCOMPARE(readFile(p.directory + "/project.molforma.json"), before);

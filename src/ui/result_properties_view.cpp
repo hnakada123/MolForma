@@ -119,7 +119,7 @@ ResultPropertiesView::ResultPropertiesView(QWidget *parent) : QWidget(parent) {
             return;
         // The last structure, which the analysis is of, with the two atoms picked as for a measurement.
         const auto pair = item->data(Qt::UserRole).toPoint();
-        if (pair.x() < 0 || pair.y() >= data.frames.last().molecule.atoms.size())
+        if (pair.x() < 0 || pair.y() >= data.frames.last().molecule.atomCount())
             return;
         emit atomPairSelected(pair.x(), pair.y());
     });
@@ -146,7 +146,7 @@ ResultPropertiesView::ResultPropertiesView(QWidget *parent) : QWidget(parent) {
         if (!item || data.frames.isEmpty())
             return;
         const auto pair = item->data(Qt::UserRole).toPoint();
-        if (pair.x() < 0 || pair.y() >= data.frames.last().molecule.atoms.size())
+        if (pair.x() < 0 || pair.y() >= data.frames.last().molecule.atomCount())
             return;
         emit atomPairSelected(pair.x(), pair.y());
     });
@@ -174,17 +174,17 @@ void ResultPropertiesView::showBondIndices() {
     std::stable_sort(pairs.begin(), pairs.end(),
                      [](const Pair &p, const Pair &q) { return p.value > q.value; });
     const auto label = [&](int atom) {
-        return (molecule && atom < molecule->atoms.size() ? molecule->atoms[atom].element : QString()) +
+        return (molecule && atom < molecule->atomCount() ? molecule->atomAt(atom).element : QString()) +
                QString::number(atom + 1);
     };
     const QSignalBlocker guard(bondIndices);
     bondIndices->setRowCount(pairs.size());
     for (int i = 0; i < pairs.size(); ++i) {
         const auto &p = pairs[i];
-        const bool known = molecule && p.b < molecule->atoms.size();
+        const bool known = molecule && p.b < molecule->atomCount();
         row(bondIndices, i,
             {label(p.a) + "–" + label(p.b), fixed(p.value, 5),
-             known ? fixed((molecule->atoms[p.a].position - molecule->atoms[p.b].position).norm(), 4)
+             known ? fixed((molecule->atomAt(p.a).position - molecule->atomAt(p.b).position).norm(), 4)
                    : QString("—")});
         bondIndices->item(i, 0)->setData(Qt::UserRole, known ? QPoint(p.a, p.b) : QPoint(-1, -1));
     }
@@ -218,7 +218,7 @@ void ResultPropertiesView::setResult(const ResultData &result) {
     for (int i = 0; i < count; ++i) {
         const auto nmr = shieldingByAtom.value(i);
         const QString symbol =
-            molecule && i < molecule->atoms.size() ? molecule->atoms[i].element : nmr["element"].toString();
+            molecule && i < molecule->atomCount() ? molecule->atomAt(i).element : nmr["element"].toString();
         const auto charge = [&](const QJsonArray &list) {
             return i < list.size() ? fixed(list[i].toDouble(), 4) : QString("—");
         };
@@ -237,14 +237,14 @@ void ResultPropertiesView::setResult(const ResultData &result) {
             const auto c = list[i].toObject();
             const int a = c["a"].toInt() - 1, b = c["b"].toInt() - 1;
             const bool known =
-                molecule && a >= 0 && b >= 0 && a < molecule->atoms.size() && b < molecule->atoms.size();
+                molecule && a >= 0 && b >= 0 && a < molecule->atomCount() && b < molecule->atomCount();
             const auto label = [&](int atom) {
-                return (known ? molecule->atoms[atom].element : QString()) + QString::number(atom + 1);
+                return (known ? molecule->atomAt(atom).element : QString()) + QString::number(atom + 1);
             };
             row(couplings, i,
                 {label(a) + "–" + label(b), c["isotope_a"].toString() + " / " + c["isotope_b"].toString(),
                  fixed(c["hz"].toDouble(), 2),
-                 known ? fixed((molecule->atoms[a].position - molecule->atoms[b].position).norm(), 4)
+                 known ? fixed((molecule->atomAt(a).position - molecule->atomAt(b).position).norm(), 4)
                        : QString("—")});
             couplings->item(i, 0)->setData(Qt::UserRole, known ? QPoint(a, b) : QPoint(-1, -1));
         }

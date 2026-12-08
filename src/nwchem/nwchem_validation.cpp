@@ -41,7 +41,7 @@ void realRangeError(const NwchemSettingSpec &spec, ValidationReport &report) {
 } // namespace
 void validateNwchemSettingValues(const Document &document, const QJsonObject &settings,
                                  ValidationReport &report) {
-    if (document.data.contains("nwchem") && !document.data["nwchem"].isObject())
+    if (document.data().contains("nwchem") && !document.data()["nwchem"].isObject())
         report.error("settings.object", "nwchem", tr("NWChem設定はオブジェクトである必要があります。"));
     for (const auto &spec : nwchemSettingSpecs()) {
         const auto value = nwchemSettingValue(document, settings, spec.key);
@@ -107,7 +107,7 @@ QString extraInputError(const QString &text) {
 }
 void validatePropertySettings(const Document &d, const QJsonObject &s, int ghosts, NwchemValidation &result) {
     const NwchemCalculation calc(s);
-    const int mult = d.multiplicity;
+    const int mult = d.multiplicity();
     const auto str = [&](const char *key) { return s[key].toString(); };
     // Molecular properties after the last calculation (the follow-up one if present).
     if (anyProperty(s)) {
@@ -322,22 +322,22 @@ void validatePathSettings(const Document &d, const QJsonObject &s, const QJsonOb
             result.error("neb.end", "neb_end", end.problem);
         else {
             double largest = 0;
-            for (int i = 0; i < d.atoms.size(); ++i)
-                largest = std::max(largest, (end.document->atoms[i].position - d.atoms[i].position).norm());
+            for (int i = 0; i < d.atomCount(); ++i)
+                largest = std::max(largest, (end.document->atomAt(i).position - d.atomAt(i).position).norm());
             if (largest < .01)
                 result.error(
                     "neb.same", "neb_end",
                     tr("NEBの終点が始点（「1 分子」の構造）と同じです。終点を設定し直してください。"));
-            else if (d.atoms.size() <= 300) {
+            else if (d.atomCount() <= 300) {
                 // NWChem starts from the straight line between the ends: atoms that meet on it.
                 const auto path = nwchemNebInitialPath(d, *end.document, s["neb_beads"].toInt());
                 double closest = INFINITY;
                 int bead = 0, first = 0, second = 0;
                 for (int k = 1; k + 1 < path.size(); ++k)
-                    for (int i = 0; i < d.atoms.size(); ++i)
-                        for (int j = i + 1; j < d.atoms.size(); ++j)
+                    for (int i = 0; i < d.atomCount(); ++i)
+                        for (int j = i + 1; j < d.atomCount(); ++j)
                             if (const double r =
-                                    (path[k].atoms[i].position - path[k].atoms[j].position).norm();
+                                    (path[k].atomAt(i).position - path[k].atomAt(j).position).norm();
                                 r < closest) {
                                 closest = r;
                                 bead = k;
@@ -384,8 +384,8 @@ static NwchemValidation validation(const Document &d) {
                      tr("タイトルは120文字以内で、改行・引用符・\\・;・#を含めず指定してください。"));
     const auto basis = str("basis");
     const NwchemCalculation calc(s);
-    const int mult = d.multiplicity;
-    const int charge = d.charge;
+    const int mult = d.multiplicity();
+    const int charge = d.charge();
     int realAtoms = 0, fixed = 0, ghosts = 0, movable = 0;
     QSet<QString> unsupported, ecpLibraries, unfitted;
     const auto overrides = s["basis_overrides"].toObject();
@@ -407,7 +407,7 @@ static NwchemValidation validation(const Document &d) {
         if (!read.error.isEmpty())
             result.error("basis.pasted", key, read.error);
     QSet<QString> present;
-    for (const auto &a : d.atoms)
+    for (const auto &a : d.atoms())
         present.insert(a.element);
     QStringList unusedPasted, overridden;
     for (const auto &symbol : paste.basis.elements + paste.ecp.elements)
@@ -424,7 +424,7 @@ static NwchemValidation validation(const Document &d) {
         result.warning("basis.pasted_override", "basis_custom",
                        tr("%1 には元素別の基底より貼り付けた基底を使います。").arg(overridden.join(", ")));
     bool nonRelativisticBasis = false;
-    for (const auto &a : d.atoms) {
+    for (const auto &a : d.atoms()) {
         int z;
         try {
             z = element(a.element).number;
@@ -634,7 +634,7 @@ static NwchemValidation validation(const Document &d) {
         if (solvent != "none" || s["tddft"].toBool() || anyProperty(s) || s["followup"].toBool())
             result.error("bsse.combination", "bsse",
                          tr("BSSE補正は溶媒・TDDFT・物性計算・後続の一点計算と併用できません。"));
-        if (!d.pointCharges.isEmpty() && s["include_point_charges"].toBool())
+        if (!d.pointCharges().isEmpty() && s["include_point_charges"].toBool())
             result.error("bsse.point_charges", "bsse", tr("BSSE補正は外部点電荷と併用できません。"));
         if (advanced["cube_output"].toBool() || advanced["molden_output"].toBool())
             result.error("bsse.output", "bsse", tr("BSSE補正の計算ではCUBE・MOLDENを出力できません。"));
@@ -646,8 +646,8 @@ static NwchemValidation validation(const Document &d) {
             int electrons = -q;
             for (int i : monomer)
                 try {
-                    const int z = element(d.atoms[i].element).number;
-                    electrons += z - coreElectrons(s, paste, d.atoms[i].element, z);
+                    const int z = element(d.atomAt(i).element).number;
+                    electrons += z - coreElectrons(s, paste, d.atomAt(i).element, z);
                 } catch (const std::exception &) {
                     // Document validation reports unknown elements.
                 }
@@ -678,7 +678,7 @@ static NwchemValidation validation(const Document &d) {
             result.error("fragments.count", "fragment_guess",
                          tr("フラグメントは2〜20個で指定してください（今 %1 個）。").arg(fragments.size()),
                          release);
-        QVector<int> owner(d.atoms.size(), -1);
+        QVector<int> owner(d.atomCount(), -1);
         int total = 0, unpaired = 0, missingIds = 0;
         bool overlap = false;
         for (int k = 0; k < list.size(); ++k) {
@@ -704,8 +704,8 @@ static NwchemValidation validation(const Document &d) {
                 overlap |= owner[i] >= 0;
                 owner[i] = k;
                 try {
-                    const int z = element(d.atoms[i].element).number;
-                    electrons += z - coreElectrons(s, paste, d.atoms[i].element, z);
+                    const int z = element(d.atomAt(i).element).number;
+                    electrons += z - coreElectrons(s, paste, d.atomAt(i).element, z);
                 } catch (const std::exception &) {
                 }
             }
@@ -799,7 +799,7 @@ static NwchemValidation validation(const Document &d) {
         result.warning(
             "optimization.ghosts", "task",
             tr("ゴースト中心は核を持たないため、最適化中は固定します（constraints の fix atom）。"));
-    const bool points = !d.pointCharges.isEmpty();
+    const bool points = !d.pointCharges().isEmpty();
     if (calc.frequencies() && points && s["include_point_charges"].toBool())
         result.error("frequencies.point_charges", "include_point_charges",
                      tr("外部点電荷中の振動数解析は未対応です。"));
@@ -826,7 +826,7 @@ static NwchemValidation validation(const Document &d) {
                                                   : tr("ECP（%1）を使います（除去する内殻電子: %2）。"))
                            .arg(sorted(ecpLibraries).join(tr("・")), QString::number(result.ecpElectrons)));
     QSet<bool> conventions{cartesianByConvention(basis)};
-    for (const auto &a : d.atoms)
+    for (const auto &a : d.atoms())
         if (!paste.basis.lines.contains(a.element))
             conventions.insert(cartesianByConvention(elementBasis(s, a.element)));
     if (conventions.size() > 1)
@@ -872,7 +872,7 @@ static NwchemValidation validation(const Document &d) {
         result.warning("point_charges.omitted", "include_point_charges",
                        tr("保存された点電荷は入力に含めません。必要なら外部点電荷を有効にしてください。"));
     try {
-        if (!d.atoms.isEmpty())
+        if (!d.isEmpty())
             nwchemGeometry(d,
                            CoordinateUnit::Angstrom); // Also validate isotope masses before enabling export.
     } catch (const std::exception &e) {
@@ -889,7 +889,7 @@ static NwchemValidation validation(const Document &d) {
         const auto ns = nwchemSettings(next);
         const auto nextPaste = pasted(ns);
         QSet<QString> mainEcp, nextEcp;
-        for (const auto &a : d.atoms)
+        for (const auto &a : d.atoms())
             if (!a.ghost) {
                 if (coreElectrons(s, paste, a.element, element(a.element).number))
                     mainEcp.insert(a.element);

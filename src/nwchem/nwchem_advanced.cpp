@@ -352,7 +352,7 @@ QVector<NwchemChoice> nwchemAdvancedGroups() {
         {"files", tr("軌道・ファイル")},     {"visualization", tr("可視化ファイル出力（CUBE / MOLDEN）")}};
 }
 QJsonObject nwchemAdvanced(const Document &d) {
-    return d.data["nwchem"].toObject()["advanced"].toObject();
+    return d.data()["nwchem"].toObject()["advanced"].toObject();
 }
 bool nwchemAdvancedApplies(const AdvancedOption &o, const Document &d) {
     return nwchemScopeApplies(o.scope, nwchemSettings(d), &d) &&
@@ -510,7 +510,7 @@ QString nwchemAdvancedText(const QJsonValue &v) {
     return v.toVariant().toString();
 }
 void setNwchemAdvanced(Document &d, const QString &key, const QJsonValue &value) {
-    auto s = d.data.value("nwchem").toObject(), a = s.value("advanced").toObject();
+    auto s = d.data().value("nwchem").toObject(), a = s.value("advanced").toObject();
     if (value.isUndefined())
         a.remove(key);
     else
@@ -519,8 +519,8 @@ void setNwchemAdvanced(Document &d, const QString &key, const QJsonValue &value)
         s.remove("advanced");
     else
         s["advanced"] = a;
-    if (!s.isEmpty() || d.data.contains("nwchem"))
-        d.data["nwchem"] = s;
+    if (!s.isEmpty() || d.data().contains("nwchem"))
+        d.setDataEntry("nwchem", s);
 }
 void resetNwchemAdvanced(Document &d, const QString &group) {
     for (const auto &o : nwchemAdvancedOptions())

@@ -463,11 +463,11 @@ Document crystalStructure(const Crystal &crystal, const CrystalSelection &select
             Atom a;
             a.element = crystal.atoms[cell.atoms[molecule[o]].source].element;
             a.position = m * (fractions[o] + shift);
-            d.atoms << a;
+            d.addAtom(std::move(a));
         }
     }
     perceiveBonds(d);
-    auto meta = d.data["metadata"].toObject();
+    auto meta = d.data()["metadata"].toObject();
     meta["source_format"] = "cif";
     meta["crystal"] = QJsonObject{{"a", crystal.a},
                                   {"b", crystal.b},
@@ -480,7 +480,7 @@ Document crystalStructure(const Crystal &crystal, const CrystalSelection &select
                                   {"contents", selection.cell ? "cell" : "molecules"},
                                   {"disorder", selection.minor ? "all" : "major"},
                                   {"molecules", int(chosen.size())}};
-    d.data["metadata"] = meta;
+    d.setDataEntry("metadata", meta);
     return d;
 }
 } // namespace mf

@@ -297,11 +297,11 @@ bool nwchemNumericalFrequencies(const Document &d) {
     // NWChem's analytic Hessian covers neither solvation, relativistic Hamiltonians nor CD fitting.
     if (s["numerical_frequencies"].toBool() || calc.method == NwchemMethod::Mp2 || s["reference"] == "rohf" ||
         (calc.dft() && f && f->numericalHessian) ||
-        (s["reference"] == "auto" && calc.method == NwchemMethod::Hf && d.multiplicity > 1) ||
+        (s["reference"] == "auto" && calc.method == NwchemMethod::Hf && d.multiplicity() > 1) ||
         s["solvent"] != "none" || s["relativistic"] != "none" || (calc.dft() && s["ri_j"].toBool()))
         return true;
     const auto p = pasted(s);
-    for (const auto &atom : d.atoms)
+    for (const auto &atom : d.atoms())
         if (!atom.ghost) {
             try {
                 if (coreElectrons(s, p, atom.element, element(atom.element).number))

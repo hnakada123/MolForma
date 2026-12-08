@@ -14,7 +14,7 @@ struct SiteOptions {
 };
 // The center and the atoms around it, in the order of the document. Hydrogens go with the atom they are
 // bonded to.
-Ids siteAtoms(const Document &d, const Ids &center, const SiteOptions &options = {});
+AtomIds siteAtoms(const Document &d, const AtomIds &center, const SiteOptions &options = {});
 struct SiteCutOptions {
     // The kept atoms that receive a hydrogen at a cut are fixed, so that the model keeps the shape it had in
     // the whole.
@@ -30,7 +30,7 @@ struct SiteCutOptions {
 // Removes every atom but `kept`. Each covalent bond so cut ends in a hydrogen on the kept atom, along the
 // bond at the X–H bond length (a link atom); bonds to metals and dative bonds end without one. The total
 // charge follows (followingCharge). Returns the hydrogens added at the cuts.
-Ids cutOutSite(Document &d, const Ids &kept, const SiteCutOptions &options = {});
+AtomIds cutOutSite(Document &d, const AtomIds &kept, const SiteCutOptions &options = {});
 // Hydrogens for a structure without them, such as one from the PDB, in the states of pH 7: bonds to metals
 // become dative bonds from the donor; amino acids take Asp and Glu −1, Lys and Arg +1, the ends of chains
 // charged (NH3+, COO−), Cys bound to a metal −1 and His neutral with its hydrogen on the nitrogen not bound

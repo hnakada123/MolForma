@@ -14,7 +14,7 @@ QString theoryOf(const QString &method) {
 Document followupDocument(const Document &d) {
     Document next = d;
     const auto full = nwchemSettings(d);
-    auto s = d.data["nwchem"].toObject();
+    auto s = d.data()["nwchem"].toObject();
     s["method"] = full["followup_method"];
     s["functional"] = full["followup_functional"];
     s["dispersion"] = full["followup_dispersion"];
@@ -40,7 +40,7 @@ Document followupDocument(const Document &d) {
         s.remove("advanced");
     else
         s["advanced"] = advanced;
-    next.data["nwchem"] = s;
+    next.setDataEntry("nwchem", s);
     return next;
 }
 } // namespace nwchem_detail

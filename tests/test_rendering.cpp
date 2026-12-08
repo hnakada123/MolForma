@@ -25,8 +25,8 @@ using namespace mf;
 namespace {
 Document molecule() {
     auto d = Document::fromXyz("3\nrender test\nO 0 0 0\nH 1.1 0.3 0.2\nC -1.4 0.7 -0.4\n");
-    d.setBond(d.atoms[0].id, d.atoms[1].id, "single");
-    d.setBond(d.atoms[0].id, d.atoms[2].id, "double");
+    d.setBond(d.atomAt(0).id, d.atomAt(1).id, BondKind::Single);
+    d.setBond(d.atomAt(0).id, d.atomAt(2).id, BondKind::Double);
     return d;
 }
 void settle() {
@@ -93,7 +93,7 @@ class RenderingTest : public QObject {
     void editingAndCamera() {
         MainWindow window;
         auto d = molecule();
-        d.atoms[0].fixed = true;
+        d.updateAtomAt(0, [](Atom &a) { a.fixed = true; });
         window.loadDocument(d);
         window.show();
         QTest::qWait(30);
@@ -108,32 +108,32 @@ class RenderingTest : public QObject {
         wheel(*view, 120);
         QCOMPARE(window.document().toJson(), original);
         QTest::mouseClick(view, Qt::LeftButton, Qt::NoModifier,
-                          view->atomScreenPosition(d.atoms[2].id).toPoint());
-        QVERIFY(view->selection().contains(d.atoms[2].id));
-        window.edit("Delete", [id = d.atoms[2].id](Document &next) { next.remove({id}); }, true);
+                          view->atomScreenPosition(d.atomAt(2).id).toPoint());
+        QVERIFY(view->selection().contains(d.atomAt(2).id));
+        window.edit("Delete", [id = d.atomAt(2).id](Document &next) { next.removeAtoms({id}); }, true);
         QVERIFY(window.hasCandidate());
         settle();
         window.confirmCandidate();
-        QCOMPARE(window.document().atoms.size(), 2);
+        QCOMPARE(window.document().atomCount(), 2);
         window.history()->undo();
         QCOMPARE(window.document().toJson(), original);
     }
     // The backbone style draws each chain through its Cα atoms, broken where residues lie apart; chain colors
     // paint the polymer residues by chain and leave the other atoms in element colors.
     void backboneAndChainColors() {
-        Document d, second;
+        Document d;
         buildPeptide(d, {"GLY", "ALA", "GLY"}, "charged", "charged");
-        buildPeptide(second, {"GLY", "GLY"}, "charged", "charged");
-        for (auto &a : second.atoms)
-            a.position += Vec(0, 20, 0);
-        d.atoms += second.atoms;
-        d.bonds += second.bonds;
-        d.residues += second.residues;
-        for (auto it = second.chains.begin(); it != second.chains.end(); ++it)
-            d.chains[it.key()] = it.value();
-        auto water = Document::fromXyz("3\n\nO 0 -20 0\nH .76 -20 .59\nH -.76 -20 .59\n");
-        d.atoms += water.atoms;
-        d.bonds += water.bonds;
+        const int firstCount = d.atomCount();
+        buildPeptide(d, {"GLY", "GLY"}, "charged", "charged");
+        for (int i = firstCount; i < d.atomCount(); ++i) {
+            const auto &a = d.atomAt(i);
+            d.setAtomPosition(a.id, a.position + Vec(0, 20, 0));
+        }
+        const AtomId waterO = d.addAtom(Atom{.element = "O", .position = Vec(0, -20, 0)});
+        const AtomId waterH1 = d.addAtom(Atom{.element = "H", .position = Vec(.76, -20, .59)});
+        const AtomId waterH2 = d.addAtom(Atom{.element = "H", .position = Vec(-.76, -20, .59)});
+        d.setBond(waterO, waterH1, BondKind::Single);
+        d.setBond(waterO, waterH2, BondKind::Single);
         MoleculeView view;
         view.resize(400, 300);
         view.setDocument(d);
@@ -142,24 +142,24 @@ class RenderingTest : public QObject {
         QCOMPARE(view.traceSegments().size(), 3); // Two in the first chain, one in the second.
         QVERIFY(!view.grab().isNull());
         auto apart = d;
-        for (const auto &id : apart.residues[2].atoms)
-            apart.atom(id).position += Vec(10, 0, 0);
+        for (const auto id : apart.residues()[2].atoms)
+            apart.setAtomPosition(id, apart.atom(id).position + Vec(10, 0, 0));
         view.setDocument(apart);
         QCOMPARE(view.traceSegments().size(), 2);
         view.setStyle("ball_and_stick");
         QVERIFY(view.traceSegments().isEmpty());
         view.setDocument(d);
         view.setColorMode("chain");
-        const auto first = d.residues[0].atoms["CA"], other = second.residues[0].atoms["CA"];
+        const auto first = d.residues()[0].atoms.value("CA"), other = d.residues()[3].atoms.value("CA");
         QVERIFY(view.atomColor(first) != view.atomColor(other));
-        QCOMPARE(view.atomColor(d.residues[1].atoms["CB"]), view.atomColor(first));
-        QCOMPARE(view.atomColor(water.atoms[0].id), toColor(element("O").color));
+        QCOMPARE(view.atomColor(d.residues()[1].atoms.value("CB")), view.atomColor(first));
+        QCOMPARE(view.atomColor(waterO), toColor(element("O").color));
         view.setUniformColor(QColor("#c8323c"));
         view.setColorMode("uniform"); // Every atom, the water too.
         QCOMPARE(view.atomColor(first), QColor("#c8323c"));
-        QCOMPARE(view.atomColor(water.atoms[0].id), QColor("#c8323c"));
+        QCOMPARE(view.atomColor(waterO), QColor("#c8323c"));
         view.setUniformColor(QColor("#3f6fb5"));
-        QCOMPARE(view.atomColor(water.atoms[1].id), QColor("#3f6fb5"));
+        QCOMPARE(view.atomColor(waterH1), QColor("#3f6fb5"));
         view.setColorMode("element");
         QCOMPARE(view.atomColor(first), toColor(element("C").color));
     }
@@ -179,19 +179,19 @@ class RenderingTest : public QObject {
         QCOMPARE(bondWidth("ball_and_stick", 65), 3.5);
         QCOMPARE(traceWidth(20), 7.);
         auto d = Document::fromXyz("4\nwater and an ion\nO 0 0 0\nH 0.76 0.59 0\nH -0.76 0.59 0\nNa 5 0 0\n");
-        d.atoms[1].ghost = true;
-        QVERIFY(atomSize("wireframe", d.atoms[3], false, false) == AtomSize::Unbonded);
-        QVERIFY(atomSize("wireframe", d.atoms[0], true, false) == AtomSize::Heavy);
-        QVERIFY(atomSize("ball_and_stick", d.atoms[3], false, false) == AtomSize::Heavy);
-        QVERIFY(atomSize("backbone", d.atoms[0], true, true) == AtomSize::TraceNode);
-        QVERIFY(atomSize("stick", d.atoms[2], true, false) == AtomSize::Hydrogen);
-        QVERIFY(atomSphere(d.atoms[0], false) && atomSphere(d.atoms[2], true));
-        QVERIFY(!atomSphere(d.atoms[1], true) && !atomSphere(d.atoms[2], false));
-        QVERIFY(bondShown(d.atoms[0], d.atoms[2], true) && !bondShown(d.atoms[0], d.atoms[2], false));
-        QVERIFY(bondShown(d.atoms[0], d.atoms[3], false));
+        d.updateAtomAt(1, [](Atom &a) { a.ghost = true; });
+        QVERIFY(atomSize("wireframe", d.atomAt(3), false, false) == AtomSize::Unbonded);
+        QVERIFY(atomSize("wireframe", d.atomAt(0), true, false) == AtomSize::Heavy);
+        QVERIFY(atomSize("ball_and_stick", d.atomAt(3), false, false) == AtomSize::Heavy);
+        QVERIFY(atomSize("backbone", d.atomAt(0), true, true) == AtomSize::TraceNode);
+        QVERIFY(atomSize("stick", d.atomAt(2), true, false) == AtomSize::Hydrogen);
+        QVERIFY(atomSphere(d.atomAt(0), false) && atomSphere(d.atomAt(2), true));
+        QVERIFY(!atomSphere(d.atomAt(1), true) && !atomSphere(d.atomAt(2), false));
+        QVERIFY(bondShown(d.atomAt(0), d.atomAt(2), true) && !bondShown(d.atomAt(0), d.atomAt(2), false));
+        QVERIFY(bondShown(d.atomAt(0), d.atomAt(3), false));
         // The QPainter view draws the ion of a wireframe as the scene of VTK does, larger than the two
         // pixels around which the marks of an atom without a sphere go.
-        d.atoms[1].ghost = false;
+        d.updateAtomAt(1, [](Atom &a) { a.ghost = false; });
         MoleculeView view(RendererChoice::Painter);
         view.resize(400, 300);
         view.setLabelMode("none");
@@ -199,8 +199,8 @@ class RenderingTest : public QObject {
         view.setStyle("wireframe");
         view.fit();
         const auto image = view.grab().toImage();
-        const auto ion = view.atomScreenPosition(d.atoms[3].id).toPoint(),
-                   oxygen = view.atomScreenPosition(d.atoms[0].id).toPoint();
+        const auto ion = view.atomScreenPosition(d.atomAt(3).id).toPoint(),
+                   oxygen = view.atomScreenPosition(d.atomAt(0).id).toPoint();
         const auto background = [&](const QPoint &p) { return image.pixelColor(2, p.y()); };
         QVERIFY(image.pixelColor(ion + QPoint(3, 0)) != background(ion));
         QCOMPARE(image.pixelColor(ion + QPoint(14, 0)), background(ion));
@@ -217,7 +217,7 @@ class RenderingTest : public QObject {
         auto handles = view.markerList();
         QCOMPARE(handles.size(), 4);
         for (int i = 0; i < 4; ++i) {
-            QCOMPARE(handles[i].owner, metal);
+            QCOMPARE(handles[i].center, metal);
             QCOMPARE(handles[i].site, i);
             QVERIFY(view.rect().contains(handles[i].point.toPoint()));
         }
@@ -250,7 +250,7 @@ class RenderingTest : public QObject {
             view.resize(400, 300);
             view.setDocument(d);
             view.fit();
-            for (const auto &atom : d.atoms)
+            for (const auto &atom : d.atoms())
                 QVERIFY2(QRectF(0, 0, 400, 300).contains(view.atomScreenPosition(atom.id)),
                          qPrintable(QString::number(size)));
         }
@@ -310,7 +310,7 @@ class RenderingTest : public QObject {
         QVERIFY(builds > 0);
         auto checkProjection = [&] {
             settle();
-            for (const auto &atom : d.atoms)
+            for (const auto &atom : d.atoms())
                 QVERIFY(QLineF(renderer->screenPosition(atom.position), view.atomScreenPosition(atom.id))
                             .length() < .1);
         };
@@ -329,7 +329,7 @@ class RenderingTest : public QObject {
         QTest::qWait(20);
         checkProjection();
         view.setSurfaceStyle(true, false, 100);
-        view.setSelection({d.atoms[1].id});
+        view.setSelection({d.atomAt(1).id});
         view.setDocument(d);
         view.setSurface(surface);
         settle();
@@ -342,7 +342,7 @@ class RenderingTest : public QObject {
         settle();
         QVERIFY(renderer->depthPeelingUsed());
         // Child rendering and annotation layers must not consume editor mouse events.
-        const auto position = view.atomScreenPosition(d.atoms[0].id).toPoint();
+        const auto position = view.atomScreenPosition(d.atomAt(0).id).toPoint();
         QCOMPARE(QApplication::widgetAt(view.mapToGlobal(position)), static_cast<QWidget *>(&view));
         QSignalSpy click(&view, &MoleculeView::atomClicked);
         QTest::mouseClick(&view, Qt::LeftButton, Qt::NoModifier, position);
@@ -400,7 +400,7 @@ class RenderingTest : public QObject {
         view.resize(320, 240);
         const auto d = molecule();
         view.setDocument(d);
-        view.setSelection({d.atoms[0].id});
+        view.setSelection({d.atomAt(0).id});
         view.show();
         view.fit();
         QTest::qWait(40);
@@ -417,7 +417,7 @@ class RenderingTest : public QObject {
         const auto clear = view.renderImage(3, ImageBackground::Transparent);
         QCOMPARE(clear.size(), device * 3);
         QCOMPARE(clear.pixelColor(3, 3).alpha(), 0);
-        const auto oxygen = view.atomScreenPosition(d.atoms[0].id) * 3 * view.devicePixelRatioF();
+        const auto oxygen = view.atomScreenPosition(d.atomAt(0).id) * 3 * view.devicePixelRatioF();
         QVERIFY(clear.pixelColor(oxygen.toPoint()).alpha() > 200);
         // The selected atom looks the same as an unselected one.
         view.setSelection({});
@@ -547,13 +547,14 @@ class RenderingTest : public QObject {
         view.setDocument(d);
         view.show();
         view.fit();
-        view.setHidden({d.atoms[0].id});
-        Ids boxed;
-        QObject::connect(&view, &MoleculeView::rectangleSelected, [&](const Ids &ids, bool) { boxed = ids; });
+        view.setHidden({d.atomAt(0).id});
+        AtomIds boxed;
+        QObject::connect(&view, &MoleculeView::rectangleSelected,
+                         [&](const AtomIds &ids, bool) { boxed = ids; });
         QTest::mousePress(&view, Qt::LeftButton, Qt::ShiftModifier, QPoint(5, 5));
         QTest::mouseMove(&view, QPoint(395, 295));
         QTest::mouseRelease(&view, Qt::LeftButton, Qt::ShiftModifier, QPoint(395, 295));
-        QCOMPARE(boxed, Ids{d.atoms[1].id});
+        QCOMPARE(boxed, AtomIds{d.atomAt(1).id});
 
         // 2. Zoomed spacefill rendering uses actual max atom radius (> 20 px) in label collision checks.
         view.setHidden({});

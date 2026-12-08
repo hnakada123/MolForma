@@ -56,32 +56,37 @@ QString coordinateText(const Atom &atom, CoordinateColumn column, CoordinateUnit
         return atom.name;
     return (column == CoordinateColumn::Ghost ? atom.ghost : atom.fixed) ? "1" : "0";
 }
-void setCoordinateCell(Document &document, const QString &id, CoordinateColumn column, const QString &text,
+void setCoordinateCell(Document &document, AtomId id, CoordinateColumn column, const QString &text,
                        CoordinateUnit unit) {
-    auto &atom = document.atom(id);
+    const Atom current = document.atom(id);
     if (column == CoordinateColumn::Element) {
-        const QString previous = atom.element;
-        const bool ghost = atom.ghost;
+        Atom next = current;
         // The separate checkbox owns ghost status; @ also explicitly enables it.
-        setSymbol(atom, text);
-        atom.ghost |= ghost;
-        if (atom.element != previous || atom.ghost != ghost) {
-            atom.stereo.clear();
-            for (auto &residue : document.residues)
-                if (std::find(residue.atoms.begin(), residue.atoms.end(), id) != residue.atoms.end())
-                    residue.modified = true;
-        }
+        setSymbol(next, text);
+        next.ghost |= current.ghost;
+        if (next.element != current.element || next.ghost != current.ghost) {
+            next.stereo.clear();
+            document.replaceAtom(id, std::move(next));
+            if (const ResidueId rid = document.residueOf(id); rid.valid()) {
+                auto r = *document.findResidue(rid);
+                r.modified = true;
+                document.updateResidue(r);
+            }
+        } else
+            document.replaceAtom(id, std::move(next));
     } else if (column >= CoordinateColumn::X && column <= CoordinateColumn::Z) {
         const int axis = int(column) - 1;
         // Do not round-trip a displayed value if the user did not change it.
-        if (text.trimmed() == coordinateText(atom, column, unit))
+        if (text.trimmed() == coordinateText(current, column, unit))
             return;
         const double value = finiteNumber(text) * coordinateScale(unit);
         if (!std::isfinite(value))
             fail(tr("座標が大きすぎます。"));
-        if (atom.fixed && value != atom.position[axis])
+        if (current.fixed && value != current.position[axis])
             fail(tr("固定原子の座標は変更できません。先に固定を解除してください。"));
-        atom.position[axis] = value;
+        Vec pos = current.position;
+        pos[axis] = value;
+        document.setAtomPosition(id, pos);
     } else {
         AtomProperties properties;
         if (column == CoordinateColumn::Mass)
@@ -120,61 +125,51 @@ Atom coordinateAtom(const QString &symbol, const QStringList &xyz, const QString
     return atom;
 }
 void replaceCoordinateStructure(Document &document, const Document &structure) {
-    auto errors = structure.validate();
-    if (!errors.isEmpty())
-        fail(errors.join('\n'));
-    // Removal invalidates old atom references and protects fixed atoms. Keep the
-    // project envelope and non-structural settings, including unknown future fields.
-    document.remove(document.ids());
-    document.atoms = structure.atoms;
-    document.bonds = structure.bonds;
-    document.parts = structure.parts;
-    document.residues = structure.residues;
-    document.chains = structure.chains;
-    document.centers = structure.centers;
+    document.replaceStructure(structure);
 }
 AtomChanges atomChanges(const Document &before, const Document &after) {
     AtomChanges changes;
     QHash<QString, const Atom *> old;
-    for (const auto &a : before.atoms)
-        old.insert(a.id, &a);
-    const bool shared = std::any_of(after.atoms.begin(), after.atoms.end(),
-                                    [&](const Atom &a) { return old.contains(a.id); });
-    const int common = std::min(before.atoms.size(), after.atoms.size());
+    old.reserve(before.atomCount());
+    for (const auto &a : before.atoms())
+        old.insert(before.externalId(a.id), &a);
+    const bool shared = std::any_of(after.atoms().begin(), after.atoms().end(),
+                                    [&](const Atom &a) { return old.contains(after.externalId(a.id)); });
+    const int common = std::min(before.atomCount(), after.atomCount());
     changes.byOrder = !shared && common > 0;
     for (int i = 0; changes.byOrder && i < common; ++i)
-        changes.byOrder = before.atoms[i].element == after.atoms[i].element &&
-                          before.atoms[i].ghost == after.atoms[i].ghost;
+        changes.byOrder = before.atomAt(i).element == after.atomAt(i).element &&
+                          before.atomAt(i).ghost == after.atomAt(i).ghost;
     if (changes.byOrder) {
-        for (int i = 0; i < after.atoms.size(); ++i)
-            if (i >= before.atoms.size())
-                changes.added.insert(after.atoms[i].id);
-            else if ((before.atoms[i].position - after.atoms[i].position).norm() > 1e-3)
-                changes.moved.insert(after.atoms[i].id);
-        for (int i = after.atoms.size(); i < before.atoms.size(); ++i)
-            changes.removed << before.atoms[i];
+        for (int i = 0; i < after.atomCount(); ++i)
+            if (i >= before.atomCount())
+                changes.added.insert(after.atomAt(i).id);
+            else if ((before.atomAt(i).position - after.atomAt(i).position).norm() > 1e-3)
+                changes.moved.insert(after.atomAt(i).id);
+        for (int i = after.atomCount(); i < before.atomCount(); ++i)
+            changes.removed << before.atomAt(i);
         return changes;
     }
-    for (const auto &a : after.atoms) {
-        const auto *original = old.take(a.id);
+    for (const auto &a : after.atoms()) {
+        const auto *original = old.take(after.externalId(a.id));
         if (!original)
             changes.added.insert(a.id);
         else if ((original->position - a.position).norm() > 1e-4)
             changes.moved.insert(a.id);
     }
-    for (const auto &a : before.atoms)
-        if (old.contains(a.id))
+    for (const auto &a : before.atoms())
+        if (old.contains(before.externalId(a.id)))
             changes.removed << a;
     return changes;
 }
 std::pair<double, double> applyResultGeometry(Document &document, const Document &result) {
-    if (result.atoms.size() != document.atoms.size())
+    if (result.atomCount() != document.atomCount())
         fail(tr("結果の原子数（%1）が編集中の分子（%2）と異なります。")
-                 .arg(result.atoms.size())
-                 .arg(document.atoms.size()));
+                 .arg(result.atomCount())
+                 .arg(document.atomCount()));
     double squares = 0, largest = 0;
-    for (int i = 0; i < document.atoms.size(); ++i) {
-        const auto &from = document.atoms[i], &to = result.atoms[i];
+    for (int i = 0; i < document.atomCount(); ++i) {
+        const auto &from = document.atomAt(i), &to = result.atomAt(i);
         if (from.element != to.element || from.ghost != to.ghost)
             fail(tr("原子%1の元素（%2%3 / 結果 %4%5）が一致しません。原子の順番が同じ計算結果を選んでくだ"
                     "さい。")
@@ -191,15 +186,15 @@ std::pair<double, double> applyResultGeometry(Document &document, const Document
         squares += moved * moved;
         largest = std::max(largest, moved);
     }
-    for (int i = 0; i < document.atoms.size(); ++i)
-        if (!document.atoms[i].fixed)
-            document.atoms[i].position = result.atoms[i].position;
-    return {document.atoms.isEmpty() ? 0 : std::sqrt(squares / document.atoms.size()), largest};
+    for (int i = 0; i < document.atomCount(); ++i)
+        if (!document.atomAt(i).fixed)
+            document.setAtomPositionAt(i, result.atomAt(i).position);
+    return {document.isEmpty() ? 0 : std::sqrt(squares / document.atomCount()), largest};
 }
 QVector<ZMatrixRow> zMatrix(const Document &d) {
-    const int n = d.atoms.size();
+    const int n = d.atomCount();
     QVector<ZMatrixRow> rows(n);
-    const auto position = [&](int i) { return d.atoms[i].position; };
+    const auto position = [&](int i) { return d.atomAt(i).position; };
     const Topology topology(d);
     // Angle at b between a and c, in degrees.
     const auto angle = [&](int a, int b, int c) {
@@ -265,7 +260,8 @@ QString zMatrixText(const Document &d) {
     QString text;
     for (int i = 0; i < rows.size(); ++i) {
         const auto &r = rows[i];
-        text += (d.atoms[i].ghost ? "bq" : "") + d.atoms[i].element;
+        const auto &atom = d.atomAt(i);
+        text += (atom.ghost ? "bq" : "") + atom.element;
         if (r.bond >= 0)
             text += QString(" %1 %2").arg(r.bond + 1).arg(r.distance, 0, 'f', 6);
         if (r.angle >= 0)

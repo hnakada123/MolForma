@@ -32,7 +32,7 @@ class PartPalette : public QWidget {
     bool hasChoice() const;
     QString choiceText() const; // The name on the chosen row.
     // The part of the chosen row, built in or the user's; fails without a row.
-    QJsonObject currentTemplate() const;
+    Template currentTemplate() const;
     // The chosen row is shown as chosen only while a tool places it.
     void showChoice(bool shown);
     // Makes the row of a part the chosen one by its key (as a drop names it). A part the list does not
@@ -73,7 +73,7 @@ class PartPalette : public QWidget {
     // A center element chosen outside the listed metals (S, P, Xe, ...) with the element buttons,
     // the periodic table or the search; listed first under "配位中心".
     QString centerElement;
-    QJsonArray customParts;
+    QVector<Template> customParts;
     void selectFirstPart(); // The first palette row that is a part, not a group heading.
     // Chooses an element for the atom tool, as from the periodic table or the common-element buttons.
     void chooseElement(const QString &symbol);

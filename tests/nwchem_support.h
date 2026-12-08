@@ -9,9 +9,9 @@
 
 // Sets one of the document's NWChem settings as stored, without a check.
 inline void set(mf::Document &d, const QString &key, const QJsonValue &value) {
-    auto s = d.data["nwchem"].toObject();
+    auto s = d.data()["nwchem"].toObject();
     s[key] = value;
-    d.data["nwchem"] = s;
+    d.setDataEntry("nwchem", s);
 }
 // The same, as the tests of the advanced options and of the output files name it.
 inline void base(mf::Document &d, const QString &key, const QJsonValue &value) {

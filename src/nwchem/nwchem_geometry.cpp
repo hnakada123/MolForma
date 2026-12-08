@@ -25,7 +25,7 @@ static NwchemGeometryFragment geometryFragment(const Document &document, Coordin
     auto errors = document.validate();
     if (!errors.isEmpty())
         fail(errors.join('\n'));
-    if (document.atoms.isEmpty())
+    if (document.isEmpty())
         fail(tr("原子を追加するとNWChem座標を表示します。"));
     // The shortest text that reads back as the same double: 0.758, not 0.75800000000000001.
     auto number = [](double value) { return QString::number(value, 'g', QLocale::FloatingPointShortest); };
@@ -40,8 +40,8 @@ static NwchemGeometryFragment geometryFragment(const Document &document, Coordin
     text += '\n';
     QStringList fixed;
     QSet<QString> ghosts;
-    for (int i = 0; i < document.atoms.size(); ++i) {
-        const auto &atom = document.atoms[i];
+    for (int i = 0; i < document.atomCount(); ++i) {
+        const auto &atom = document.atomAt(i);
         element(atom.element);
         const QString tag = (atom.ghost ? "bq" : "") + atom.element;
         const Vec p = atom.position / coordinateScale(unit);

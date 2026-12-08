@@ -8,8 +8,8 @@ Vec unit(const Vec &v);
 Mat rotation(const Vec &axis, double degrees);
 Mat alignVectors(const Vec &from, const Vec &to);
 std::pair<Mat, Vec> fitPoints(const QVector<Vec> &from, const QVector<Vec> &to);
-void transform(Document &d, const Ids &ids, const Mat &r = Mat::Identity(), const Vec &shift = Vec::Zero(),
-               const Vec &origin = Vec::Zero());
+void transform(Document &d, const AtomIds &ids, const Mat &r = Mat::Identity(),
+               const Vec &shift = Vec::Zero(), const Vec &origin = Vec::Zero());
 // A grid over [low, high] with the same spacing on every axis: `divisions` intervals along the
 // longest side; the other sides grow about their centers to whole intervals.
 struct UniformGrid {
@@ -19,16 +19,16 @@ struct UniformGrid {
 };
 UniformGrid uniformGrid(const Vec &low, const Vec &high, int divisions);
 // Geometric center (unweighted mean position) of the atoms.
-Vec centroid(const Document &d, const Ids &ids);
+Vec centroid(const Document &d, const AtomIds &ids);
 // Hydrogen bonds X–H···Y (X, Y = N, O, F) by geometry: the hydrogen has X as its only bond (dative bonds
 // aside), Y is 1.5–2.6 Å from it and the angle X–H···Y is at least 120°. Ghosts take no part. The
 // (hydrogen, acceptor) atom IDs in the order of the hydrogens; none for more than 5000 atoms.
-QVector<std::pair<QString, QString>> hydrogenBonds(const Document &d);
-double measure(const Document &d, const Ids &ids);
+QVector<std::pair<AtomId, AtomId>> hydrogenBonds(const Document &d);
+double measure(const Document &d, const AtomIds &ids);
 double measure(const QVector<Vec> &positions); // Distance, angle or dihedral of 2–4 points.
-void setDimension(Document &d, const Ids &ids, double value);
-void orient(Document &d, const Ids &ids);
-void centerMass(Document &d, const Ids &ids, bool principal);
+void setDimension(Document &d, const AtomIds &ids, double value);
+void orient(Document &d, const AtomIds &ids);
+void centerMass(Document &d, const AtomIds &ids, bool principal);
 // The rotational symmetry number used in thermochemistry: the proper rotations (identity included)
 // of the point group of the real atoms at the default tolerance, as "点群・対称化" shows it, with
 // isotopes and masses as distinct kinds (HDO 1, D2O 2). 0 if not determined (one atom, more than

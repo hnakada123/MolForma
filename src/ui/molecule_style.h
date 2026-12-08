@@ -5,6 +5,7 @@
 #include <QString>
 #include <QVector>
 #include <algorithm>
+#include <array>
 
 namespace mf {
 // How the 3D view draws a molecule: what is drawn, how large and in which colors, the same with QPainter
@@ -67,25 +68,25 @@ struct BondStyle {
     bool arrow = false;      // Dative, pointing at the second atom.
 };
 // The style of each bond kind, made once: views draw every bond on every frame.
-inline const BondStyle &bondStyle(const QString &kind) {
+inline const BondStyle &bondStyle(BondKind kind) {
     static const auto styles = [] {
-        QVector<std::pair<QString, BondStyle>> out;
-        for (const QString kind : {"single", "double", "triple", "aromatic", "dative"}) {
-            BondStyle style;
-            style.color = QColor(kind == "dative" ? "#2879bd" : kind == "aromatic" ? "#a36a2b" : "#748595");
-            const int count = kind == "double" ? 2 : kind == "triple" ? 3 : 1;
+        std::array<BondStyle, 5> out;
+        for (size_t i = 0; i < out.size(); ++i) {
+            const auto k = BondKind(i);
+            auto &style = out[i];
+            style.color = QColor(k == BondKind::Dative     ? "#2879bd"
+                                 : k == BondKind::Aromatic ? "#a36a2b"
+                                                           : "#748595");
+            const int count = k == BondKind::Double ? 2 : k == BondKind::Triple ? 3 : 1;
             for (int j = 0; j < count; ++j)
                 style.offsets << (j - (count - 1) * .5) * BondStyle::Spacing;
-            style.dashed = kind == "aromatic";
-            style.arrow = kind == "dative";
-            out.append({kind, style});
+            style.dashed = k == BondKind::Aromatic;
+            style.arrow = k == BondKind::Dative;
         }
         return out;
     }();
-    for (const auto &[name, style] : styles)
-        if (name == kind)
-            return style;
-    return styles.first().second; // Other kinds are drawn as single bonds.
+    const size_t i = size_t(kind);
+    return styles[i < styles.size() ? i : 0];
 }
 // Whether a bond is drawn as one plain line along it, the same from every direction.
 inline bool plainBond(const BondStyle &style) {

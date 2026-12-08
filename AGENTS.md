@@ -8,14 +8,20 @@ by responsibility, with paired headers and implementations in the same directory
 - `src/foundation/`: `files.*` owns byte-level file reads, atomic writes and JSON parsing;
   `structure_file.*` reads plain/gzip structure files with bounded decompression. `i18n.*` owns translation and
   `error.h` the common exception helper. This layer uses Qt Core and zlib, with no domain dependencies.
-- `src/project/`: `atom_references.*` adapts the persisted atom references in version-1 project
-  settings when IDs are removed or renamed, preserving unknown fields. It depends only on Qt Core;
+- `src/project/`: `atom_references.*` adapts the persisted atom references in project
+  settings when external IDs are removed or renamed, preserving unknown fields. It depends only on Qt Core;
   the molecular model delegates this schema traversal to it. Its one list of the settings that hold
   atom IDs (`nwchemAtomReferenceKeys`) must name the same settings as the specifications mark
   (`NwchemSettingSpec::atomReferences`); `test_core atomReferenceSettings` compares the two.
-- `src/model/`: `document.*` owns the stable-ID document and the `.molforma.json`
-  project serialization (format `molforma-project`, version 1) as JSON (`project`, `fromProject`); it
-  reads and writes no file (`saveProject`/`loadProject` of `io/document_storage.*` do).
+- `src/model/`: `ids.*` owns the 64-bit strong-typed entity IDs (`EntityId<Tag>`: `AtomId`,
+  `ResidueId`, `PartId`, `ChainId`, `PointChargeId`) and typed enums (`BondKind`, `BondSource`,
+  `TerminalState`, `TemplateCategory`) with string codecs. `document.*` owns the encapsulated
+  `Document` (private collections, incremental O(1) indices, invariant-preserving mutators,
+  single-source-of-truth `CoordinationSite` donors/part with derived `ligandPlacement`, and a
+  deterministic 128-bit boundary UUID codec `externalId`/`resolve*`/`renameExternalIds`) and the
+  `.molforma.json` project serialization (format `molforma-project`, version 2 write with automatic
+  version-1 migration in `fromProject`/`fromJson`); it reads and writes no file
+  (`saveProject`/`loadProject` of `io/document_storage.*` do).
   `elements.*` owns the element table (`Element`, `elements()`, `element()`), with the covalent and van
   der Waals radii and the one test of what a metal is (`Element::metal`), and whose colors are plain
   channels (`Rgb`): the model uses Qt Core only, and the UI makes a `QColor` of one (`toColor` in
@@ -24,23 +30,26 @@ by responsibility, with paired headers and implementations in the same directory
   (`bondDistance`), which the crystal reader uses for its molecules too. `geometry.*` owns
   double-precision geometry, the hydrogen bonds of a structure (`hydrogenBonds`),
   point groups and the passes that symmetrize a structure onto one.
-  Atom references kept in a part's metadata (the eta groups of a ligand, `Part::hapto`) go through typed
-  accessors, and `Document::remove`/`renameIds`/`validate` keep them like any other reference.
+  Ligand anchors (`Part::connections`, `Part::hapto`) and coordination occupancy (`Center::sites`)
+  are typed fields kept in sync by `Document::removeAtoms`/`setPartAnchors`/`occupySite`/`validate`.
   `setting_target.h` defines semantic owners (molecule, calculation, execution), independent of
   workspace tabs, and the one mapping to the legacy numbers of old job records and MCP responses
   (`legacySettingTab`, `settingTargetFromLegacyTab`). `diagnostic.h` defines diagnostics with stable codes, setting targets and typed fixes, and
   `ValidationFailure`, which throws a refused report whole. `units.h` owns coordinate units and
   physical conversion constants; `numbers.h` reads numbers with Fortran exponents ("1.5D-03").
-  `topology.*` indexes a document's atoms by ID with their bonded neighbors for loops over many atoms
-  (`Document::atom`/`index`/`neighbors`/`bond` scan the whole document), and `memo.h` keeps the last
+  `topology.*` provides lightweight graph algorithms (`component`, `molecules`, CSR neighbor spans)
+  over `Document`'s built-in O(1) atom and bond indices, and `memo.h` keeps the last
   results of checks that several panels run on the same document.
   `settings.h` owns the user's preferences as a store: its format (`SettingsFormat`), the one factory
   that constructs it (`userPreferences()`; never write `QSettings(…)` elsewhere) and the names of every
   key (`Preference::…`; never a key as a literal). Keys and the formats of their values are those of the
   files users have (`test_services preferenceKeysStayAsStored`).
-- `src/editing/`: `library.*`, `operations.*`, `peptide.*` and `coordination.*`
-  implement editing: `operations.*` also the orders of atoms (`sortAtoms`) and mirror images as copies,
-  `peptide.*` also a sequence built beside or in place of a structure (`buildSequence`). Panels and MCP
+- `src/editing/`: `library.*` owns typed `Template`/`TemplateAtom`/`TemplateBond` and the indexed
+  `TemplateLibrary` (`templateLibrary()`, `findTemplate()`); `operations.*`, `peptide.*` and
+  `coordination.*` implement editing (`coordination_geometry.*` and `peptide_geometry.*` own their
+  pure 3D coordinate solvers, independent of `Document` and JSON): `operations.*` also the orders of
+  atoms (`sortAtoms`) and mirror images as copies, `peptide.*` also a sequence built beside or in
+  place of a structure (`buildSequence`). Panels and MCP
   call these; a widget holds no such rule of its own. `editor_session.*` owns document edits, candidates and undo for both GUI and MCP,
   and the revision that stale checks and the MCP `revision` compare (never serialize documents for that).
   `atom_properties.*` shares atom-property edits and validation across panels and MCP.
@@ -54,7 +63,7 @@ by responsibility, with paired headers and implementations in the same directory
   processes, stale-result checks and candidate application, including runs of the external `xtb`
   (`xtb.*`: its input, `$fix` of fixed atoms and reading `xtbopt.xyz`; the program comes from
   Preferences `xtb/executable`, never from MCP).
-  `stereochemistry.*` optionally uses native RDKit for CIP and residue recognition.
+  `stereochemistry.*` optionally uses native RDKit for CIP and residue recognition (with cached SMARTS queries).
   `coordinates.*` implements coordinate edits, structure replacement and Z-matrices.
 - `src/io/`: `structure_io.*` routes project, XYZ, NWChem, Gaussian and native Open Babel
   import/export (`babel_io.*`: the formats read and written through the Open Babel API, mmCIF atoms
@@ -120,8 +129,8 @@ by responsibility, with paired headers and implementations in the same directory
   (supervisor, persisted queue/lock, Preferences `execution/running`: this layer's only preference
   outside `execution_environment.*`). It has no widgets or authorization rules: the window and
   headless MCP each hold a session and gate requests before calling it.
-  NEB (`task` "neb") stores its endpoint in `neb_end` by atom ID, maintained by `Document::remove`/
-  `renameIds` and the project adapter. `nwchem_restart.*` prepares database continuations (`restart`:
+  NEB (`task` "neb") stores its endpoint in `neb_end` by external atom ID, maintained by
+  `Document::removeAtoms`/`renameExternalIds` and the project adapter. `nwchem_restart.*` prepares database continuations (`restart`:
   input uses `restart`, omits geometry, skips finished tasks) and copies files to the new job.
   `run_record.*` alone owns job filenames (`JobFile`) and `run.json` reading/writing (`readRunRecord`,
   `writeRunRecord`), completion (`recordRunEnd`), saved plans (`runRecordPlan`) and typed `RunRecord`

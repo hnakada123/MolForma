@@ -38,8 +38,8 @@ inline QString tmsReferenceLog() {
         "H 0.57180645 0.7264572 -3.97304639\n");
     QString log = "NWChem\n Output coordinates in angstroms (scale by 1.8897 to convert to a.u.)\n\n"
                   " No. Tag Charge X Y Z\n ---- ---- ------ ----- ----- -----\n";
-    for (int i = 0; i < molecule.atoms.size(); ++i) {
-        const auto &a = molecule.atoms[i];
+    for (int i = 0; i < molecule.atomCount(); ++i) {
+        const auto &a = molecule.atomAt(i);
         log += QString(" %1 %2 %3 %4 %5 %6\n")
                    .arg(i + 1)
                    .arg(a.element)
@@ -52,8 +52,8 @@ inline QString tmsReferenceLog() {
     }
     log += "\nChemical Shielding Tensors (GIAO, in ppm)\n";
     int hydrogen = 0, carbon = 0;
-    for (int i = 0; i < molecule.atoms.size(); ++i) {
-        const auto element = molecule.atoms[i].element;
+    for (int i = 0; i < molecule.atomCount(); ++i) {
+        const auto element = molecule.atomAt(i).element;
         const double sigma = element == "H"   ? 32 + .01 * hydrogen++
                              : element == "C" ? 180 + .1 * carbon++
                                               : 450;

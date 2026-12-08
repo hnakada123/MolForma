@@ -45,7 +45,7 @@ ChargePage::ChargePage(EditorContext &editorServices, UiServices &uiServices,
     button(
         f, tr("形式電荷の合計を全電荷に適用"),
         [this] {
-            editorContext.edit(tr("全電荷を合わせる"), [](Document &d) { d.charge = d.expectedCharge(); });
+            editorContext.edit(tr("全電荷を合わせる"), [](Document &d) { d.setCharge(d.expectedCharge()); });
         },
         "applyMoleculeFormalCharge")
         ->setToolTip(
@@ -103,12 +103,12 @@ ChargePage::ChargePage(EditorContext &editorServices, UiServices &uiServices,
     chargeValue->setValue(.5);
     f->addRow(fieldsBox);
     connect(pointList, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
-        for (const auto &q : editorContext.displayDocument().pointCharges)
-            if (q.id == item->data(Qt::UserRole).toString()) {
-                for (int i = 0; i < 3; ++i)
-                    chargeFields[i]->setValue(q.position[i]);
-                chargeValue->setValue(q.charge);
-            }
+        const auto id = item->data(Qt::UserRole + 1).value<PointChargeId>();
+        if (const auto *q = editorContext.displayDocument().findPointCharge(id)) {
+            for (int i = 0; i < 3; ++i)
+                chargeFields[i]->setValue(q->position[i]);
+            chargeValue->setValue(q->charge);
+        }
     });
     button(
         f, tr("点電荷を追加"),
@@ -124,7 +124,7 @@ ChargePage::ChargePage(EditorContext &editorServices, UiServices &uiServices,
         [this] {
             if (!pointList->currentItem())
                 fail(tr("点電荷を選択してください。"));
-            QString id = pointList->currentItem()->data(Qt::UserRole).toString();
+            const auto id = pointList->currentItem()->data(Qt::UserRole + 1).value<PointChargeId>();
             Vec p = fields(chargeFields);
             double q = chargeValue->value();
             editorContext.edit(tr("点電荷を更新"), [=](Document &d) { setPointCharge(d, id, p, q); });
@@ -135,7 +135,7 @@ ChargePage::ChargePage(EditorContext &editorServices, UiServices &uiServices,
         [this] {
             if (!pointList->currentItem())
                 fail(tr("点電荷を選択してください。"));
-            QString id = pointList->currentItem()->data(Qt::UserRole).toString();
+            const auto id = pointList->currentItem()->data(Qt::UserRole + 1).value<PointChargeId>();
             editorContext.edit(tr("点電荷を削除"), [=](Document &d) { removePointCharge(d, id); });
         },
         "deletePointCharge");
@@ -155,7 +155,7 @@ ChargePage::ChargePage(EditorContext &editorServices, UiServices &uiServices,
         if (p.isEmpty())
             return;
         QString text = "# MolForma point charges; units=angstrom; x y z q\n";
-        for (const auto &q : editorContext.document().pointCharges)
+        for (const auto &q : editorContext.document().pointCharges())
             text += QString("%1 %2 %3 %4\n")
                         .arg(q.position.x(), 0, 'f', 10)
                         .arg(q.position.y(), 0, 'f', 10)
@@ -166,10 +166,12 @@ ChargePage::ChargePage(EditorContext &editorServices, UiServices &uiServices,
 }
 void ChargePage::refresh() {
     const auto &d = editorContext.displayDocument();
-    QString current = pointList->currentItem() ? pointList->currentItem()->data(Qt::UserRole).toString() : "";
+    const auto current = pointList->currentItem()
+                             ? pointList->currentItem()->data(Qt::UserRole + 1).value<PointChargeId>()
+                             : PointChargeId{};
     pointList->clear();
     int index = 0;
-    for (const auto &q : d.pointCharges) {
+    for (const auto &q : d.pointCharges()) {
         auto *item = new QListWidgetItem(QString("%1: %2 e  (%3, %4, %5)")
                                              .arg(++index)
                                              .arg(q.charge)
@@ -177,13 +179,14 @@ void ChargePage::refresh() {
                                              .arg(q.position.y(), 0, 'f', 2)
                                              .arg(q.position.z(), 0, 'f', 2),
                                          pointList);
-        item->setData(Qt::UserRole, q.id);
+        item->setData(Qt::UserRole, d.externalId(q.id));
+        item->setData(Qt::UserRole + 1, QVariant::fromValue(q.id));
         if (q.id == current)
             pointList->setCurrentItem(item);
     }
     pointList->setVisible(index > 0);
     pointEmpty->setVisible(index == 0);
-    chargeState->setText(tr("%1 · 多重度 %2").arg(d.charge).arg(d.multiplicity));
+    chargeState->setText(tr("%1 · 多重度 %2").arg(d.charge()).arg(d.multiplicity()));
     pointChargeState->setText(nwchemSettings(d)["include_point_charges"].toBool()
                                   ? tr("NWChem入力に含める")
                                   : tr("NWChem入力に含めない"));

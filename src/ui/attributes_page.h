@@ -14,7 +14,7 @@ class AttributesPage : public PropertyPage {
     // never left from an earlier atom.
     void showSelection();
     // Fixes atoms or frees them: the edit of the buttons here, and of the menu of the 3D view.
-    void fixAtoms(const Ids &ids, bool fixed);
+    void fixAtoms(const AtomIds &ids, bool fixed);
 
   private:
     QSpinBox *formal, *radical;

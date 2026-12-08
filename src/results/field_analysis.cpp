@@ -33,7 +33,7 @@ std::optional<double> sampleField(const ResultData &f, const Vec &p) {
 void validateFieldOverlay(const ResultData &surface, const ResultData &field) {
     if (surface.frames.isEmpty() || field.frames.isEmpty() || field.values.isEmpty())
         fail(tr("色付けには原子座標とCUBE格子が必要です。"));
-    const auto &a = surface.frames.first().molecule.atoms, &b = field.frames.first().molecule.atoms;
+    const auto &a = surface.frames.first().molecule.atoms(), &b = field.frames.first().molecule.atoms();
     if (a.size() != b.size())
         fail(tr("二つのCUBEの原子配置・座標系が一致しません。"));
     for (int i = 0; i < a.size(); ++i)

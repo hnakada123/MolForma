@@ -98,9 +98,9 @@ void editZMatrix(QWidget *parent, EditorContext &editor, UiServices &uiContext) 
                                         : Qt::ItemIsEnabled | Qt::ItemIsSelectable);
             };
             const auto atom = [&](int k) {
-                return k >= 0 ? document().atoms[k].element + QString::number(k + 1) : QString();
+                return k >= 0 ? document().atomAt(k).element + QString::number(k + 1) : QString();
             };
-            cell(0, document().atoms[i].element + QString::number(i + 1), false);
+            cell(0, document().atomAt(i).element + QString::number(i + 1), false);
             cell(1, atom(r.bond), false);
             cell(2, r.bond >= 0 ? QLocale().toString(r.distance, 'f', 4) : QString(), r.bond >= 0);
             cell(3, atom(r.angle), false);
@@ -116,8 +116,8 @@ void editZMatrix(QWidget *parent, EditorContext &editor, UiServices &uiContext) 
         if (filling || item->row() >= rows.size())
             return;
         const auto &r = rows[item->row()];
-        const auto id = [&](int k) { return document().atoms[k].id; };
-        Ids ids;
+        const auto id = [&](int k) { return document().atomAt(k).id; };
+        AtomIds ids;
         if (item->column() == 2)
             ids = {id(r.bond), id(item->row())};
         else if (item->column() == 4)
@@ -178,7 +178,7 @@ std::optional<SymmetryChoice> askSymmetrization(QWidget *parent, EditorContext &
         group = pointGroup(editor.displayDocument(), tolerance->value());
         uiContext.setPreference(Preference::symmetryTolerance, tolerance->value());
         if (group.name.isEmpty())
-            result->setText(editor.displayDocument().atoms.size() > 200
+            result->setText(editor.displayDocument().atomCount() > 200
                                 ? tr("200原子を超える構造は判定しません。")
                                 : tr("点群を決められませんでした。"));
         else
@@ -247,7 +247,7 @@ void preparePdb(QWidget *parent, EditorContext &editor, UiServices &uiContext) {
     const auto document = [&]() -> const Document & { return editor.document(); };
     if (editor.hasCandidate())
         fail(tr("先に候補を確定または取消してください。"));
-    if (document().atoms.isEmpty())
+    if (document().isEmpty())
         fail(tr("PDBファイルを開いてから診断してください。"));
     QDialog dialog(parent);
     dialog.setWindowTitle(tr("PDBの診断・修復"));
@@ -258,10 +258,15 @@ void preparePdb(QWidget *parent, EditorContext &editor, UiServices &uiContext) {
     layout->addWidget(intro);
     auto *list = new QListWidget;
     layout->addWidget(list);
-    for (const auto &r : document().residues) {
-        auto *item = new QListWidgetItem(
-            QString("%1 %2  ·  %3 / %4").arg(r.code).arg(r.number).arg(r.nTerminal, r.cTerminal), list);
-        item->setData(Qt::UserRole, r.id);
+    for (const auto &r : document().residues()) {
+        auto *item =
+            new QListWidgetItem(QString("%1 %2  ·  %3 / %4")
+                                    .arg(r.code)
+                                    .arg(r.number)
+                                    .arg(terminalStateName(r.nTerminal), terminalStateName(r.cTerminal)),
+                                list);
+        item->setData(Qt::UserRole, document().externalId(r.id));
+        item->setData(Qt::UserRole + 1, QVariant::fromValue(r.id));
     }
     auto *report = new QPlainTextEdit;
     report->setReadOnly(true);
@@ -272,7 +277,7 @@ void preparePdb(QWidget *parent, EditorContext &editor, UiServices &uiContext) {
             return;
         uiContext.safe([&] {
             report->setPlainText(
-                residueDiagnostics(document(), item->data(Qt::UserRole).toString()).join('\n'));
+                residueDiagnostics(document(), item->data(Qt::UserRole + 1).value<ResidueId>()).join('\n'));
         });
     });
     auto *actions = new QHBoxLayout;
@@ -287,13 +292,14 @@ void preparePdb(QWidget *parent, EditorContext &editor, UiServices &uiContext) {
         if (!list->currentItem())
             fail(tr("残基を選んでください。"));
         editor.setSelection(
-            residue(document(), list->currentItem()->data(Qt::UserRole).toString()).atoms.values());
+            residue(document(), list->currentItem()->data(Qt::UserRole + 1).value<ResidueId>())
+                .atoms.values());
         dialog.accept();
     });
     add(tr("修復候補を作成"), [&] {
         if (!list->currentItem())
             fail(tr("残基を選んでください。"));
-        auto rid = list->currentItem()->data(Qt::UserRole).toString();
+        const auto rid = list->currentItem()->data(Qt::UserRole + 1).value<ResidueId>();
         editor.edit(tr("PDBの欠損原子を補完"), [=](Document &d) { repairResidue(d, rid); }, true);
         dialog.accept();
     });

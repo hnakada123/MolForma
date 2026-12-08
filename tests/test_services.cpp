@@ -72,7 +72,7 @@ class ServicesTest : public QObject {
     void conformerSetWithoutWidgets() {
         auto base = Document::fromXyz("3\nwater\nO 0 0 0\nH .8 0 .6\nH -.8 0 .6\n");
         auto moved = base;
-        moved.atoms[1].position.x() += .3;
+        moved.setAtomPosition(moved.atomAt(1).id, moved.atomAt(1).position + Vec(.3, 0, 0));
         ConformerSet set;
         set.setConformers(base, {{base, 0, "MMFF94"}, {moved, 1, "MMFF94"}});
         auto saved = set.specification();
@@ -114,8 +114,8 @@ class ServicesTest : public QObject {
         });
         QVERIFY(frequencies);
         QCOMPARE(queued.size(), 1);
-        QVERIFY((queued[0].atoms[1].position - moved.atoms[1].position).norm() < 1e-9);
-        QCOMPARE(queued[0].ids(), base.ids());
+        QVERIFY((queued[0].atomAt(1).position - moved.atomAt(1).position).norm() < 1e-9);
+        QCOMPARE(queued[0].atomIds(), base.atomIds());
         QVERIFY(!set.entries()[0].toObject().contains("job"));
         QCOMPARE(set.entries()[1].toObject()["job"].toString(), "second-job");
         QCOMPARE(set.entries()[1].toObject()["future_entry"].toString(), "keep");
@@ -472,7 +472,7 @@ class ServicesTest : public QObject {
         QVERIFY(session.queue().entries().last().checkAccess);
         // One calculation per structure, under the name of the calculation.
         auto moved = d;
-        moved.atoms[1].position.x() += .2;
+        moved.setAtomPosition(moved.atomAt(1).id, moved.atomAt(1).position + Vec(.2, 0, 0));
         const auto folders = session.enqueueGeometries(d, jobs.path(), {d, moved}, true, check);
         QCOMPARE(folders.size(), 2);
         QCOMPARE(checks, 3);
@@ -483,11 +483,11 @@ class ServicesTest : public QObject {
             QCOMPARE(entries[1].name, QString("molforma_conf1"));
             QCOMPARE(entries[2].name, QString("molforma_conf2"));
             QCOMPARE(nwchemSettings(entries[2].document)["task"].toString(), QString("optimize_frequencies"));
-            QVERIFY((entries[2].document.atoms[1].position - moved.atoms[1].position).norm() < 1e-9);
+            QVERIFY((entries[2].document.atomAt(1).position - moved.atomAt(1).position).norm() < 1e-9);
         }
         // Other atoms in one structure refuse the whole batch; so does an empty one.
         auto other = moved;
-        other.atoms[1].element = "He";
+        other.updateAtomAt(1, [](Atom &a) { a.element = "He"; });
         QVERIFY_THROWS_EXCEPTION(std::runtime_error,
                                  session.enqueueGeometries(d, jobs.path(), {d, other}, false));
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, session.enqueueGeometries(d, jobs.path(), {}, false));
@@ -800,7 +800,7 @@ class ServicesTest : public QObject {
     void chemistryCandidateKeepsSnapshotAndProvenance() {
         EditorSession session;
         auto d = Document::fromXyz("1\ncarbon\nC 0 0 0\n");
-        d.envelope["future"] = QJsonObject{{"value", 42}};
+        d.setEnvelopeEntry("future", QJsonObject{{"value", 42}});
         session.reset(d);
         ChemistryJob job(session);
         int ready = 0;
@@ -814,8 +814,8 @@ class ServicesTest : public QObject {
         QCOMPARE(ready, 1);
         QVERIFY(session.candidateRemote());
         QCOMPARE(session.document().project(), d.project());
-        QCOMPARE(session.candidate()->envelope, d.envelope);
-        QCOMPARE(session.candidate()->atoms[0].position.x(), 1.0);
+        QCOMPARE(session.candidate()->envelope(), d.envelope());
+        QCOMPARE(session.candidate()->atomAt(0).position.x(), 1.0);
         session.confirm();
         session.navigate("undo");
         QCOMPARE(session.document().project(), d.project());
@@ -829,12 +829,15 @@ class ServicesTest : public QObject {
         connect(&job, &ChemistryJob::failed, this,
                 [&](const ChemistryRequest &, const QString &, bool) { ++failed; });
         job.start({"refine"});
-        session.edit("intervening edit", [](Document &d) { d.atoms[0].position.y() = 2; });
+        session.edit("intervening edit", [](Document &d) {
+            const auto &a = d.atomAt(0);
+            d.setAtomPosition(a.id, Vec(a.position.x(), 2, a.position.z()));
+        });
         QTRY_VERIFY(!job.active());
         QCOMPARE(failed, 1);
         QCOMPARE(ready, 0);
         QVERIFY(!session.candidate());
-        QCOMPARE(session.document().atoms[0].position.y(), 2.0);
+        QCOMPARE(session.document().atomAt(0).position.y(), 2.0);
         job.start({"refine", "hold"});
         QVERIFY(job.cancel());
         QVERIFY(!job.active());
@@ -849,8 +852,8 @@ class ServicesTest : public QObject {
         EditorSession session;
         // An aqua zinc ion: the metal that MMFF94/UFF refuse, fixed in place.
         auto d = Document::fromXyz("4\nzinc aqua\nZn 0 0 0\nO 2 0 0\nH 2.5 0.8 0\nH 2.5 -0.8 0\n");
-        d.charge = 2;
-        d.atoms[0].fixed = true;
+        d.setCharge(2);
+        d.updateAtomAt(0, [](Atom &a) { a.fixed = true; });
         session.reset(d);
         XtbOptions options;
         options.solvent = "water";
@@ -858,9 +861,9 @@ class ServicesTest : public QObject {
         QVERIFY2(run.ready, qPrintable(run.error));
         QVERIFY(session.candidate());
         const auto &c = *session.candidate();
-        QCOMPARE(c.atoms[0].position, d.atoms[0].position);
-        QVERIFY((c.atoms[1].position - Vec(2.1, 0, 0)).norm() < 1e-9);
-        QCOMPARE(c.ids(), d.ids());
+        QCOMPARE(c.atomAt(0).position, d.atomAt(0).position);
+        QVERIFY((c.atomAt(1).position - Vec(2.1, 0, 0)).norm() < 1e-9);
+        QCOMPARE(c.atomIds(), d.atomIds());
         QVERIFY(run.note.contains("GFN2-xTB") && run.note.contains("-5.07054444") &&
                 run.note.contains("収束"));
         const auto arguments = run.captured["arguments"].toVariant().toStringList();
@@ -886,20 +889,20 @@ class ServicesTest : public QObject {
         const auto &c = *session.candidate();
         Vec before = Vec::Zero(), after = Vec::Zero();
         for (int i = 0; i < 3; ++i) {
-            before += water.atoms[i].position / 3;
-            after += c.atoms[i].position / 3;
+            before += water.atomAt(i).position / 3;
+            after += c.atomAt(i).position / 3;
         }
         QVERIFY((before - after).norm() < 1e-9);
-        QVERIFY(std::abs((c.atoms[1].position - c.atoms[2].position).norm() - 1.05 * 1.516) < 1e-9);
+        QVERIFY(std::abs((c.atomAt(1).position - c.atomAt(2).position).norm() - 1.05 * 1.516) < 1e-9);
         QVERIFY(run.captured["arguments"].toVariant().toStringList().contains("--gfnff"));
         QVERIFY(run.control.isEmpty());
         session.cancel();
         // The selection moves; the other atoms are fixed in the xcontrol file.
         options = {};
-        options.moving = {water.atoms[1].id, water.atoms[2].id};
+        options.moving = {water.atomAt(1).id, water.atomAt(2).id};
         run = runXtb(session, options);
         QCOMPARE(run.control, QString("$fix\n   atoms: 1\n$end\n"));
-        QCOMPARE(session.candidate()->atoms[0].position, water.atoms[0].position);
+        QCOMPARE(session.candidate()->atomAt(0).position, water.atomAt(0).position);
         session.cancel();
         // The step limit: the structure with a note; errors and fixed atoms that moved: no candidate.
         run = runXtb(session, {}, "unconverged");
@@ -911,19 +914,19 @@ class ServicesTest : public QObject {
         QVERIFY(run.error.contains("Unknown element"));
         QVERIFY(!session.candidate());
         options = {};
-        options.moving = {water.atoms[1].id};
+        options.moving = {water.atomAt(1).id};
         run = runXtb(session, options, "fixed");
         QVERIFY(run.error.contains("固定した原子1"));
         // What xtb cannot take, and no program.
         auto ghost = water;
-        ghost.atoms[0].ghost = true;
+        ghost.updateAtomAt(0, [](Atom &a) { a.ghost = true; });
         session.reset(ghost);
         ChemistryJob job(session);
         ChemistryRequest request{"xtb"};
         request.executable = xtbExecutable(QCoreApplication::applicationDirPath() + "/fake_xtb" EXE);
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, job.start(request));
         session.reset(water);
-        request.xtb.moving = {water.atoms[0].id};
+        request.xtb.moving = {water.atomAt(0).id};
         request.xtb.method = "pm6";
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, job.start(request));
         request.xtb = {};
@@ -951,15 +954,30 @@ class ServicesTest : public QObject {
         };
         QVERIFY(!session.edit("nothing", [](Document &) {}));
         QVERIFY(!moved());
-        session.edit("move", [](Document &d) { d.atoms[0].position.y() = 1; });
+        session.edit("move", [](Document &d) {
+            const auto &a = d.atomAt(0);
+            d.setAtomPosition(a.id, Vec(a.position.x(), 1, a.position.z()));
+        });
         QVERIFY(moved());
         session.navigate("undo");
         QVERIFY(moved());
-        session.edit("candidate", [](Document &d) { d.atoms[0].position.y() = 2; }, true);
+        session.edit(
+            "candidate",
+            [](Document &d) {
+                const auto &a = d.atomAt(0);
+                d.setAtomPosition(a.id, Vec(a.position.x(), 2, a.position.z()));
+            },
+            true);
         QVERIFY(moved());
         session.cancel();
         QVERIFY(moved());
-        session.edit("candidate", [](Document &d) { d.atoms[0].position.y() = 2; }, true);
+        session.edit(
+            "candidate",
+            [](Document &d) {
+                const auto &a = d.atomAt(0);
+                d.setAtomPosition(a.id, Vec(a.position.x(), 2, a.position.z()));
+            },
+            true);
         QVERIFY(moved());
         session.confirm();
         QVERIFY(moved());
@@ -967,7 +985,7 @@ class ServicesTest : public QObject {
     void chemistryStartFailureAndFixedAtoms() {
         EditorSession session;
         auto d = Document::fromXyz("1\ncarbon\nC 0 0 0\n");
-        d.atoms[0].fixed = true;
+        d.updateAtomAt(0, [](Atom &a) { a.fixed = true; });
         session.reset(d);
         ChemistryJob job(session, nullptr, home.filePath("missing-worker"));
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, job.start({"smiles", "C"}));
@@ -987,7 +1005,7 @@ class ServicesTest : public QObject {
         QSettings settings(QSettings::IniFormat, QSettings::UserScope, "services", "test");
         DocumentStorage storage(settings), other(settings);
         auto d = Document::fromXyz("1\ncarbon\nC 0 0 0\n");
-        d.envelope["future"] = QJsonObject{{"value", 42}};
+        d.setEnvelopeEntry("future", QJsonObject{{"value", 42}});
         const auto path = home.filePath("project.molforma.json");
         storage.save(d, path);
         QCOMPARE(loadProject(path).project(), d.project());
@@ -1027,7 +1045,7 @@ int main(int argc, char **argv) {
         if (request["smiles"] == "hold")
             QThread::sleep(30);
         auto d = Document::fromJson(request["document"].toObject());
-        d.atoms[0].position.x() += 1;
+        d.setAtomPosition(d.atomAt(0).id, d.atomAt(0).position + Vec(1, 0, 0));
         writeFile(QString::fromLocal8Bit(argv[3]),
                   QJsonDocument(QJsonObject{{"document", d.toJson()}}).toJson());
         return 0;

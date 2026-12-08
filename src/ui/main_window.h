@@ -97,7 +97,7 @@ class MainWindow : public QMainWindow,
     void clearProjectPath() {
         storage.setPath({});
     }
-    void setSelection(const Ids &ids) override;
+    void setSelection(const AtomIds &ids) override;
     void loadDocument(const Document &d);
     // Ask about unsaved edits, then replace the project with an unsaved copy and reset its history.
     bool replaceUnsavedDocument(const Document &d) override;
@@ -134,7 +134,7 @@ class MainWindow : public QMainWindow,
     const std::optional<Document> &candidate() const {
         return session.candidate();
     }
-    const Ids &selection() const override;
+    const AtomIds &selection() const override;
     bool modified() const {
         return !undo.isClean();
     }
@@ -200,7 +200,7 @@ class MainWindow : public QMainWindow,
     void refreshPanel(QWidget *panel, bool always = false) override;
     void cancelWorker() override;
     // mode: smiles, fragment, refine, regenerate or conformers (count: conformers to keep).
-    void runWorker(const QString &mode, const QString &smiles = {}, const Ids &moving = {},
+    void runWorker(const QString &mode, const QString &smiles = {}, const AtomIds &moving = {},
                    int count = 10) override;
     // Optimizes the structure with xtb (the program named in Preferences, "xtb/executable"); the
     // result becomes a candidate. MCP cannot choose the program.

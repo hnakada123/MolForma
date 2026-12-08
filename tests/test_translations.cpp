@@ -399,7 +399,7 @@ class TranslationsTest : public QObject {
         // cut off at the right, as there is no horizontal scroll bar); a center brings the longest labels.
         w.edit("配位中心を配置",
                [](Document &d) { addCenter(d, "Na", "tetrahedral", Vec(8, 0, 0), 2.4, 1); });
-        w.setSelection({w.document().atoms.last().id});
+        w.setSelection({w.document().atoms().back().id});
         for (int i = 0; i < pages->count(); ++i) {
             pages->setCurrentIndex(i);
             QTest::qWait(20);

@@ -39,8 +39,8 @@ struct RunFixture {
 // Water for a job of the history: its jobs go to root, and the project holds what a job must keep.
 inline mf::Document water(const QString &root) {
     auto d = mf::Document::fromXyz("3\nwater\nO 0 0 0\nH .758 0 .504\nH -.758 0 .504\n");
-    d.atoms[0].fixed = true;
-    d.envelope["future"] = QJsonObject{{"preserve", 12}};
+    d.updateAtomAt(0, [](mf::Atom &a) { a.fixed = true; });
+    d.setEnvelopeEntry("future", QJsonObject{{"preserve", 12}});
     mf::setExecutionSetting(d, "job_root", root);
     mf::setExecutionSetting(d, "mode", "direct");
     mf::setExecutionSetting(d, "executable", QCoreApplication::applicationDirPath() + "/fake_nwchem" EXE);

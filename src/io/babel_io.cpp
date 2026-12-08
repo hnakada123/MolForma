@@ -64,7 +64,7 @@ static Document mmcifStructure(const QVector<MmcifAtom> &atoms, QStringList &not
 // Where a PDB or mmCIF structure comes from, and the part of the entry read.
 static void macromoleculeSource(Document &d, const QString &path, const QString &format,
                                 const MacromoleculeSelection &selection) {
-    auto meta = d.data["metadata"].toObject();
+    auto meta = d.data()["metadata"].toObject();
     meta["source_file"] = path;
     meta["source_format"] = format;
     meta["pdb_model"] = selection.model;
@@ -77,7 +77,7 @@ static void macromoleculeSource(Document &d, const QString &path, const QString 
         if (kept)
             kinds << kind;
     meta["pdb_components"] = kinds;
-    d.data["metadata"] = meta;
+    d.setDataEntry("metadata", meta);
 }
 Document importMmcif(const MmcifEntry &entry, const QString &path, const MacromoleculeSelection &selection,
                      QStringList *notes) {
@@ -143,10 +143,10 @@ Document importBabelStructure(const QString &path, const MacromoleculeSelection 
     if (ext == "pdb") {
         macromoleculeSource(d, path, ext, selection);
     } else {
-        auto meta = d.data["metadata"].toObject();
+        auto meta = d.data()["metadata"].toObject();
         meta["source_file"] = path;
         meta["source_format"] = ext;
-        d.data["metadata"] = meta;
+        d.setDataEntry("metadata", meta);
     }
     return d;
 }

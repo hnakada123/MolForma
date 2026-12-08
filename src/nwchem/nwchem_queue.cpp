@@ -248,10 +248,10 @@ QString NwchemQueue::enqueue(const Document &d, const QString &base, std::functi
             fail(tr("経路のエネルギー最高点は、座標スキャン・IRC・NEBの計算から引き継げます。"));
         if (chain.structure.startsWith("irc_") && from.task != NwchemTask::Irc)
             fail(tr("IRCの端の構造は、IRCの計算から引き継げます。"));
-        bool same = source.document.atoms.size() == d.atoms.size();
-        for (int i = 0; same && i < d.atoms.size(); ++i)
-            same = source.document.atoms[i].element == d.atoms[i].element &&
-                   source.document.atoms[i].ghost == d.atoms[i].ghost;
+        bool same = source.document.atomCount() == d.atomCount();
+        for (int i = 0; same && i < d.atomCount(); ++i)
+            same = source.document.atomAt(i).element == d.atomAt(i).element &&
+                   source.document.atomAt(i).ghost == d.atomAt(i).ghost;
         if (!same)
             fail(tr("引継ぎ元の計算（%1）と原子の数・順番が異なります。").arg(source.name));
         // Checked now, saved when the structure is there.

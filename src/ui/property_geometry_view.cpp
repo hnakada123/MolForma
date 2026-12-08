@@ -241,7 +241,7 @@ void PropertyGeometryView::refresh() {
         const auto molecule = geometry.isEmpty() ? data.frames.last().molecule : Document::fromXyz(geometry);
         view->setDocument(molecule);
         Vec center = Vec::Zero();
-        const auto &atoms = molecule.atoms;
+        const auto &atoms = molecule.atoms();
         for (const auto &a : atoms)
             center += a.position;
         center /= std::max<qsizetype>(1, atoms.size());

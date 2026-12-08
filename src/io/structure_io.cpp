@@ -89,13 +89,13 @@ Document gaussianStructure(const QString &text) {
         }
         element(a.element); // An element MolForma does not know fails here.
         a.position = position;
-        d.atoms << a;
+        d.addAtom(std::move(a));
     }
-    if (d.atoms.isEmpty())
+    if (d.isEmpty())
         fail(tr("Gaussian入力に原子がありません。"));
     perceiveBonds(d); // By distance, with their orders from the geometry, as for XYZ.
-    d.charge = charge;
-    d.multiplicity = multiplicity;
+    d.setCharge(charge);
+    d.setMultiplicity(multiplicity);
     return d;
 }
 StructureImport importStructureWithNotes(const QString &path, const StructureImportOptions &options) {
@@ -130,9 +130,9 @@ StructureImport importStructureWithNotes(const QString &path, const StructureImp
         // A crystal structure of a small molecule, rather than an entry of the PDB.
         if (crystalCif(bytes)) {
             auto d = crystalStructure(readCrystal(bytes), crystal);
-            auto meta = d.data["metadata"].toObject();
+            auto meta = d.data()["metadata"].toObject();
             meta["source_file"] = path;
-            d.data["metadata"] = meta;
+            d.setDataEntry("metadata", meta);
             return {d, {}};
         }
         imported.document = importMmcif(readMmcif(bytes), path, selection, &imported.notes);

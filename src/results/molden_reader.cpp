@@ -41,9 +41,9 @@ MoldenData moldenData(ResultData &r, const QStringList &lines) {
         Document d;
         for (const auto &line : blocks["ATOMS"]) {
             auto row = words(line);
-            if (row.size() != 6 || integer(row[1], 1, maxAtoms) != d.atoms.size() + 1)
+            if (row.size() != 6 || integer(row[1], 1, maxAtoms) != d.atomCount() + 1)
                 fail(tr("MOLDEN原子表の形式・番号が不正です。"));
-            d.atoms << atom(symbol(integer(row[2], 1, elements().last().number)), point(row, 3, scale));
+            d.addAtom(atom(symbol(integer(row[2], 1, elements().last().number)), point(row, 3, scale)));
         }
         addFrame(r, d, tr("MOLDEN原子座標"));
         r.orbitalFrame = 0;
@@ -128,7 +128,7 @@ MoldenData moldenData(ResultData &r, const QStringList &lines) {
             auto row = words(line);
             if (row.size() != 4)
                 fail(tr("MOLDENの振動基準座標が不正です。"));
-            d.atoms << atom(row[0], point(row, 1, BohrToAngstrom));
+            d.addAtom(atom(row[0], point(row, 1, BohrToAngstrom)));
         }
         addFrame(r, d, tr("MOLDEN振動基準座標"));
         r.vibrationGeometry = r.frames.last().molecule;
@@ -142,13 +142,13 @@ MoldenData moldenData(ResultData &r, const QStringList &lines) {
     QSet<int> seen;
     for (int i = 0; i < norm.size();) {
         auto row = words(norm[i++]);
-        if (row.size() != 2 || row[0].toLower() != "vibration" || r.vibrationGeometry.atoms.isEmpty())
+        if (row.size() != 2 || row[0].toLower() != "vibration" || r.vibrationGeometry.isEmpty())
             fail(tr("MOLDEN振動モードのヘッダー・基準座標が不正です。"));
         const int mode = integer(row[1], 1, r.modes.size()) - 1;
         if (seen.contains(mode))
             fail(tr("振動モードの番号が重複しています。"));
         seen.insert(mode);
-        for (int a = 0; a < r.vibrationGeometry.atoms.size(); ++a) {
+        for (int a = 0; a < r.vibrationGeometry.atomCount(); ++a) {
             if (i >= norm.size())
                 fail(tr("MOLDEN振動モードが途中で切れています。"));
             r.modes[mode].displacement << point(words(norm[i++]), 0, BohrToAngstrom);
@@ -191,8 +191,8 @@ void moldenSurface(ResultData &r, const MoldenData &m, int requestedOrbital, con
                 if (selected < 0)
                     selected = 0;
             }
-            Vec lo = atoms.atoms.first().position, hi = lo;
-            for (const auto &atom : atoms.atoms) {
+            Vec lo = atoms.atoms().first().position, hi = lo;
+            for (const auto &atom : atoms.atoms()) {
                 lo = lo.cwiseMin(atom.position);
                 hi = hi.cwiseMax(atom.position);
             }

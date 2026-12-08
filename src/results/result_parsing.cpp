@@ -93,11 +93,11 @@ Atom atom(QString tag, const Vec &p) {
     return a;
 }
 void addFrame(ResultData &r, Document d, const QString &label) {
-    if (d.atoms.isEmpty() || d.atoms.size() > maxAtoms || r.frames.size() >= maxFrames)
+    if (d.isEmpty() || d.atomCount() > maxAtoms || r.frames.size() >= maxFrames)
         fail(tr("構造数または原子数が対応範囲外です（2000構造・2000原子まで）。"));
-    qsizetype total = d.atoms.size();
+    qsizetype total = d.atomCount();
     for (const auto &frame : r.frames)
-        total += frame.molecule.atoms.size();
+        total += frame.molecule.atomCount();
     if (total > 200000)
         fail(tr("構造列が大きすぎます（合計20万原子まで）。"));
     d.inferBonds();

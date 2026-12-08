@@ -65,12 +65,13 @@ Atom withAtomProperties(Atom atom, const AtomProperties &p) {
     }
     return atom;
 }
-void setAtomProperties(Document &document, const Ids &ids, const AtomProperties &p) {
-    const auto atoms = document.indices(ids);
+void setAtomProperties(Document &document, const AtomIds &ids, const AtomProperties &p) {
+    const auto atoms = document.indicesOf(ids);
     QVector<Atom> changed;
+    changed.reserve(atoms.size());
     for (int i : atoms)
-        changed << withAtomProperties(document.atoms[i], p);
+        changed << withAtomProperties(document.atomAt(i), p);
     for (int k = 0; k < atoms.size(); ++k)
-        document.atoms[atoms[k]] = changed[k];
+        document.replaceAtom(ids[k], std::move(changed[k]));
 }
 } // namespace mf

@@ -748,9 +748,9 @@ void NwchemLog::Reader::readNeb(const QString &line) {
                 } else {
                     if (row.size() != 4)
                         return finish();
-                    bead.atoms << atom(row[0], point(row, 1));
-                    if (bead.atoms.size() == atoms) {
-                        if (!path.isEmpty() && path.first().atoms.size() != atoms)
+                    bead.addAtom(atom(row[0], point(row, 1)));
+                    if (bead.atomCount() == atoms) {
+                        if (!path.isEmpty() && path.first().atomCount() != atoms)
                             return finish();
                         path << bead;
                         energies << energy;
@@ -1134,21 +1134,20 @@ void NwchemLog::Reader::readCoordinates(const QString &line) {
             if (text) {
                 const auto row = words(*text);
                 if (row.size() == 6 && index.match(row[0]).hasMatch() &&
-                    integer(row[0], 1, maxAtoms) == d.atoms.size() + 1) {
+                    integer(row[0], 1, maxAtoms) == d.atomCount() + 1) {
                     try {
-                        d.atoms << atom(row[1], point(row, 3, scale));
+                        d.addAtom(atom(row[1], point(row, 3, scale)));
                         return true;
                     } catch (const std::exception &e) {
                         warn(r, QString::fromUtf8(e.what()));
-                        d.atoms.clear();
+                        d = Document();
                     }
                 }
             }
             // A complete table of another size is another geometry, such as a monomer of a
             // counterpoise correction.
-            const bool complete = !d.atoms.isEmpty() && text && text->trimmed().isEmpty();
-            if (complete &&
-                (r.frames.isEmpty() || r.frames.first().molecule.atoms.size() == d.atoms.size())) {
+            const bool complete = !d.isEmpty() && text && text->trimmed().isEmpty();
+            if (complete && (r.frames.isEmpty() || r.frames.first().molecule.atomCount() == d.atomCount())) {
                 addFrame(r, d, label);
                 if (scanAt > 0 && scan.contains(scanAt))
                     scan[scanAt]["frame"] = r.frames.size() - 1;
@@ -1166,20 +1165,20 @@ void NwchemLog::Reader::readModes(const QString &line) {
         if (!r.frames.isEmpty())
             r.vibrationGeometry = r.frames.last().molecule;
     }
-    if (QStringView(line).trimmed().startsWith(u"P.Frequency") && !r.vibrationGeometry.atoms.isEmpty()) {
+    if (QStringView(line).trimmed().startsWith(u"P.Frequency") && !r.vibrationGeometry.isEmpty()) {
         const auto values = words(line).mid(1);
         // NWChem prints six modes per table and 3N in all: a longer line is not one of its tables.
-        if (values.size() > 6 || r.modes.size() + values.size() > 3 * r.vibrationGeometry.atoms.size()) {
+        if (values.size() > 6 || r.modes.size() + values.size() > 3 * r.vibrationGeometry.atomCount()) {
             warn(r, tr("未完の振動モード表を読み飛ばしました。"));
             return;
         }
         QVector<ResultMode> modes;
         for (const auto &f : values)
             modes.append({number(f), std::numeric_limits<double>::quiet_NaN(),
-                          QVector<Vec>(r.vibrationGeometry.atoms.size(), Vec::Zero())});
+                          QVector<Vec>(r.vibrationGeometry.atomCount(), Vec::Zero())});
         // Blank lines, then one row per Cartesian coordinate.
         sections << [&r, modes, rows = 0, blank = true](const QString *text) mutable {
-            const int count = 3 * r.vibrationGeometry.atoms.size();
+            const int count = 3 * r.vibrationGeometry.atomCount();
             if (text && blank && text->trimmed().isEmpty())
                 return true;
             blank = false;
@@ -1365,9 +1364,9 @@ void NwchemLog::Reader::finishNeb() {
         for (int k = 0; k < nebPath.size(); ++k) {
             if (k > 0) {
                 double squares = 0;
-                for (int i = 0; i < nebPath[k].atoms.size(); ++i)
+                for (int i = 0; i < nebPath[k].atomCount(); ++i)
                     squares +=
-                        (nebPath[k].atoms[i].position - nebPath[k - 1].atoms[i].position).squaredNorm();
+                        (nebPath[k].atomAt(i).position - nebPath[k - 1].atomAt(i).position).squaredNorm();
                 distance += std::sqrt(squares);
             }
             addFrame(r, nebPath[k], tr("NEB 像 %1").arg(k + 1));

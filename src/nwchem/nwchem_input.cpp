@@ -30,7 +30,7 @@ void geometryBlocks(NwchemInputBuilder &out, const Document &d, CoordinateUnit u
     body.sourced(part.geometry.left(end), {"driver_cartesian"}, cartesianOverride);
     body.append(part.geometry.mid(end));
     out.block("geometry", body.result, {}, "driver", {SettingTarget::Molecule},
-              tr("geometry（%n 原子）", nullptr, d.atoms.size()));
+              tr("geometry（%n 原子）", nullptr, d.atomCount()));
     out.block("constraints", part.constraints, {}, {}, {SettingTarget::Molecule});
 }
 void basisBlocks(NwchemInputBuilder &out, const Document &d, const QJsonObject &s, bool allGhosts) {
@@ -40,7 +40,7 @@ void basisBlocks(NwchemInputBuilder &out, const Document &d, const QJsonObject &
                            (s["basis_functions"] == "auto" && !cartesianByConvention(basis));
     const auto p = pasted(s);
     QSet<QString> real, ghosts, ecps;
-    for (const auto &a : d.atoms) {
+    for (const auto &a : d.atoms()) {
         (a.ghost ? ghosts : real).insert(a.element);
         if (!a.ghost && coreElectrons(s, p, a.element, element(a.element).number))
             ecps.insert(a.element);
@@ -111,7 +111,7 @@ void methodBlocks(NwchemInputBuilder &out, const Document &d, const QJsonObject 
                     (QString(f->value) == "custom" ? str("xc_custom").simplified() : QString(f->xc)) + '\n');
         if (*f->extra)
             body.append(QString("  ") + f->extra + '\n');
-        body.append("  mult " + QString::number(d.multiplicity) + '\n');
+        body.append("  mult " + QString::number(d.multiplicity()) + '\n');
         if (check.reference == "uhf")
             body.append("  odft\n");
         QString convergence;
@@ -137,7 +137,7 @@ void methodBlocks(NwchemInputBuilder &out, const Document &d, const QJsonObject 
         body.append("end\n");
         out.block("dft", body.result, "method", "dft");
     } else {
-        body.append("\nscf\n  " + check.reference + "\n  nopen " + QString::number(d.multiplicity - 1) +
+        body.append("\nscf\n  " + check.reference + "\n  nopen " + QString::number(d.multiplicity() - 1) +
                     "\n  maxiter " + integer("scf_maxiter") + '\n');
         if (!own || advanced.contains("scf_thresh"))
             body.sourced("  thresh " + nwchemAdvancedNumber(d, "scf_thresh", threshold) + '\n',
@@ -207,10 +207,11 @@ void fragmentGuess(NwchemInputBuilder &out, NwchemTaskCursor &tasks, const Docum
         out.task(tasks, NwchemTaskPhase::Fragments, "fragment_guess");
     }
     const auto output = nwchemAdvanced(d)["vectors_output"].toString();
-    out.block("set", "\nset geometry geometry\ncharge " + QString::number(d.charge) + '\n', "fragment_guess");
+    out.block("set", "\nset geometry geometry\ncharge " + QString::number(d.charge()) + '\n',
+              "fragment_guess");
     out.block(dft ? "dft" : "scf",
-              block(d.multiplicity, "input fragment " + files.join(' ') +
-                                        (output.isEmpty() ? QString() : " output \"" + output + '"')),
+              block(d.multiplicity(), "input fragment " + files.join(' ') +
+                                          (output.isEmpty() ? QString() : " output \"" + output + '"')),
               "fragment_guess");
 }
 } // namespace
@@ -246,14 +247,15 @@ static NwchemGeneratedInput generation(const Document &d) {
     out.block("memory", "memory total " + integer("memory_mb") + " mb\n", "memory_mb", {},
               {SettingTarget::Execution});
     out.append(nwchemAdvancedLines(d, "files"));
-    out.block("charge", "charge " + QString::number(d.charge) + '\n', "charge");
+    out.block("charge", "charge " + QString::number(d.charge()) + '\n', "charge");
     if (!restart.active())
         out.append("\n");
     if (!scan && !restart.active()) {
         Document geometry = d;
         if (calc.optimization())
-            for (auto &a : geometry.atoms)
-                a.fixed |= a.ghost;
+            for (int i = 0; i < geometry.atomCount(); ++i)
+                if (geometry.atomAt(i).ghost)
+                    geometry.updateAtomAt(i, [](Atom &a) { a.fixed = true; });
         NwchemGeometryOptions options;
         if (calc.optimization())
             options.zcoord = constraintLines(d, s, scale);
@@ -265,8 +267,9 @@ static NwchemGeneratedInput generation(const Document &d) {
         for (int k = 0; k < fragments.size(); ++k) {
             Document piece;
             for (int i : fragments[k].atoms) {
-                piece.atoms << d.atoms[i];
-                piece.atoms.last().fixed = false;
+                Atom a = d.atomAt(i);
+                a.fixed = false;
+                piece.addAtom(std::move(a));
             }
             NwchemGeometryOptions options;
             options.name = QString("frag%1").arg(k + 1);
@@ -282,9 +285,9 @@ static NwchemGeneratedInput generation(const Document &d) {
         }
     }
     basisBlocks(out, d, s, s["bsse"].toBool());
-    if (s["include_point_charges"].toBool() && !d.pointCharges.isEmpty()) {
+    if (s["include_point_charges"].toBool() && !d.pointCharges().isEmpty()) {
         QString text = "\nbq units angstrom\n";
-        for (const auto &q : d.pointCharges)
+        for (const auto &q : d.pointCharges())
             text += QString("  %1 %2 %3 %4\n")
                         .arg(shortest(q.position.x()), shortest(q.position.y()), shortest(q.position.z()),
                              shortest(q.charge));
@@ -359,8 +362,8 @@ static NwchemGeneratedInput generation(const Document &d) {
             if (reuse) {
                 // The masses of the geometry block, which a restart leaves out: by atom number.
                 QString text = "\nfreq\n  reuse\n";
-                for (int i = 0; i < d.atoms.size(); ++i)
-                    if (const double mass = nwchemAtomMass(d.atoms[i]); mass > 0)
+                for (int i = 0; i < d.atomCount(); ++i)
+                    if (const double mass = nwchemAtomMass(d.atomAt(i)); mass > 0)
                         text += QString("  mass %1 %2\n")
                                     .arg(i + 1)
                                     .arg(QString::number(mass, 'g', QLocale::FloatingPointShortest));

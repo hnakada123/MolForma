@@ -135,7 +135,7 @@ class AdvancedTest : public QObject {
         auto invalid = w.document();
         auto settings = nwchemSettings(invalid);
         settings["method"] = "dft";
-        invalid.data["nwchem"] = settings;
+        invalid.setDataEntry("nwchem", settings);
         setNwchemAdvanced(invalid, "dft_damp", 200);
         const auto report = validateNwchem(invalid);
         auto *diagnostics = w.findChild<DiagnosticsList *>("calculationValidation");
@@ -149,7 +149,13 @@ class AdvancedTest : public QObject {
         emit diagnostics->itemClicked(damping);
         QCOMPARE(w.findChild<QLabel *>("calculationDetailTitle")->text(), option("dft_damp").label);
         QVERIFY(damp->isVisibleTo(&w));
-        w.edit("candidate", [](Document &next) { next.atoms[1].position.x() += 0.1; }, true);
+        w.edit(
+            "candidate",
+            [](Document &next) {
+                const auto &a = next.atomAt(1);
+                next.setAtomPosition(a.id, a.position + Vec(0.1, 0, 0));
+            },
+            true);
         QVERIFY(!w.findChild<QLineEdit *>("advanced_scf_thresh")->isEnabled());
         QVERIFY(!button(w, "calculationResetAll")->isEnabled());
         QVERIFY(!button(w, "inputPreviewSave")->isEnabled());

@@ -120,7 +120,7 @@ class McpTest : public QObject {
         Document water;
         placeTemplate(water, findTemplate("skeleton:water"), Vec::Zero());
         w.loadDocument(water);
-        w.setSelection({w.document().atoms[0].id, w.document().atoms[1].id}); // Enables the dimension.
+        w.setSelection({w.document().atomAt(0).id, w.document().atomAt(1).id}); // Enables the dimension.
         w.show();
         McpGui gui(w);
         McpServer s(gui.editor());
@@ -138,7 +138,7 @@ class McpTest : public QObject {
         QTRY_COMPARE(get()["state"].toString(), "failed");
         QCOMPARE(w.findChild<QDoubleSpinBox *>("dimensionValue")->value(), 2.15);
         command = data(change(s, "ui_set_value", {{"target", target}, {"value", 3.0}}));
-        w.edit("Concurrent GUI edit", [](Document &d) { d.charge = -1; });
+        w.edit("Concurrent GUI edit", [](Document &d) { d.setCharge(-1); });
         QTRY_COMPARE(get()["state"].toString(), "failed");
         QVERIFY(get()["error"].toString().contains("Document changed"));
         auto *temporary = new QPushButton("temporary", &w);
@@ -159,13 +159,13 @@ class McpTest : public QObject {
         command = data(change(s, "ui_edit_cell",
                               {{"target", "coordinateTable"}, {"row", 1}, {"column", 1}, {"value", "2.15"}}));
         QTRY_VERIFY2(get()["state"] == "done", qPrintable(QString::fromUtf8(QJsonDocument(get()).toJson())));
-        QCOMPARE(w.document().atoms[1].position.x(), 2.15);
+        QCOMPARE(w.document().atomAt(1).position.x(), 2.15);
         QVERIFY(!failed(change(s, "history", {{"action", "undo"}})));
         QCOMPARE(w.document().project(), original);
-        command = data(change(s, "set_selection", {{"ids", QJsonArray{w.document().atoms[1].id}}}));
+        const auto atom1Ext = w.document().externalId(w.document().atomAt(1).id);
+        command = data(change(s, "set_selection", {{"ids", QJsonArray{atom1Ext}}}));
         QTRY_COMPARE(get()["state"].toString(), "done");
-        QCOMPARE(data(call(s, "get_app_state", scoped(s)))["selection"].toArray(),
-                 QJsonArray{w.document().atoms[1].id});
+        QCOMPARE(data(call(s, "get_app_state", scoped(s)))["selection"].toArray(), QJsonArray{atom1Ext});
         // Some native controls apply their settings on editingFinished, not valueChanged.
         QSpinBox spin(&w);
         spin.setObjectName("testCommitSpin");
@@ -187,7 +187,7 @@ class McpTest : public QObject {
         QVERIFY(modified);
         // A dropped part must exist; it never falls back to the part chosen in the palette.
         w.findChild<QTabWidget *>("workspaceTabs")->setCurrentIndex(0);
-        const int atoms = w.document().atoms.size();
+        const int atoms = w.document().atomCount();
         QString warning; // The GUI reports the unknown part like any rejected edit.
         QTimer closer;
         QObject::connect(&closer, &QTimer::timeout, &w, [&] {
@@ -203,7 +203,7 @@ class McpTest : public QObject {
         QTRY_VERIFY(warning.contains("部品が見つかりません"));
         QTRY_COMPARE(get()["state"].toString(), "done");
         closer.stop();
-        QCOMPARE(w.document().atoms.size(), atoms);
+        QCOMPARE(w.document().atomCount(), atoms);
         command = data(change(s, "ui_input",
                               {{"target", "moleculeView"},
                                {"action", "drop_template"},
@@ -211,7 +211,7 @@ class McpTest : public QObject {
                                {"x", 20},
                                {"y", 20}}));
         QTRY_VERIFY2(get()["state"] == "done", qPrintable(QString::fromUtf8(QJsonDocument(get()).toJson())));
-        QCOMPARE(w.document().atoms.size(), atoms + 5);
+        QCOMPARE(w.document().atomCount(), atoms + 5);
     }
     void viewPositionsAndChainedLigands() {
         // get_ui_item lists the atoms and site markers of the 3D view where ui_input clicks them, and
@@ -239,7 +239,7 @@ class McpTest : public QObject {
                     return m.toObject();
             return QJsonObject();
         };
-        QCOMPARE(site(1)["center"].toString(), w.document().atoms[0].id);
+        QCOMPARE(site(1)["center"].toString(), w.document().externalId(w.document().atomAt(0).id));
         QJsonObject command;
         const auto get = [&] {
             return data(call(s, "get_ui_command", scoped(s, {{"commandId", command["commandId"]}})));
@@ -252,7 +252,7 @@ class McpTest : public QObject {
                                {"y", site(1)["y"]}}));
         QTRY_COMPARE(get()["state"].toString(), "done");
         QVERIFY(data(call(s, "get_app_state", scoped(s)))["candidate"].toBool());
-        QCOMPARE(w.document().atoms.size(), 1);
+        QCOMPARE(w.document().atomCount(), 1);
         const auto second = site(2);
         command = data(change(
             s, "ui_input",
@@ -332,7 +332,7 @@ class McpTest : public QObject {
         placeTemplate(water, findTemplate("skeleton:water"), Vec::Zero());
         w.loadDocument(water);
         w.show();
-        w.setSelection({water.atoms[0].id});
+        w.setSelection({water.atomAt(0).id});
         w.canvas()->setObjectName("testCanvas");
         McpGui gui(w);
         McpServer s(gui.editor());
@@ -359,7 +359,7 @@ class McpTest : public QObject {
         QTRY_COMPARE(data(call(s, "get_ui_command", scoped(s, {{"commandId", id}})))["state"].toString(),
                      "done");
         QVERIFY(found);
-        QVERIFY(w.document().atom(water.atoms[0].id).fixed);
+        QVERIFY(w.document().atom(water.atomAt(0).id).fixed);
         QVERIFY(!QApplication::activePopupWidget());
     }
     void startupDialogRemainsReachable() {
@@ -491,7 +491,7 @@ class McpTest : public QObject {
         QCOMPARE(processCommand(process, "results_action", {{"action", "save_xyz"}, {"path", xyz}})["state"]
                      .toString(),
                  "done");
-        QCOMPARE(Document::fromXyz(QString::fromUtf8(readFile(xyz))).atoms.size(), 2);
+        QCOMPARE(Document::fromXyz(QString::fromUtf8(readFile(xyz))).atomCount(), 2);
         QCOMPARE(
             processCommand(process, "results_action", {{"action", "select_orbital"}, {"index", 0}})["state"]
                 .toString(),
@@ -570,24 +570,26 @@ class McpTest : public QObject {
     void largeGuiDocument() {
         Document large;
         buildPeptide(large, {"GLY", "HIS", "GLY"}, "charged", "charged");
-        for (auto &r : large.residues)
-            r.metadata["pdb_chain"] = "A";
+        for (const auto &res : large.residues()) {
+            auto updated = res;
+            updated.metadata["pdb_chain"] = "A";
+            large.updateResidue(updated);
+        }
         const auto addResidue = [&](const QString &code, int number, const QString &chain,
                                     const QVector<std::tuple<QString, QString, Vec>> &atoms) {
             Residue r;
             r.code = code;
             r.number = number;
-            r.chain = newId();
+            r.chain = large.createChain();
             r.metadata["pdb_chain"] = chain;
             for (const auto &[name, symbol, position] : atoms) {
                 Atom a;
                 a.element = symbol;
                 a.position = position;
-                r.atoms[name] = a.id;
-                large.atoms << a;
+                r.atoms[name] = large.addAtom(a);
             }
-            large.residues << r;
-            large.chains[r.chain] = {r.id};
+            const ResidueId rid = large.addResidue(r);
+            large.setChainResidues(r.chain, {rid});
             return r.atoms.first();
         };
         const auto zinc = addResidue("ZN", 101, "A", {{"ZN", "Zn", Vec(0, 0, 8)}});
@@ -596,11 +598,11 @@ class McpTest : public QObject {
             addResidue(
                 "HOH", 1000 + i, "W",
                 {{"O", "O", at}, {"H1", "H", at + Vec(.76, 0, .59)}, {"H2", "H", at + Vec(-.76, 0, .59)}});
-            const auto &r = large.residues.last();
-            large.bonds.append({r.atoms["O"], r.atoms["H1"], "single", {}, "explicit"});
-            large.bonds.append({r.atoms["O"], r.atoms["H2"], "single", {}, "explicit"});
+            const auto &r = large.residues().back();
+            large.setBond(r.atoms.value("O"), r.atoms.value("H1"), BondKind::Single, BondSource::Explicit);
+            large.setBond(r.atoms.value("O"), r.atoms.value("H2"), BondKind::Single, BondSource::Explicit);
         }
-        QVERIFY(large.atoms.size() > 10000);
+        QVERIFY(large.atomCount() > 10000);
         QVERIFY2(large.validate().isEmpty(), qPrintable(large.validate().join('\n')));
         MainWindow w;
         w.loadDocument(large);
@@ -614,13 +616,13 @@ class McpTest : public QObject {
                           {{"element", "He"}, {"position", QJsonArray{0, 0, -20}}, {"preview", false}});
         QVERIFY(failed(response));
         QVERIFY(QJsonDocument(response).toJson().contains("cannot make documents"));
-        QCOMPARE(w.document().atoms.size(), large.atoms.size());
+        QCOMPARE(w.document().atomCount(), large.atomCount());
         QTemporaryDir dir;
         QVERIFY(!failed(change(s, "save_file", {{"path", dir.filePath("large.molforma.json")}})));
         // The summary instead of megabytes of project.
         const auto summary = data(call(s, "get_document", scoped(s, {{"include", QJsonArray{"residues"}}})));
         QVERIFY(!summary.contains("project"));
-        QCOMPARE(summary["atomCount"].toInt(), large.atoms.size());
+        QCOMPARE(summary["atomCount"].toInt(), large.atomCount());
         const auto residues = summary["residues"].toObject();
         const auto chains = residues["chains"].toArray();
         QCOMPARE(chains.size(), 2);
@@ -635,7 +637,7 @@ class McpTest : public QObject {
             s, "cut_out_site",
             {{"residues", QJsonArray{QJsonObject{{"code", "ZN"}}}}, {"radius", 3}, {"preview", false}});
         QVERIFY2(!failed(response), qPrintable(QString::fromUtf8(QJsonDocument(response).toJson())));
-        QVERIFY(w.document().atoms.size() < 10000);
+        QVERIFY(w.document().atomCount() < 10000);
         QVERIFY(w.document().contains(zinc));
         // MCP itself makes no such document.
         McpServer headless;
@@ -644,7 +646,7 @@ class McpTest : public QObject {
             xyz += QString("He %1 %2 %3\n").arg(3 * (i % 22)).arg(3 * (i / 22 % 22)).arg(3 * (i / 484));
         QVERIFY(failed(
             change(headless, "import_document", {{"format", "xyz"}, {"text", xyz}, {"preview", false}})));
-        QCOMPARE(committed(headless).atoms.size(), 0);
+        QCOMPARE(committed(headless).atomCount(), 0);
     }
     void guiIntegration() {
         MainWindow window;
@@ -663,17 +665,20 @@ class McpTest : public QObject {
         QVERIFY(!failed(change(server, "place_template",
                                {{"templateId", "skeleton:water"}, {"position", QJsonArray{0, 0, 0}}})));
         QVERIFY(window.hasCandidate());
-        QCOMPARE(window.document().atoms.size(), 0);
+        QCOMPARE(window.document().atomCount(), 0);
         QVERIFY(!failed(change(server, "history", {{"action", "confirm"}})));
-        QCOMPARE(window.document().atoms.size(), 3);
+        QCOMPARE(window.document().atomCount(), 3);
         QVERIFY(window.history()->canUndo());
         const QJsonValue stale = server.snapshot().value("revision");
-        window.edit("User edit", [](Document &d) { d.atoms[0].position.x() += 2; });
+        window.edit("User edit", [](Document &d) {
+            const auto &a = d.atomAt(0);
+            d.setAtomPosition(a.id, a.position + Vec(2, 0, 0));
+        });
         QVERIFY(failed(
             call(server, "history",
                  {{"documentId", server.documentId()}, {"expectedRevision", stale}, {"action", "undo"}})));
         QVERIFY(!failed(change(server, "history", {{"action", "undo"}})));
-        QCOMPARE(window.document().atoms.size(), 3);
+        QCOMPARE(window.document().atomCount(), 3);
         // Envelope-only replacements must also participate in candidates and GUI undo.
         auto project = window.document().project();
         project["future_field"] = "new metadata";
@@ -681,9 +686,9 @@ class McpTest : public QObject {
                                {{"format", "project"},
                                 {"text", QString::fromUtf8(QJsonDocument(project).toJson())},
                                 {"preview", false}})));
-        QCOMPARE(window.document().envelope["future_field"].toString(), QString("new metadata"));
+        QCOMPARE(window.document().envelope()["future_field"].toString(), QString("new metadata"));
         QVERIFY(!failed(change(server, "history", {{"action", "undo"}})));
-        QVERIFY(!window.document().envelope.contains("future_field"));
+        QVERIFY(!window.document().envelope().contains("future_field"));
     }
     void toolMetadataAndPrompts() {
         MainWindow w;
@@ -1152,7 +1157,7 @@ class McpTest : public QObject {
         QVERIFY(w.hasCandidate());
         w.confirmCandidate();
         QCOMPARE(executionSettings(w.document())["executable"],
-                 project.data["nwchem_execution"].toObject()["executable"]);
+                 project.data()["nwchem_execution"].toObject()["executable"]);
         QVERIFY(refused());
         // Nor does undoing and redoing that edit.
         w.history()->undo();

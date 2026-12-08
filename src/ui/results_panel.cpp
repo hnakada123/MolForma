@@ -568,7 +568,7 @@ void ResultsPanel::buildTabs() {
     spectroscopy = new SpectroscopyView(uiContext, this);
     tabs->addTab(spectroscopy, tr("スペクトル"));
     connect(spectroscopy, &SpectroscopyView::atomSelected, this, [this](int index) {
-        if (index < 0 || data.frames.isEmpty() || index >= data.frames.last().molecule.atoms.size())
+        if (index < 0 || data.frames.isEmpty() || index >= data.frames.last().molecule.atomCount())
             return;
         measurement->setPicked({index});
         selectFrame(data.frames.size() - 1);
@@ -1603,7 +1603,7 @@ void ResultsPanel::showOverview() {
         font.setBold(true);
         formula->setFont(font);
         layout->addWidget(formula);
-        label(tr("%n原子 · %1 · %2", nullptr, int(molecule.atoms.size()))
+        label(tr("%n原子 · %1 · %2", nullptr, molecule.atomCount())
                   .arg(formatName(data.format), QFileInfo(data.source).fileName()),
               "muted");
     } else
@@ -1945,7 +1945,7 @@ void ResultsPanel::showArrows() {
     const int n = presentation.mode();
     // Only over the reference structure the displacements belong to.
     if (!arrows->isChecked() || !presentation.showingMode() || n < 0 || n >= data.modes.size() ||
-        data.modes[n].displacement.size() != data.vibrationGeometry.atoms.size() ||
+        data.modes[n].displacement.size() != data.vibrationGeometry.atomCount() ||
         presentation.animation() != ResultAnimation::None || presentation.displaced()) {
         view->setArrows({});
         return;
@@ -1955,8 +1955,8 @@ void ResultsPanel::showArrows() {
     for (const auto &v : data.modes[n].displacement)
         longest = std::max(longest, v.norm());
     QVector<std::pair<Vec, Vec>> list;
-    for (int i = 0; i < data.vibrationGeometry.atoms.size() && longest > 0; ++i)
-        list.append({data.vibrationGeometry.atoms[i].position,
+    for (int i = 0; i < data.vibrationGeometry.atomCount() && longest > 0; ++i)
+        list.append({data.vibrationGeometry.atomAt(i).position,
                      data.modes[n].displacement.value(i) / longest * 3 * presentation.amplitude()});
     view->setArrows(list);
 }

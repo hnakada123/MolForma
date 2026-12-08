@@ -39,7 +39,7 @@ class PropertyPage : public QScrollArea {
     // Enables those controls by the selection of the editor context.
     void refreshSelectionControls();
     // The selection, for an edit that needs one (of `count` atoms if given): fails with what to select.
-    Ids requireSelection(int count = 0) const;
+    AtomIds requireSelection(int count = 0) const;
 
   protected:
     EditorContext &editorContext;

@@ -62,6 +62,7 @@
 #include <QToolTip>
 #include <QWheelEvent>
 #include <QtTest>
+#include <numeric>
 using namespace mf;
 // Older Qt6 versions only accept integer positions for drag-enter events (as in McpGui).
 using DragPosition =
@@ -161,7 +162,7 @@ class EditorTest : public QObject {
         MainWindow w;
         const auto carbon = Document::fromXyz("1\ncarbon\nC 0 0 0\n");
         w.loadDocument(carbon);
-        w.setSelection(carbon.ids());
+        w.setSelection(carbon.atomIds());
         const auto before = w.document().project();
         auto *mass = w.findChild<QLineEdit *>("atomMass");
         auto *apply = w.findChild<QPushButton *>("applyAtomAttributes");
@@ -180,7 +181,7 @@ class EditorTest : public QObject {
         QCOMPARE(w.history()->count(), 0);
         mass->setText("13");
         apply->click();
-        QCOMPARE(w.document().atoms[0].isotope, 13);
+        QCOMPARE(w.document().atomAt(0).isotope, 13);
         w.history()->undo();
         QCOMPARE(w.document().project(), before);
     }
@@ -354,7 +355,7 @@ class EditorTest : public QObject {
             placeTemplate(d, findTemplate("skeleton:benzene"), Vec::Zero());
             w.loadDocument(d);
             w.startAutosave();
-            w.edit("削除", [&](Document &next) { next.remove({next.atoms.last().id}); });
+            w.edit("削除", [&](Document &next) { next.removeAtoms({next.atoms().back().id}); });
             w.autosave();
             const QDir autosaves(MainWindow::autosaveDirectory());
             QVERIFY(autosaves.absolutePath().startsWith(settingsHome.path()));
@@ -370,7 +371,7 @@ class EditorTest : public QObject {
             writeFile(autosaves.filePath("session-1-2.lock"), QByteArray("999999\nmolforma\n") + host + "\n");
             // Undo and a different edit return to the same undo index: the copy still follows.
             w.history()->undo();
-            w.edit("削除", [&](Document &next) { next.remove({next.atoms.first().id}); }, false);
+            w.edit("削除", [&](Document &next) { next.removeAtoms({next.atoms().front().id}); }, false);
             w.autosave();
             const auto saved = Document::fromProject(parseJson(readFile(autosaves.filePath(copies.first()))));
             QCOMPARE(saved.formula(), w.document().formula());
@@ -389,7 +390,7 @@ class EditorTest : public QObject {
             MainWindow later;
             QTimer::singleShot(0, &later, [&] { answer("後で決める"); });
             later.offerRecovery();
-            QVERIFY(later.document().atoms.isEmpty()); // The window starts with a new document.
+            QVERIFY(later.document().atoms().empty()); // The window starts with a new document.
         }
         const QDir autosaves(MainWindow::autosaveDirectory());
         QVERIFY(autosaves.exists("session-1-2.molforma.json"));
@@ -397,14 +398,15 @@ class EditorTest : public QObject {
         QTimer::singleShot(0, &next, [&] { answer("復旧する"); });
         next.offerRecovery();
         QVERIFY(!autosaves.exists("session-1-2.molforma.json"));
-        QCOMPARE(next.document().atoms.size(), 11); // Benzene without one hydrogen.
+        QCOMPARE(next.document().atomCount(), 11); // Benzene without one hydrogen.
         QVERIFY(!next.history()->isClean());
     }
     void symmetryAndZMatrix() {
         MainWindow w;
         Document d;
         placeTemplate(d, findTemplate("skeleton:water"), Vec::Zero());
-        d.atoms[1].position += (d.atoms[1].position - d.atoms[0].position).normalized() * .02;
+        d.setAtomPositionAt(1, d.atomAt(1).position +
+                                   (d.atomAt(1).position - d.atomAt(0).position).normalized() * .02);
         w.loadDocument(d);
         QString found;
         QTimer::singleShot(0, &w, [&] {
@@ -418,8 +420,8 @@ class EditorTest : public QObject {
         QVERIFY(w.hasCandidate());
         w.confirmCandidate();
         const auto &sym = w.document();
-        QVERIFY(std::abs(measure(sym, {sym.atoms[0].id, sym.atoms[1].id}) -
-                         measure(sym, {sym.atoms[0].id, sym.atoms[2].id})) < 1e-9);
+        QVERIFY(std::abs(measure(sym, {sym.atomAt(0).id, sym.atomAt(1).id}) -
+                         measure(sym, {sym.atomAt(0).id, sym.atomAt(2).id})) < 1e-9);
         // Z-matrix: editing a distance moves that atom.
         QTimer::singleShot(0, &w, [&] {
             if (auto *dialog = w.findChild<QDialog *>("zMatrixDialog")) {
@@ -430,12 +432,12 @@ class EditorTest : public QObject {
         });
         w.findChild<QAction *>("zMatrixAction")->trigger();
         const auto &edited = w.document();
-        QVERIFY(std::abs(measure(edited, {edited.atoms[0].id, edited.atoms[1].id}) - 1.2) < 1e-9);
+        QVERIFY(std::abs(measure(edited, {edited.atomAt(0).id, edited.atomAt(1).id}) - 1.2) < 1e-9);
     }
     void solvationDialog() {
         MainWindow w;
         w.loadDocument(Document::fromXyz("2\nNaCl\nNa 0 0 0\nCl 6 0 0\n"));
-        const auto ids = w.document().ids();
+        const auto ids = w.document().atomIds();
         w.setSelection({ids[0]});
         bool around = false;
         QTimer::singleShot(0, &w, [&] {
@@ -452,8 +454,8 @@ class EditorTest : public QObject {
         QVERIFY(w.hasCandidate());
         w.confirmCandidate();
         const auto &d = w.document();
-        QCOMPARE(d.atoms.size(), 2 + 4 * 3);
-        for (const auto &a : d.atoms)
+        QCOMPARE(d.atomCount(), 2 + 4 * 3);
+        for (const auto &a : d.atoms())
             if (a.element == "O")
                 QVERIFY(a.position.norm() < 3); // At the sodium, not the chloride.
         // Around the whole molecule; with a candidate pending, the dialog does not open.
@@ -477,7 +479,7 @@ class EditorTest : public QObject {
         w.findChild<QAction *>("solvationAction")->trigger();
         QVERIFY(refused.contains("候補を確定"));
         w.confirmCandidate();
-        QCOMPARE(w.document().atoms.size(), 2 + 6 * 3);
+        QCOMPARE(w.document().atomCount(), 2 + 6 * 3);
     }
     void toolDialogsAnswerWithTheChoice() {
         // The dialogs of the tools without the workspace: each answers with what was chosen and edits
@@ -534,7 +536,7 @@ class EditorTest : public QObject {
         });
         editZMatrix(&parent, w, w);
         const auto &edited = w.document();
-        QVERIFY(std::abs(measure(edited, {edited.atoms[0].id, edited.atoms[1].id}) - 1.1) < 1e-9);
+        QVERIFY(std::abs(measure(edited, {edited.atomAt(0).id, edited.atomAt(1).id}) - 1.1) < 1e-9);
     }
     void partPaletteKeepsTheUsersParts() {
         // The palette without the workspace: the user's parts come from the preferences, are listed under
@@ -543,9 +545,9 @@ class EditorTest : public QObject {
         Document d;
         placeTemplate(d, findTemplate("skeleton:water"), Vec::Zero());
         w.loadDocument(d);
-        const auto part = makePart(w.document(), w.document().ids(), "試しの骨格", "skeleton");
+        const auto part = makePart(w.document(), w.document().atomIds(), "試しの骨格", "skeleton");
         TestUiServices services;
-        services.preferences[Preference::customParts] = QJsonArray{part};
+        services.preferences[Preference::customParts] = QJsonArray{part.toJson()};
         PartPalette palette(w, services);
         QList<PaletteEntry> chosen;
         connect(&palette, &PartPalette::chosen, this, [&](const PaletteEntry &entry) { chosen << entry; });
@@ -571,7 +573,7 @@ class EditorTest : public QObject {
         auto *save = palette.findChild<QPushButton *>("savePart");
         palette.refreshSelection();
         QVERIFY(!save->isEnabled());
-        w.setSelection(w.document().ids());
+        w.setSelection(w.document().atomIds());
         palette.refreshSelection();
         QVERIFY(save->isEnabled());
         // The search finds the part among all; another category does not list it.
@@ -599,7 +601,7 @@ class EditorTest : public QObject {
         QVERIFY(services.preferences[Preference::customParts].toJsonArray().isEmpty());
         QTemporaryDir dir;
         const auto file = dir.filePath("trial.molforma-part.json");
-        writeFile(file, QJsonDocument(part).toJson());
+        writeFile(file, QJsonDocument(part.toJson()).toJson());
         palette.setCategory("atom");
         QCOMPARE(shown.count(), 0);
         palette.loadPartFile(file);
@@ -621,7 +623,7 @@ class EditorTest : public QObject {
         // their context: their buttons are edits of its document.
         MainWindow w;
         w.loadDocument(Document::fromXyz("3\nwater\nO 0 0 0\nH 0.758 0 0.504\nH -0.758 0 0.504\n"));
-        const auto ids = w.document().ids();
+        const auto ids = w.document().atomIds();
         {
             TransformPage page(w, w);
             QSignalSpy moved(&page, &TransformPage::moved);
@@ -634,11 +636,11 @@ class EditorTest : public QObject {
             QVERIFY(translate->isEnabled() && translate->toolTip().isEmpty());
             page.findChild<QDoubleSpinBox *>("translateX")->setValue(1.5);
             translate->click();
-            QCOMPARE(w.document().atoms[1].position.x(), 0.758 + 1.5);
+            QCOMPARE(w.document().atomAt(1).position.x(), 0.758 + 1.5);
             QCOMPARE(moved.count(), 0);
             // Laid at the origin, the molecule may have left the view: the page says so.
             page.findChild<QPushButton *>("orientSelection")->click();
-            QVERIFY(w.document().atoms[1].position.norm() < 1e-9);
+            QVERIFY(w.document().atomAt(1).position.norm() < 1e-9);
             QCOMPARE(moved.count(), 1);
             page.findChild<QDoubleSpinBox *>("rotationAngle")->setValue(30);
             QCOMPARE(page.twist(), 30.);
@@ -651,11 +653,11 @@ class EditorTest : public QObject {
             QCOMPARE(formal->value(), 0);
             formal->setValue(-1);
             page.findChild<QPushButton *>("applyAtomAttributes")->click();
-            QCOMPARE(w.document().atoms[0].charge, -1);
+            QCOMPARE(w.document().atomAt(0).charge, -1);
             page.fixAtoms({ids[0]}, true);
-            QVERIFY(w.document().atoms[0].fixed);
+            QVERIFY(w.document().atomAt(0).fixed);
             page.findChild<QPushButton *>("unfixSelectedAtoms")->click();
-            QVERIFY(!w.document().atoms[0].fixed);
+            QVERIFY(!w.document().atomAt(0).fixed);
             // Several atoms: nothing of one of them is left in the fields.
             w.setSelection({ids[0], ids[1]});
             page.showSelection();
@@ -670,9 +672,9 @@ class EditorTest : public QObject {
             page.findChild<QDoubleSpinBox *>("pointChargeZ")->setValue(3);
             page.valueField()->setValue(-.8);
             page.findChild<QPushButton *>("addPointCharge")->click();
-            QCOMPARE(w.document().pointCharges.size(), 1);
-            QCOMPARE(w.document().pointCharges[0].charge, -.8);
-            QCOMPARE(w.document().pointCharges[0].position.z(), 3.);
+            QCOMPARE(w.document().pointCharges().size(), 1);
+            QCOMPARE(w.document().pointCharges()[0].charge, -.8);
+            QCOMPARE(w.document().pointCharges()[0].position.z(), 3.);
             page.refresh();
             QCOMPARE(list->count(), 1);
             QVERIFY(!list->isHidden() && page.findChild<QWidget *>("pointChargeEmpty")->isHidden());
@@ -683,7 +685,7 @@ class EditorTest : public QObject {
         w.loadDocument(Document::fromXyz("6\nwater dimer\nO -1.551007 -0.114520 0\nH -1.934259 0.762503 0\n"
                                          "H -0.599677 0.040712 0\nO 1.350625 0.111469 0\n"
                                          "H 1.680398 -0.373741 -0.758561\nH 1.680398 -0.373741 0.758561\n"));
-        const auto ids = w.document().ids();
+        const auto ids = w.document().atomIds();
         auto *view = w.canvas();
         w.findChild<QAction *>("viewStyleSpacefill")->trigger();
         QCOMPARE(view->style(), QString("spacefill"));
@@ -700,7 +702,7 @@ class EditorTest : public QObject {
         w.findChild<QAction *>("viewShowAll")->trigger();
         QVERIFY(view->hiddenAtoms().isEmpty());
         // Monitors and hidden atoms follow deleted atoms.
-        w.edit("削除", [&](Document &d) { d.remove({ids[3], ids[4], ids[5]}); });
+        w.edit("削除", [&](Document &d) { d.removeAtoms({ids[3], ids[4], ids[5]}); });
         QVERIFY(view->monitorList().isEmpty());
         hbonds->setChecked(false);
         w.findChild<QAction *>("viewStyleBackbone")->trigger();
@@ -709,7 +711,7 @@ class EditorTest : public QObject {
         // A monitor whose atoms became coincident or collinear still paints (as "—").
         auto line = Document::fromXyz("4\nline\nC 0 0 0\nC 1.5 0 0\nC 3 0 0\nC 4.5 0 0\n");
         view->setDocument(line);
-        view->setMonitors({line.ids()});
+        view->setMonitors({line.atomIds()});
         QVERIFY(!view->grab().isNull());
     }
     void selectionDeletionAndCandidateBanner() {
@@ -720,9 +722,9 @@ class EditorTest : public QObject {
         placeTemplate(d, findTemplate("skeleton:ethane"), Vec::Zero());
         w.loadDocument(d);
         QTest::qWait(40);
-        const auto ids = w.document().ids();
-        Ids carbons;
-        for (const auto &a : w.document().atoms)
+        const auto ids = w.document().atomIds();
+        AtomIds carbons;
+        for (const auto &a : w.document().atoms())
             if (a.element == "C")
                 carbons << a.id;
         auto *view = w.canvas();
@@ -731,10 +733,10 @@ class EditorTest : public QObject {
                           view->atomScreenPosition(carbons[0]).toPoint());
         QTest::mouseClick(view, Qt::LeftButton, Qt::NoModifier,
                           view->atomScreenPosition(carbons[1]).toPoint());
-        QCOMPARE(view->selection(), Ids{carbons[1]});
+        QCOMPARE(view->selection(), AtomIds{carbons[1]});
         QTest::mouseClick(view, Qt::LeftButton, Qt::ShiftModifier,
                           view->atomScreenPosition(carbons[0]).toPoint());
-        QCOMPARE(view->selection(), (Ids{carbons[1], carbons[0]}));
+        QCOMPARE(view->selection(), (AtomIds{carbons[1], carbons[0]}));
         // Deleting a carbon takes its own hydrogens and caps the other carbon: ethane → methane.
         w.setSelection({carbons[0]});
         w.findChild<QAction *>("deleteAction")->trigger();
@@ -767,7 +769,7 @@ class EditorTest : public QObject {
         w.findChild<QAction *>("copyAction")->trigger();
         QVERIFY(QApplication::clipboard()->text().startsWith("8\n"));
         w.findChild<QAction *>("pasteAction")->trigger();
-        QCOMPARE(w.displayDocument().atoms.size(), 16);
+        QCOMPARE(w.displayDocument().atomCount(), 16);
         w.cancelCandidate();
         // Labels and tab shortcuts.
         // Labels are chosen in the "表示" menu, also opened by the button over the 3D view.
@@ -803,7 +805,10 @@ class EditorTest : public QObject {
         QCOMPARE(layout->currentData().toString(), QString("view")); // The 3D view alone at first.
         QCOMPARE(table->model()->index(0, 1).data().toString().toDouble(), 0.0);
         // While the coordinate table is hidden it waits; showing it under the view brings it up to date.
-        w.edit("move", [](Document &d) { d.atoms[0].position.x() = 0.25; });
+        w.edit("move", [](Document &d) {
+            const auto &a = d.atomAt(0);
+            d.setAtomPosition(a.id, Vec(0.25, a.position.y(), a.position.z()));
+        });
         QCOMPARE(table->model()->index(0, 1).data().toString().toDouble(), 0.0);
         w.findChild<QToolButton *>("moleculeLayout_both")->click();
         QVERIFY(table->isVisible() && w.canvas()->isVisible());
@@ -820,7 +825,7 @@ class EditorTest : public QObject {
         // The input preview tab still shows when the input cannot be generated.
         const int preview = 3;
         QCOMPARE(tabs->tabText(preview), QString("4 入力プレビュー"));
-        w.edit("multiplicity", [](Document &d) { d.multiplicity = 2; });
+        w.edit("multiplicity", [](Document &d) { d.setMultiplicity(2); });
         QVERIFY(tabs->tabBar()->tabTextColor(preview).isValid());
         QVERIFY(tabs->tabToolTip(preview).contains("エラー"));
         w.history()->undo();
@@ -834,19 +839,19 @@ class EditorTest : public QObject {
                      .value("molecule/layout")
                      .toString(),
                  QString("table"));
-        const auto ids = w.document().ids();
+        const auto ids = w.document().atomIds();
         w.setSelection({ids[2], ids[0], ids[1]});
         QCOMPARE(table->selectionModel()->selectedRows().size(), 3);
         table->selectionModel()->select(table->model()->index(1, 0),
                                         QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
-        QCOMPARE(w.canvas()->selection(), Ids{ids[1]});
+        QCOMPARE(w.canvas()->selection(), AtomIds{ids[1]});
         w.findChild<QToolButton *>("moleculeLayout_view")->click(); // The other tests use the view.
     }
     void rotationAndMirrorAboutSelection() {
         MainWindow w;
         // A molecule away from the origin turns and reflects in place by default.
         w.loadDocument(Document::fromXyz("3\nwater\nO 5 0 0\nH 5.758 0 0.504\nH 4.242 0 0.504\n"));
-        const auto ids = w.document().ids();
+        const auto ids = w.document().atomIds();
         const Vec before = centroid(w.document(), ids);
         w.setSelection(ids);
         w.findChild<QDoubleSpinBox *>("rotationAngle")->setValue(90);
@@ -861,9 +866,9 @@ class EditorTest : public QObject {
         // The mirror-image copy stays 6 Å beside the original instead of jumping across the origin.
         w.findChild<QCheckBox *>("mirrorCopy")->setChecked(true);
         w.findChild<QPushButton *>("mirrorSelection")->click();
-        QCOMPARE(w.document().atoms.size(), 6);
-        Ids copy;
-        for (const auto &a : w.document().atoms)
+        QCOMPARE(w.document().atomCount(), 6);
+        AtomIds copy;
+        for (const auto &a : w.document().atoms())
             if (!ids.contains(a.id))
                 copy << a.id;
         QVERIFY((centroid(w.document(), copy) - before - Vec(6, 0, 0)).norm() < 1e-9);
@@ -890,7 +895,7 @@ class EditorTest : public QObject {
         view->viewFrom(0);
         QCOMPARE(w.findChild<QSlider *>("editorYaw")->value(), -90);
         // Zooming keeps the atom under the cursor in place.
-        const auto id = w.document().atoms.first().id;
+        const auto id = w.document().atoms().front().id;
         const auto before = view->atomScreenPosition(id);
         QWheelEvent wheel(before, view->mapToGlobal(before), {}, QPoint(0, 240), Qt::NoButton, Qt::NoModifier,
                           Qt::NoScrollPhase, false);
@@ -902,20 +907,20 @@ class EditorTest : public QObject {
         Document d;
         placeTemplate(d, findTemplate("skeleton:water"), Vec::Zero());
         w.loadDocument(d);
-        auto id = d.atoms[0].id;
-        w.edit("削除", [id](Document &d) { d.remove({id}); }, true);
+        auto id = d.atomAt(0).id;
+        w.edit("削除", [id](Document &d) { d.removeAtoms({id}); }, true);
         QVERIFY(w.hasCandidate());
-        QCOMPARE(w.document().atoms.size(), 3);
-        QCOMPARE(w.displayDocument().atoms.size(), 2);
+        QCOMPARE(w.document().atomCount(), 3);
+        QCOMPARE(w.displayDocument().atomCount(), 2);
         w.cancelCandidate();
-        QCOMPARE(w.document().atoms.size(), 3);
-        w.edit("削除", [id](Document &d) { d.remove({id}); }, true);
+        QCOMPARE(w.document().atomCount(), 3);
+        w.edit("削除", [id](Document &d) { d.removeAtoms({id}); }, true);
         w.confirmCandidate();
-        QCOMPARE(w.document().atoms.size(), 2);
+        QCOMPARE(w.document().atomCount(), 2);
         w.history()->undo();
-        QCOMPARE(w.document().atoms.size(), 3);
+        QCOMPARE(w.document().atomCount(), 3);
         w.history()->redo();
-        QCOMPARE(w.document().atoms.size(), 2);
+        QCOMPARE(w.document().atomCount(), 2);
     }
     void paletteAndCanvas() {
         MainWindow w;
@@ -929,7 +934,7 @@ class EditorTest : public QObject {
         QVERIFY(w.findChild<QLabel *>("toolHint")->text().startsWith("配置（C）"));
         QTest::mouseClick(w.canvas(), Qt::LeftButton, Qt::NoModifier, w.canvas()->rect().center());
         QCOMPARE(w.document().formula(), QString("CH4"));
-        auto id = w.document().atoms.first().id;
+        auto id = w.document().atoms().front().id;
         w.findChild<QToolButton *>("tool_select")->click();
         QVERIFY(w.findChild<QLabel *>("toolHint")->text().startsWith("クリック: 選択"));
         QTest::mouseClick(w.canvas(), Qt::LeftButton, Qt::NoModifier,
@@ -1034,13 +1039,13 @@ class EditorTest : public QObject {
                 if (image.pixelColor(x, y) == QColor("#475569"))
                     ++atomPixels;
         QVERIFY2(atomPixels > 20, "The molecule thumbnail is missing from the palette tile");
-        QVERIFY(w.document().atoms.isEmpty());
+        QVERIFY(w.document().atoms().empty());
         QTest::mouseClick(palette->viewport(), Qt::LeftButton, Qt::NoModifier,
                           palette->visualItemRect(palette->item(0)).center());
         QTest::mouseClick(w.canvas(), Qt::LeftButton, Qt::NoModifier, w.canvas()->rect().center());
         QCOMPARE(w.document().formula(), QString("C6H6"));
         w.history()->undo();
-        QVERIFY(w.document().atoms.isEmpty());
+        QVERIFY(w.document().atoms().empty());
         w.findChild<QToolButton *>("paletteCategory_amino")->click();
         search->setText("Histidine");
         QCOMPARE(palette->count(), 3);
@@ -1165,22 +1170,22 @@ class EditorTest : public QObject {
         QCOMPARE(w.findChild<QComboBox *>("elementSelector")->currentData().toString(), QString("Zn"));
         auto *properties = w.findChild<QTabWidget *>("propertyTabs");
         QCOMPARE(properties->tabText(properties->currentIndex()), QString("配位"));
-        QVERIFY(w.document().atoms.isEmpty());
+        QVERIFY(w.document().atoms().empty());
         QCOMPARE(w.history()->count(), 0);
         QTest::mouseClick(w.canvas(), Qt::LeftButton, Qt::NoModifier, w.canvas()->rect().center());
-        QCOMPARE(w.document().atoms.size(), 1);
-        QCOMPARE(w.document().atoms[0].element, QString("Zn"));
+        QCOMPARE(w.document().atomCount(), 1);
+        QCOMPARE(w.document().atomAt(0).element, QString("Zn"));
         const auto centerRows = w.document().toJson()["centers"].toArray();
-        QCOMPARE(w.document().centers.size(), 1);
-        const auto &center = w.document().centers[0];
-        QCOMPARE(center.atom, w.document().atoms[0].id);
+        QCOMPARE(w.document().centers().size(), 1);
+        const auto &center = w.document().centers()[0];
+        QCOMPARE(center.atom, w.document().atomAt(0).id);
         QCOMPARE(center.geometry, QString("octahedral"));
         QCOMPARE(center.sites.size(), 6);
         w.history()->undo();
-        QVERIFY(w.document().atoms.isEmpty());
-        QVERIFY(w.document().centers.isEmpty());
+        QVERIFY(w.document().atoms().empty());
+        QVERIFY(w.document().centers().isEmpty());
         w.history()->redo();
-        QCOMPARE(w.document().atoms[0].element, QString("Zn"));
+        QCOMPARE(w.document().atomAt(0).element, QString("Zn"));
         QCOMPARE(w.document().toJson()["centers"].toArray(), centerRows);
 
         search->clear();
@@ -1219,21 +1224,21 @@ class EditorTest : public QObject {
         QCOMPARE(palette->item(0)->text(), QString("ウラン"));
         QVERIFY(palette->visualItemRect(palette->item(0)).height() >= 48);
         QCOMPARE(w.findChild<QComboBox *>("elementSelector")->currentData().toString(), QString("U"));
-        QVERIFY(w.document().atoms.isEmpty());
+        QVERIFY(w.document().atoms().empty());
         QTest::mouseClick(w.canvas(), Qt::LeftButton, Qt::NoModifier, w.canvas()->rect().center());
-        QCOMPARE(w.document().atoms.size(), 1);
-        QCOMPARE(w.document().atoms[0].element, QString("U"));
+        QCOMPARE(w.document().atomCount(), 1);
+        QCOMPARE(w.document().atomAt(0).element, QString("U"));
         w.history()->undo();
-        QVERIFY(w.document().atoms.isEmpty());
+        QVERIFY(w.document().atoms().empty());
         w.history()->redo();
-        QCOMPARE(w.document().atoms[0].element, QString("U"));
+        QCOMPARE(w.document().atomAt(0).element, QString("U"));
         QTimer::singleShot(0, &w, [&] {
             if (auto *dialog = w.findChild<PeriodicTableDialog *>("periodicTableDialog"))
                 QTest::keyClick(dialog, Qt::Key_Escape);
         });
         open->click();
         QCOMPARE(palette->item(0)->data(Qt::UserRole).toString(), QString("atom:U"));
-        QCOMPARE(w.document().atoms.size(), 1);
+        QCOMPARE(w.document().atomCount(), 1);
         w.findChild<QToolButton *>("paletteCategory_skeleton")->click();
         QVERIFY(!open->isVisible());
         QCOMPARE(palette->count(), 21);
@@ -1241,9 +1246,9 @@ class EditorTest : public QObject {
     void customPartThumbnailRefresh() {
         QStandardItemModel model(1, 1);
         auto t = findTemplate("skeleton:benzene");
-        t["id"] = "my:preview";
+        t.id = "my:preview";
         auto index = model.index(0, 0);
-        model.setData(index, t, TemplateDelegate::TemplateRole);
+        model.setData(index, QVariant::fromValue(t), TemplateDelegate::TemplateRole);
         InspectableTemplateDelegate delegate;
         QWidget widget;
         QStyleOptionViewItem option;
@@ -1256,8 +1261,8 @@ class EditorTest : public QObject {
         QCOMPARE(before.size(), QSize(qRound(60 * ratio), qRound(44 * ratio)));
         QCOMPARE(before.pixelColor(0, 0).alpha(), 0);
         // Reimporting a custom part can change its connection without changing its ID.
-        t["connections"] = QJsonArray{0};
-        model.setData(index, t, TemplateDelegate::TemplateRole);
+        t.connections = {0};
+        model.setData(index, QVariant::fromValue(t), TemplateDelegate::TemplateRole);
         delegate.initStyleOption(&option, index);
         const auto after = option.icon.pixmap(option.decorationSize, ratio).toImage();
         QVERIFY(after != before);
@@ -1280,17 +1285,17 @@ class EditorTest : public QObject {
         QVERIFY(build);
         build->click();
         QVERIFY(w.hasCandidate());
-        QCOMPARE(w.document().atoms.size(), 0);
+        QCOMPARE(w.document().atomCount(), 0);
         QCOMPARE(w.displayDocument().formula(), QString("C8H15N3O5"));
         w.findChild<QPushButton *>("confirmCandidate")->click();
-        QCOMPARE(w.document().atoms.size(), 31);
+        QCOMPARE(w.document().atomCount(), 31);
         w.history()->undo();
-        QVERIFY(w.document().atoms.isEmpty());
+        QVERIFY(w.document().atoms().empty());
         // Replacing the molecule keeps calculation settings and project envelope fields.
         Document water;
         placeTemplate(water, findTemplate("skeleton:water"), Vec::Zero());
-        water.data["nwchem"] = QJsonObject{{"basis", "cc-pvdz"}};
-        water.envelope["result_reference"] = "kept";
+        water.setDataEntry("nwchem", QJsonObject{{"basis", "cc-pvdz"}});
+        water.setEnvelopeEntry("result_reference", "kept");
         w.loadDocument(water);
         QCheckBox *replace = nullptr;
         for (auto *box : w.findChildren<QCheckBox *>())
@@ -1302,22 +1307,22 @@ class EditorTest : public QObject {
         QVERIFY(w.hasCandidate());
         w.findChild<QPushButton *>("confirmCandidate")->click();
         QCOMPARE(w.document().formula(), QString("C8H15N3O5"));
-        QCOMPARE(w.document().data["nwchem"].toObject()["basis"].toString(), QString("cc-pvdz"));
-        QCOMPARE(w.document().envelope["result_reference"].toString(), QString("kept"));
+        QCOMPARE(w.document().data()["nwchem"].toObject()["basis"].toString(), QString("cc-pvdz"));
+        QCOMPARE(w.document().envelope()["result_reference"].toString(), QString("kept"));
     }
     void residueReplacementTakesPaletteState() {
         // "選択残基を置換" puts in the state chosen in the palette (HIP), and the total charge follows.
         MainWindow w;
         Document d;
         buildPeptide(d, parseSequence("AHE"), "ACE", "NME", "L", "default");
-        d.charge = d.formalCharge();
+        d.setCharge(d.formalCharge());
         w.loadDocument(d);
         w.show();
-        QCOMPARE(w.document().charge, -1);
-        QString his;
-        for (const auto &r : w.document().residues)
+        QCOMPARE(w.document().charge(), -1);
+        AtomId his;
+        for (const auto &r : w.document().residues())
             if (r.code == "HIS")
-                his = r.atoms["CA"];
+                his = r.atoms.value("CA");
         w.setSelection({his});
         w.findChild<QToolButton *>("paletteCategory_amino")->click();
         auto *palette = w.findChild<QListWidget *>("templatePalette");
@@ -1331,7 +1336,7 @@ class EditorTest : public QObject {
         QVERIFY(w.hasCandidate());
         w.findChild<QPushButton *>("confirmCandidate")->click();
         QCOMPARE(w.document().formula(), QString("C17H26N6O6"));
-        QCOMPARE(w.document().charge, 0);
+        QCOMPARE(w.document().charge(), 0);
     }
     // "周囲を選択" grows the selection of a residue to the residues around it; "選択範囲を切り出す" makes
     // them a candidate with the cut bonds capped and their atoms fixed.
@@ -1339,28 +1344,28 @@ class EditorTest : public QObject {
         MainWindow w;
         Document d;
         buildPeptide(d, parseSequence("AGKAG"), "charged", "charged");
-        d.charge = d.formalCharge();
+        d.setCharge(d.formalCharge());
         w.loadDocument(d);
         w.show();
-        const auto lys = w.document().residues[2].atoms.values();
+        const auto lys = w.document().residues()[2].atoms.values();
         w.setSelection(lys);
         w.findChild<QDoubleSpinBox *>("siteRadius")->setValue(2);
         w.findChild<QPushButton *>("selectSite")->click();
         int around = 0;
         for (int r = 1; r <= 3; ++r)
-            around += w.document().residues[r].atoms.size();
+            around += w.document().residues()[r].atoms.size();
         QCOMPARE(w.selection().size(), around);
         w.findChild<QPushButton *>("cutOutSite")->click();
         QVERIFY(w.hasCandidate());
-        QCOMPARE(w.document().atoms.size(), d.atoms.size()); // Nothing changes before the confirmation.
+        QCOMPARE(w.document().atomCount(), d.atomCount()); // Nothing changes before the confirmation.
         w.findChild<QPushButton *>("confirmCandidate")->click();
-        QCOMPARE(w.document().atoms.size(), around + 2);
-        QCOMPARE(w.document().residues.size(), 3);
-        QCOMPARE(std::count_if(w.document().atoms.begin(), w.document().atoms.end(),
+        QCOMPARE(w.document().atomCount(), around + 2);
+        QCOMPARE(w.document().residues().size(), 3);
+        QCOMPARE(std::count_if(w.document().atoms().begin(), w.document().atoms().end(),
                                [](const Atom &a) { return a.fixed; }),
                  2);
-        QCOMPARE(w.document().charge, 1);
-        QVERIFY(w.document().pointCharges.isEmpty());
+        QCOMPARE(w.document().charge(), 1);
+        QVERIFY(w.document().pointCharges().isEmpty());
         // The charged groups around stay as point charges, which the calculation then includes.
         w.loadDocument(d);
         w.setSelection(lys);
@@ -1372,7 +1377,7 @@ class EditorTest : public QObject {
         w.findChild<QDoubleSpinBox *>("siteChargeRadius")->setValue(100);
         w.findChild<QPushButton *>("cutOutSite")->click();
         w.findChild<QPushButton *>("confirmCandidate")->click();
-        QCOMPARE(w.document().pointCharges.size(), 3); // NH3+ +1, the C-terminal carboxylate −0.5 twice.
+        QCOMPARE(w.document().pointCharges().size(), 3); // NH3+ +1, the C-terminal carboxylate −0.5 twice.
         QVERIFY(nwchemSettings(w.document())["include_point_charges"].toBool());
     }
     void attributePageHoldsAttributes() {
@@ -1388,11 +1393,11 @@ class EditorTest : public QObject {
         QCOMPARE(cards, QStringList({"原子の属性", "ゴースト・固定"}));
         // Sorting: the menu "構造" of the coordinate table.
         w.findChild<QAction *>("coordinateSort_element")->trigger();
-        QCOMPARE(w.document().atoms.first().element, QString("H"));
+        QCOMPARE(w.document().atoms().front().element, QString("H"));
         w.history()->undo();
-        w.setSelection({d.atoms[2].id});
+        w.setSelection({d.atomAt(2).id});
         w.findChild<QAction *>("coordinateSort_selected")->trigger();
-        QCOMPARE(w.document().atoms.first().id, d.atoms[2].id);
+        QCOMPARE(w.document().atoms().front().id, d.atomAt(2).id);
         w.history()->undo();
         QCOMPARE(w.document().toJson(), d.toJson());
         // The user's parts: a row of the palette's "マイ部品", saying how to add one while none.
@@ -1420,7 +1425,7 @@ class EditorTest : public QObject {
     void nwchemMoleculeControls() {
         MainWindow w;
         auto d = Document::fromXyz("3\nwater\nO 0 0 0\nH .758 0 .504\nH -.758 0 .504\n");
-        d.atoms[0].fixed = true;
+        d.updateAtomAt(0, [](Atom &a) { a.fixed = true; });
         w.loadDocument(d);
         auto *tabs = w.findChild<QTabWidget *>("propertyTabs");
         QStringList names;
@@ -1443,7 +1448,7 @@ class EditorTest : public QObject {
         QVERIFY(!uniform->isEnabled());
         color->setCurrentIndex(color->findData("uniform"));
         QVERIFY(uniform->isEnabled());
-        const auto oxygen = d.atoms[0].id;
+        const auto oxygen = d.atomAt(0).id;
         QCOMPARE(w.canvas()->atomColor(oxygen), QColor("#c8323c"));
         uniform->setCurrentIndex(uniform->findText("青"));
         QCOMPARE(w.canvas()->atomColor(oxygen), QColor("#3f6fb5"));
@@ -1480,24 +1485,29 @@ class EditorTest : public QObject {
         QVERIFY(!w.findChild<QPushButton *>("setNwchemOptimization"));
         w.findChild<QToolButton *>("nwchem_task_optimize")->click();
         QVERIFY(nwchemInput(w.document()).endsWith("task scf optimize\n"));
-        QCOMPARE(w.document().charge, d.charge);
+        QCOMPARE(w.document().charge(), d.charge());
         QCOMPARE(w.findChild<QComboBox *>("nwchem_task")->currentData().toString(), "optimize");
         w.history()->undo();
         QVERIFY(nwchemInput(w.document()).endsWith("task scf energy\n"));
         w.history()->redo();
 
         // Mixed selections must be fixed explicitly regardless of the first atom's state.
-        w.setSelection({d.atoms[0].id, d.atoms[1].id});
+        w.setSelection({d.atomAt(0).id, d.atomAt(1).id});
         w.findChild<QPushButton *>("fixSelectedAtoms")->click();
         QVERIFY(nwchemInput(w.document()).contains("fix atom 1 2\n"));
-        for (int i = 0; i < d.atoms.size(); ++i)
-            QCOMPARE(w.document().atoms[i].position, d.atoms[i].position);
+        for (int i = 0; i < d.atomCount(); ++i)
+            QCOMPARE(w.document().atomAt(i).position, d.atomAt(i).position);
         w.history()->undo();
-        QVERIFY(w.document().atoms[0].fixed);
-        QVERIFY(!w.document().atoms[1].fixed);
+        QVERIFY(w.document().atomAt(0).fixed);
+        QVERIFY(!w.document().atomAt(1).fixed);
         w.history()->redo();
-        const auto fixedId = d.atoms[0].id;
-        w.edit("reorder", [](Document &next) { std::swap(next.atoms[0], next.atoms[2]); });
+        const auto fixedId = d.atomAt(0).id;
+        w.edit("reorder", [](Document &next) {
+            QVector<int> order(next.atomCount());
+            std::iota(order.begin(), order.end(), 0);
+            std::swap(order[0], order[2]);
+            next.reorderAtoms(order);
+        });
         QVERIFY(nwchemInput(w.document()).contains("fix atom 2 3\n"));
         w.setSelection({fixedId});
         w.findChild<QPushButton *>("unfixSelectedAtoms")->click();
@@ -1532,7 +1542,7 @@ class EditorTest : public QObject {
         QVERIFY(charge && mult && state && summary && input);
         QCOMPARE(state->text(), QString("0 · 多重度 1"));
         charge->setValue(1);
-        QCOMPARE(w.document().charge, 1);
+        QCOMPARE(w.document().charge(), 1);
         QCOMPARE(state->text(), QString("1 · 多重度 1"));
         QVERIFY(summary->text().contains("整合しません"));
         QVERIFY(input->text().contains("生成できません"));
@@ -1551,7 +1561,7 @@ class EditorTest : public QObject {
         w.findChild<QPushButton *>("moleculeChargeLink")->click();
         QCOMPARE(w.findChild<QTabWidget *>("workspaceTabs")->currentIndex(), 1);
         auto *page = w.findChild<QPushButton *>("applyMoleculeFormalCharge");
-        w.edit("candidate", [](Document &next) { next.charge = 2; }, true);
+        w.edit("candidate", [](Document &next) { next.setCharge(2); }, true);
         QVERIFY(!page->isEnabled());
         QCOMPARE(state->text(), QString("2 · 多重度 1"));
         QVERIFY(summary->text().contains("未確定候補"));
@@ -1561,12 +1571,12 @@ class EditorTest : public QObject {
 
         // ECP electrons and ghost centers use the same validation as the input generator.
         d = Document::fromXyz("2\nRb ghost\nRb 0 0 0\nH 0 0 3\n");
-        d.atoms[0].charge = 1;
-        d.atoms[1].ghost = true;
-        d.data["nwchem"] = QJsonObject{{"basis", "def2-svp"}};
+        d.updateAtomAt(0, [](Atom &a) { a.charge = 1; });
+        d.updateAtomAt(1, [](Atom &a) { a.ghost = true; });
+        d.setDataEntry("nwchem", QJsonObject{{"basis", "def2-svp"}});
         w.loadDocument(d);
         w.findChild<QPushButton *>("applyMoleculeFormalCharge")->click();
-        QCOMPARE(w.document().charge, 1);
+        QCOMPARE(w.document().charge(), 1);
         QVERIFY(summary->text().contains("電子数 8（ECP適用後）"));
         QVERIFY(summary->text().contains("α 4 / β 4"));
         QVERIFY(validateNwchem(w.document()).errors.isEmpty());
@@ -1595,9 +1605,9 @@ class EditorTest : public QObject {
     void moleculePointChargesAndCompatibility() {
         MainWindow w;
         auto d = Document::fromXyz("3\nwater\nO 0 0 0\nH .758 0 .504\nH -.758 0 .504\n");
-        d.data["future_document"] = QJsonObject{{"note", "preserve"}};
-        d.envelope["external_field"] = "preserve";
-        d.data["nwchem"] = QJsonObject{{"geometry_units", "bohr"}, {"future_setting", 42}};
+        d.setDataEntry("future_document", QJsonObject{{"note", "preserve"}});
+        d.setEnvelopeEntry("external_field", "preserve");
+        d.setDataEntry("nwchem", QJsonObject{{"geometry_units", "bohr"}, {"future_setting", 42}});
         w.loadDocument(d);
         const auto original = w.document().project();
         // Whether the input includes the charges is set in "2 計算条件", and shown here.
@@ -1611,16 +1621,16 @@ class EditorTest : public QObject {
         x->setValue(5);
         q->setValue(-.5);
         w.findChild<QPushButton *>("addPointCharge")->click();
-        QCOMPARE(w.document().pointCharges.size(), 1);
+        QCOMPARE(w.document().pointCharges().size(), 1);
         QVERIFY(!nwchemInput(w.document()).contains("\nbq units"));
         calculation->click();
         QCOMPARE(enabled->text(), QString("NWChem入力に含める"));
         QVERIFY(nwchemInput(w.document()).contains("\nbq units angstrom\n"));
         QVERIFY(nwchemInput(w.document()).contains("5 0 0 -0.5"));
         QCOMPARE(validateNwchem(w.document()).electrons, 10);
-        QCOMPARE(w.document().charge, d.charge);
-        QCOMPARE(w.document().data["future_document"], d.data["future_document"]);
-        QCOMPARE(w.document().data["nwchem"].toObject()["future_setting"].toInt(), 42);
+        QCOMPARE(w.document().charge(), d.charge());
+        QCOMPARE(w.document().data()["future_document"], d.data()["future_document"]);
+        QCOMPARE(w.document().data()["nwchem"].toObject()["future_setting"].toInt(), 42);
         w.history()->undo();
         QCOMPARE(enabled->text(), QString("NWChem入力に含めない"));
         QVERIFY(!calculation->isChecked());
@@ -1631,18 +1641,18 @@ class EditorTest : public QObject {
 
         auto *list = w.findChild<QListWidget *>("pointChargeList");
         list->setCurrentRow(0);
-        const auto id = w.document().pointCharges[0].id;
+        const auto id = w.document().pointCharges()[0].id;
         x->setValue(6);
         q->setValue(.25);
         w.findChild<QPushButton *>("updatePointCharge")->click();
-        QCOMPARE(w.document().pointCharges[0].id, id);
+        QCOMPARE(w.document().pointCharges()[0].id, id);
         QVERIFY(nwchemInput(w.document()).contains("6 0 0 0.25"));
         w.findChild<QPushButton *>("deletePointCharge")->click();
-        QVERIFY(w.document().pointCharges.isEmpty());
+        QVERIFY(w.document().pointCharges().isEmpty());
         QVERIFY(!nwchemInput(w.document()).contains("\nbq units"));
         w.history()->undo();
         QVERIFY(nwchemInput(w.document()).contains("6 0 0 0.25"));
-        w.edit("candidate", [](Document &next) { next.pointCharges.clear(); }, true);
+        w.edit("candidate", [](Document &next) { next.setPointCharges({}); }, true);
         QVERIFY(!x->isEnabled());
         w.cancelCandidate();
         QVERIFY(x->isEnabled());
@@ -1652,7 +1662,7 @@ class EditorTest : public QObject {
         saveProject(w.document(), path);
         const auto loaded = loadProject(path);
         QCOMPARE(loaded.project(), w.document().project());
-        QCOMPARE(loaded.envelope["external_field"].toString(), "preserve");
+        QCOMPARE(loaded.envelope()["external_field"].toString(), "preserve");
         while (w.history()->canUndo())
             w.history()->undo();
         QCOMPARE(w.document().project(), original);
@@ -1663,17 +1673,17 @@ class EditorTest : public QObject {
         placeTemplate(d, findTemplate("skeleton:water"), Vec::Zero());
         w.loadDocument(d);
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, w.edit("invalid", [](Document &candidate) {
-            candidate.atoms.clear();
+            candidate.removeAtoms(candidate.atomIds());
             fail("reject");
         }));
-        QCOMPARE(w.document().atoms.size(), 3);
+        QCOMPARE(w.document().atomCount(), 3);
         QCOMPARE(w.history()->count(), 0);
     }
     void startsWithNewDocument() {
         // A new window starts like "新規": no molecule and nothing to save.
         {
             MainWindow w;
-            QVERIFY(w.document().atoms.isEmpty());
+            QVERIFY(w.document().atoms().empty());
             QVERIFY(w.history()->isClean());
             QVERIFY(!w.windowTitle().contains('*'));
         }
@@ -1702,7 +1712,7 @@ class EditorTest : public QObject {
         w.findChild<QAction *>("newAction")->trigger();
         QCOMPARE(questions, 1);                      // The unsaved methane.
         QVERIFY(w.canvas()->angles().norm() < 1e-6); // A new molecule starts from the front.
-        QVERIFY(w.document().atoms.isEmpty());
+        QVERIFY(w.document().atoms().empty());
         QVERIFY(w.history()->isClean());
         QVERIFY(!w.windowTitle().contains('*'));
         QCOMPARE(w.findChild<QTabWidget *>("workspaceTabs")->currentIndex(), 0);
@@ -1751,13 +1761,13 @@ class EditorTest : public QObject {
         w.findChild<QToolButton *>("tool_bond")->click();
         kind->setCurrentIndex(kind->findData("double"));
         QVERIFY(w.findChild<QLabel *>("toolHint")->text().startsWith("結合（二重結合）"));
-        Ids carbons;
-        for (const auto &a : w.document().atoms)
+        AtomIds carbons;
+        for (const auto &a : w.document().atoms())
             if (a.element == "C")
                 carbons << a.id;
         emit w.canvas()->atomClicked(carbons[0], Qt::NoModifier);
         emit w.canvas()->atomClicked(carbons[1], Qt::NoModifier);
-        QCOMPARE(w.document().bond(carbons[0], carbons[1])->kind, QString("double"));
+        QCOMPARE(w.document().bond(carbons[0], carbons[1])->kind, BondKind::Double);
     }
     void bondEditingRoutes_data() {
         QTest::addColumn<QString>("route");
@@ -1774,8 +1784,8 @@ class EditorTest : public QObject {
         Document d;
         placeTemplate(d, findTemplate("skeleton:ethane"), Vec::Zero());
         w.loadDocument(d);
-        Ids carbons;
-        for (const auto &a : d.atoms)
+        AtomIds carbons;
+        for (const auto &a : d.atoms())
             if (a.element == "C")
                 carbons << a.id;
         for (auto *box : w.findChildren<QCheckBox *>())
@@ -1815,7 +1825,7 @@ class EditorTest : public QObject {
                     if (button->text() == "選択した2原子を結合")
                         button->click();
         }
-        QCOMPARE(w.document().bond(carbons[0], carbons[1])->kind, QString("double"));
+        QCOMPARE(w.document().bond(carbons[0], carbons[1])->kind, BondKind::Double);
         QCOMPARE(w.document().formula(), hydrogens ? QString("C2H4") : QString("C2H6"));
         QCOMPARE(w.history()->count(), 1);
         const auto changed = w.document().project();
@@ -1839,19 +1849,19 @@ class EditorTest : public QObject {
         QVERIFY(w.findChild<QToolButton *>("paletteCategory_atom")->isChecked());
         QCOMPARE(current(), QString("atom:F"));
         emit w.canvas()->blankClicked(Vec::Zero());
-        QCOMPARE(w.document().atoms[0].element, QString("F"));
+        QCOMPARE(w.document().atomAt(0).element, QString("F"));
         click("quickElement_O");
         click("paletteCategory_center");
         QCOMPARE(current(), QString("center:Li"));
         QVERIFY(w.findChild<QLabel *>("toolHint")->text().contains("配位中心 Li"));
         emit w.canvas()->blankClicked(Vec(5, 0, 0));
-        QCOMPARE(w.document().atoms.last().element, QString("Li"));
+        QCOMPARE(w.document().atoms().back().element, QString("Li"));
         click("quickElement_S");
         QCOMPARE(current(), QString("center:S"));
         QVERIFY(w.findChild<QToolButton *>("quickElement_S")->isChecked());
         emit w.canvas()->blankClicked(Vec(10, 0, 0));
-        QCOMPARE(w.document().atoms.last().element, QString("S"));
-        QCOMPARE(w.document().centers.size(), 2);
+        QCOMPARE(w.document().atoms().back().element, QString("S"));
+        QCOMPARE(w.document().centers().size(), 2);
         // The search under "配位中心" finds any element as a center.
         w.findChild<QLineEdit *>("paletteSearch")->setText("Xe");
         QCOMPARE(palette->item(0)->data(Qt::UserRole).toString(), QString("center:Xe"));
@@ -1902,8 +1912,8 @@ class EditorTest : public QObject {
         // A substituent replaces the clicked hydrogen.
         QVERIFY(choose("substituent:methyl"));
         QVERIFY(hint().contains("置き換える水素をクリック"));
-        QString hydrogen;
-        for (const auto &a : w.document().atoms)
+        AtomId hydrogen;
+        for (const auto &a : w.document().atoms())
             if (a.element == "H")
                 hydrogen = a.id;
         emit w.canvas()->atomClicked(hydrogen, Qt::NoModifier);
@@ -1925,8 +1935,8 @@ class EditorTest : public QObject {
         QTest::qWait(40);
         w.findChild<QToolButton *>("tool_move")->click();
         auto *view = w.canvas();
-        const auto oxygen = w.document().atoms[1].id, hydroxyl = w.document().atoms[2].id,
-                   carbon = w.document().atoms[0].id;
+        const auto oxygen = w.document().atomAt(1).id, hydroxyl = w.document().atomAt(2).id,
+                   carbon = w.document().atomAt(0).id;
         const QPoint start = view->atomScreenPosition(oxygen).toPoint(), end = start + QPoint(0, -60);
         QTest::mousePress(view, Qt::LeftButton, Qt::NoModifier, start);
         QTest::mouseMove(view, start + QPoint(0, -30));
@@ -1934,25 +1944,25 @@ class EditorTest : public QObject {
         QVERIFY(view->documentRef().atom(oxygen).position.y() > 0.3); // Moving with the cursor.
         QCOMPARE(w.document().atom(oxygen).position.y(), 0.0);        // Not applied yet.
         QTest::mouseRelease(view, Qt::LeftButton, Qt::NoModifier, end);
-        const Vec shift = w.document().atom(oxygen).position - d.atoms[1].position;
+        const Vec shift = w.document().atom(oxygen).position - d.atomAt(1).position;
         QVERIFY(shift.norm() > 0.3);
-        QVERIFY((w.document().atom(hydroxyl).position - d.atoms[2].position - shift).norm() < 1e-9);
-        QCOMPARE(w.document().atom(carbon).position, d.atoms[0].position);
+        QVERIFY((w.document().atom(hydroxyl).position - d.atomAt(2).position - shift).norm() < 1e-9);
+        QCOMPARE(w.document().atom(carbon).position, d.atomAt(0).position);
 
         // A drag including a fixed atom is refused on release, so its preview does not move either.
-        w.edit("固定", [&](Document &x) { x.atom(carbon).fixed = true; });
+        w.edit("固定", [&](Document &x) { x.updateAtom(carbon, [](Atom &a) { a.fixed = true; }); });
         const auto before = w.document().atom(oxygen).position;
         const QPoint from = view->atomScreenPosition(carbon).toPoint();
         QTest::mousePress(view, Qt::LeftButton, Qt::NoModifier, from);
         QTest::mouseMove(view, from + QPoint(0, -30));
         QTest::mouseMove(view, from + QPoint(0, -60));
-        QCOMPARE(view->documentRef().atom(carbon).position, d.atoms[0].position);
+        QCOMPARE(view->documentRef().atom(carbon).position, d.atomAt(0).position);
         QTimer::singleShot(0, &w, [] {
             if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
                 box->accept();
         });
         QTest::mouseRelease(view, Qt::LeftButton, Qt::NoModifier, from + QPoint(0, -60));
-        QCOMPARE(w.document().atom(carbon).position, d.atoms[0].position);
+        QCOMPARE(w.document().atom(carbon).position, d.atomAt(0).position);
         QCOMPARE(w.document().atom(oxygen).position, before);
     }
     void ligandsPlaceOneAfterAnother() {
@@ -1960,7 +1970,7 @@ class EditorTest : public QObject {
         MainWindow w;
         w.loadDocument(Document());
         w.edit("配位中心を配置", [](Document &d) { addCenter(d, "Zn", "tetrahedral", Vec::Zero(), 2.1, 2); });
-        const auto zinc = w.document().atoms.first().id;
+        const auto zinc = w.document().atoms().front().id;
         auto *search = w.findChild<QLineEdit *>("paletteSearch");
         auto *palette = w.findChild<QListWidget *>("templatePalette");
         search->setText("アンミン");
@@ -2015,7 +2025,7 @@ class EditorTest : public QObject {
         QTest::qWait(40);
         auto *view = w.canvas();
         const auto size = view->size();
-        const auto carbon = w.document().atoms.first().id;
+        const auto carbon = w.document().atoms().front().id;
         const auto before = view->atomScreenPosition(carbon);
         w.findChild<QToolButton *>("quickElement_O")->click();
         QTest::mouseClick(view, Qt::LeftButton, Qt::NoModifier, (before + QPointF(-120, 80)).toPoint());
@@ -2023,10 +2033,10 @@ class EditorTest : public QObject {
         // settings would wrap them (a wide font) post their changes again.
         for (int pass = 0; pass < 3; ++pass)
             QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
-        QCOMPARE(w.document().atoms.size(), 8 + 3);
+        QCOMPARE(w.document().atomCount(), 8 + 3);
         QCOMPARE(view->atomScreenPosition(carbon), before);
-        Ids hydrogens;
-        for (const auto &a : w.document().atoms)
+        AtomIds hydrogens;
+        for (const auto &a : w.document().atoms())
             if (a.element == "H")
                 hydrogens << a.id;
         w.setSelection({hydrogens.first()});
@@ -2043,8 +2053,8 @@ class EditorTest : public QObject {
         placeTemplate(d, findTemplate("skeleton:methane"), Vec::Zero());
         w.loadDocument(d);
         QVERIFY(w.findChild<QCheckBox *>("deleteTerminate")->isChecked());
-        Ids hydrogens;
-        for (const auto &a : w.document().atoms)
+        AtomIds hydrogens;
+        for (const auto &a : w.document().atoms())
             if (a.element == "H")
                 hydrogens << a.id;
         w.setSelection({hydrogens[0]});
@@ -2060,18 +2070,18 @@ class EditorTest : public QObject {
         const auto sodium = addCenter(d, "Na", "tetrahedral", Vec::Zero(), 2.4, 1);
         placeTemplate(d, findTemplate("skeleton:water"), Vec(5, 0, 0));
         w.loadDocument(d);
-        QCOMPARE(w.document().charge, 1);
+        QCOMPARE(w.document().charge(), 1);
         w.setSelection({sodium});
         w.findChild<QAction *>("deleteAction")->trigger();
         w.confirmCandidate();
         QCOMPARE(w.document().formula(), QString("H2O"));
-        QCOMPARE(w.document().charge, 0);
+        QCOMPARE(w.document().charge(), 0);
         w.history()->undo();
-        w.edit("全電荷", [](Document &d) { d.charge = 2; });
+        w.edit("全電荷", [](Document &d) { d.setCharge(2); });
         w.setSelection({sodium});
         w.findChild<QAction *>("deleteAction")->trigger();
         w.confirmCandidate();
-        QCOMPARE(w.document().charge, 2);
+        QCOMPARE(w.document().charge(), 2);
     }
     void selectionFieldsFollowSelection() {
         MainWindow w;
@@ -2081,7 +2091,7 @@ class EditorTest : public QObject {
         auto *x = w.findChild<QDoubleSpinBox *>("dimensionValue");
         auto *apply = w.findChild<QPushButton *>("applyDimension");
         auto *remove = w.findChild<QPushButton *>("deleteSelection");
-        const auto ids = w.document().ids();
+        const auto ids = w.document().atomIds();
         w.setSelection({ids[0], ids[1]});
         QVERIFY(apply->isEnabled() && remove->isEnabled());
         QVERIFY(x->value() > 1);
@@ -2142,26 +2152,30 @@ class EditorTest : public QObject {
         // N → C by chain and number whatever the order of the residues; a gap where the numbers of a
         // polymer chain jump, ions and caps by name, the waters of a chain together at its end.
         Document d;
-        const auto add = [&](const QString &code, const QString &chain, int number,
-                             const QStringList &names) {
+        const ChainId firstChain = d.createChain(), secondChain = d.createChain();
+        const auto add = [&](const QString &code, ChainId chain, int number, const QStringList &names) {
             Residue r;
             r.code = code;
             r.chain = chain;
             r.number = number;
-            r.metadata["pdb_chain"] = chain == "first" ? "A" : "B";
-            for (const auto &name : names)
-                r.atoms[name] = newId();
-            d.residues << r;
+            r.metadata["pdb_chain"] = chain == firstChain ? "A" : "B";
+            for (const auto &name : names) {
+                Atom a;
+                a.element = "C";
+                r.atoms[name] = d.addAtom(a);
+            }
+            const ResidueId rid = d.addResidue(r);
+            d.appendResidueInChain(chain, rid);
         };
         const QStringList backbone{"N", "CA", "C", "O"};
-        add("HOH", "first", 201, {"O"});
-        add("LYS", "second", 1, backbone);
-        add("SER", "first", 5, backbone);
-        add("ALA", "first", 1, backbone);
-        add("ZN", "first", 100, {"ZN"});
-        add("GLY", "first", 2, backbone);
-        add("HOH", "first", 200, {"O"});
-        add("ACE", "second", 0, {"C", "O", "CH3"});
+        add("HOH", firstChain, 201, {"O"});
+        add("LYS", secondChain, 1, backbone);
+        add("SER", firstChain, 5, backbone);
+        add("ALA", firstChain, 1, backbone);
+        add("ZN", firstChain, 100, {"ZN"});
+        add("GLY", firstChain, 2, backbone);
+        add("HOH", firstChain, 200, {"O"});
+        add("ACE", secondChain, 0, {"C", "O", "CH3"});
         const auto tokens = sequenceTokens(d);
         QStringList seen;
         for (const auto &t : tokens)
@@ -2178,7 +2192,7 @@ class EditorTest : public QObject {
         Residue adenine;
         adenine.code = "A";
         QVERIFY(residueLetter(adenine).isNull());
-        adenine.atoms["C1'"] = newId();
+        adenine.atoms["C1'"] = AtomId(1);
         QCOMPARE(residueLetter(adenine), QChar(u'A'));
         // The chains' menu: their numbers and residues; choosing one shows its start.
         TestUiServices services;
@@ -2213,31 +2227,34 @@ class EditorTest : public QObject {
         for (int i = 0; i < 60; ++i)
             codes << QStringList{"ALA", "GLY", "SER", "LYS"}[i % 4];
         buildPeptide(d, codes, "charged", "charged");
-        for (auto &r : d.residues)
-            if (r.number > 30)
-                r.number += 5;
-        const auto chain = d.residues.first().chain;
+        for (const auto &res : d.residues())
+            if (res.number > 30) {
+                auto updated = res;
+                updated.number += 5;
+                d.updateResidue(updated);
+            }
+        const auto chain = d.residues().first().chain;
         Atom zinc;
         zinc.element = "Zn";
         zinc.position = Vec(40, 0, 0);
-        d.atoms << zinc;
+        const AtomId zincId = d.addAtom(zinc);
         Residue ion;
         ion.code = "ZN";
         ion.chain = chain;
         ion.number = 901;
-        ion.atoms["ZN"] = zinc.id;
-        d.residues << ion;
+        ion.atoms["ZN"] = zincId;
+        d.appendResidueInChain(chain, d.addResidue(ion));
         for (int i = 0; i < 3; ++i) {
             Atom o;
             o.element = "O";
             o.position = Vec(45 + 3 * i, 0, 0);
-            d.atoms << o;
+            const AtomId oId = d.addAtom(o);
             Residue water;
             water.code = "HOH";
             water.chain = chain;
             water.number = 1001 + i;
-            water.atoms["O"] = o.id;
-            d.residues << water;
+            water.atoms["O"] = oId;
+            d.appendResidueInChain(chain, d.addResidue(water));
         }
         w.loadDocument(d);
         QTest::qWait(150);
@@ -2255,7 +2272,7 @@ class EditorTest : public QObject {
         QCOMPARE(tokens[last - 1].code, QString("ZN"));
         QCOMPARE(tokens[last].label, QString("HOH ×3"));
         // A click selects a residue, Shift+click the range from it, Ctrl+click adds or removes one.
-        const auto sorted = [](Ids ids) {
+        const auto sorted = [](AtomIds ids) {
             std::sort(ids.begin(), ids.end());
             return ids;
         };
@@ -2327,9 +2344,9 @@ class EditorTest : public QObject {
         QVERIFY(!w.findChild<QAction *>("confirmAction")->isEnabled());
         QVERIFY(!w.findChild<QAction *>("stopCalculationAction")->isEnabled());
         w.edit("NWChem計算条件を変更", [](Document &next) {
-            auto s = next.data["nwchem"].toObject();
+            auto s = next.data()["nwchem"].toObject();
             s["basis"] = "6-31g*";
-            next.data["nwchem"] = s;
+            next.setDataEntry("nwchem", s);
         });
         QVERIFY(undoButton->isEnabled());
         auto *tabs = w.findChild<QTabWidget *>("workspaceTabs");
@@ -2400,7 +2417,7 @@ class EditorTest : public QObject {
         // An input that cannot be generated marks its step as on the hidden tab.
         auto *step4 = w.findChild<QToolButton *>("workflowStep_4");
         QVERIFY(!step4->property("failed").toBool());
-        w.edit("multiplicity", [](Document &x) { x.multiplicity = 2; });
+        w.edit("multiplicity", [](Document &x) { x.setMultiplicity(2); });
         QVERIFY(step4->property("failed").toBool());
         QVERIFY(step4->toolTip().contains("エラー"));
         w.history()->undo();
@@ -2419,7 +2436,7 @@ class EditorTest : public QObject {
         QVERIFY(track->strip()->threeLetters());
         QVERIFY(!track->strip()->overview());
         QVERIFY(!card->isVisible());
-        const auto ids = w.document().ids();
+        const auto ids = w.document().atomIds();
         w.setSelection({ids[0], ids[1], ids[2]});
         QVERIFY(card->isVisible());
         QCOMPARE(w.findChild<QLabel *>("measureTitle")->text(), QString("角度"));

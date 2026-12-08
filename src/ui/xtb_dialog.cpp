@@ -57,9 +57,9 @@ std::optional<XtbOptions> chooseXtbOptions(QWidget *parent, const EditorContext 
     selected->setEnabled(!context.selection().isEmpty());
     form->addRow(QString(), selected);
     auto *state = new QLabel(
-        tr("電荷 %1・多重度 %2（「2 計算条件」）・%n 原子", nullptr, int(context.document().atoms.size()))
-            .arg(context.document().charge)
-            .arg(context.document().multiplicity));
+        tr("電荷 %1・多重度 %2（「2 計算条件」）・%n 原子", nullptr, context.document().atomCount())
+            .arg(context.document().charge())
+            .arg(context.document().multiplicity()));
     state->setProperty("muted", true);
     form->addRow(QString(), state);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);

@@ -73,8 +73,8 @@ static QString value(QComboBox *box) {
     return box->currentData().toString();
 }
 // An atom as the 3D view labels it ("C14"); atomPlace() gives its place in a residue.
-static QString atomName(const Document &d, const QString &id) {
-    return d.atom(id).element + QString::number(d.index(id) + 1);
+static QString atomName(const Document &d, AtomId id) {
+    return d.atom(id).element + QString::number(d.indexOf(id) + 1);
 }
 
 MoleculePanel::MoleculePanel(EditorContext &editorServices, UiServices &uiServices,
@@ -173,7 +173,7 @@ QWidget *MoleculePanel::buildCenter() {
     // the molecule; clicking residues selects their atoms.
     sequence = new SequenceTrack(uiContext);
     connect(sequence, &SequenceTrack::selectionRequested, this,
-            [this](const Ids &ids) { safe([this, ids] { setSelection(ids); }); });
+            [this](const AtomIds &ids) { safe([this, ids] { setSelection(ids); }); });
     ml->addWidget(sequence);
     auto *viewArea = buildViewArea();
     // The 3D view over the table of the coordinates, or either of them alone.
@@ -592,36 +592,37 @@ void MoleculePanel::connectView() {
     connect(view, &MoleculeView::terminusClicked, this,
             [this](auto rid, bool n) { safe([this, rid, n] { addAmino(rid, n); }); });
     // The move tool carries the selection (or the clicked unit) and the hydrogens only on it.
-    const auto moving = [this](const QString &id) {
+    const auto moving = [this](AtomId id) {
         auto ids = selected.contains(id) ? selected : expandedSelection({id});
         const auto &d = displayDocument();
-        const Topology topology(d);
-        QVector<bool> carried(d.atoms.size());
-        for (const auto &atom : ids)
-            if (const int i = topology.index(atom); i >= 0)
+        QVector<bool> carried(d.atomCount());
+        for (AtomId atom : ids)
+            if (const int i = d.indexOf(atom); i >= 0)
                 carried[i] = true;
-        for (const auto &atom : Ids(ids))
-            if (const int i = topology.index(atom); i >= 0)
-                for (int n : topology.neighbors(i))
-                    if (!carried[n] && d.atoms[n].element == "H" && topology.neighbors(n).size() == 1) {
+        for (AtomId atom : AtomIds(ids))
+            if (d.contains(atom))
+                for (AtomId nb : d.neighbors(atom)) {
+                    const int n = d.indexOf(nb);
+                    if (!carried[n] && d.atomAt(n).element == "H" && d.bondIndicesAt(n).size() == 1) {
                         carried[n] = true;
-                        ids << d.atoms[n].id;
+                        ids << nb;
                     }
+                }
         return ids;
     };
     connect(view, &MoleculeView::dragStarted, this,
-            [this, moving](const QString &id) { safe([&] { view->setDragAtoms(moving(id)); }); });
-    connect(view, &MoleculeView::atomDragged, this, [this, moving](auto id, Vec delta) {
+            [this, moving](AtomId id) { safe([&] { view->setDragAtoms(moving(id)); }); });
+    connect(view, &MoleculeView::atomDragged, this, [this, moving](AtomId id, Vec delta) {
         safe([this, id, delta, moving] {
             const auto ids = moving(id);
             edit(tr("原子を移動"), [=](Document &d) { transform(d, ids, Mat::Identity(), delta); });
         });
     });
-    connect(view, &MoleculeView::rectangleSelected, this, [this](Ids ids, bool append) {
+    connect(view, &MoleculeView::rectangleSelected, this, [this](AtomIds ids, bool append) {
         safe([this, ids, append] {
-            auto next = append ? selected : Ids();
-            QSet<QString> listed(next.begin(), next.end());
-            for (const auto &id : expandedSelection(ids))
+            auto next = append ? selected : AtomIds();
+            QSet<AtomId> listed(next.begin(), next.end());
+            for (AtomId id : expandedSelection(ids))
                 if (!listed.contains(id)) {
                     listed.insert(id);
                     next << id;
@@ -638,7 +639,7 @@ void MoleculePanel::connectView() {
                 else
                     setSelection({});
                 partPalette->stopGrowing();
-                growthResidue.clear();
+                growthResidue = {};
             } else if (key == Qt::Key_H)
                 showHydrogens->toggle();
             else if (key == Qt::Key_Delete) {
@@ -652,13 +653,13 @@ void MoleculePanel::connectView() {
         });
     });
     connect(view, &MoleculeView::templateDropped, this,
-            [this](QString key, QString atom, Vec p, QString c, int site, QString rid, bool n) {
+            [this](QString key, AtomId atom, Vec p, AtomId c, int site, ResidueId rid, bool n) {
                 safe([=, this] {
                     partPalette->select(key);
                     partPalette->choose();
-                    if (!rid.isEmpty())
+                    if (rid.valid())
                         addAmino(rid, n);
-                    else if (!c.isEmpty()) {
+                    else if (c.valid()) {
                         auto t = currentTemplate();
                         setSelection({c});
                         siteInput->setText(QString::number(site + 1));
@@ -850,8 +851,8 @@ void MoleculePanel::refresh() {
     view->setDocument(d);
     view->setSelection(selected);
     // Monitors of removed atoms disappear with them.
-    monitors.removeIf([&](const Ids &ids) {
-        return std::any_of(ids.begin(), ids.end(), [&](const auto &id) { return !d.contains(id); });
+    monitors.removeIf([&](const AtomIds &ids) {
+        return std::any_of(ids.begin(), ids.end(), [&](AtomId id) { return !d.contains(id); });
     });
     view->setMonitors(monitors);
     // Candidate changes: atoms removed (shown where they were), added and moved.
@@ -884,12 +885,12 @@ void MoleculePanel::refresh() {
             line("#d23c3c", "×", atomName(document(), a.id),
                  place.isEmpty() ? tr("削除", "change") : tr("%1　削除").arg(place));
         }
-        for (const auto &a : d.atoms) {
+        for (const auto &a : d.atoms()) {
             if (full())
                 break;
             if (addedAtoms.contains(a.id)) {
                 QString partner;
-                for (const auto &n : d.neighbors(a.id))
+                for (AtomId n : d.neighbors(a.id))
                     if (document().contains(n)) {
                         partner = atomName(document(), n);
                         break;
@@ -907,8 +908,8 @@ void MoleculePanel::refresh() {
     topRow->setCurrentIndex(hasCandidate() ? 1 : 0);
     residueList->clear();
     // N → C by chain and number: caps added after the chain was built (ACE 0, NME n+1) take their place.
-    auto residues = d.residues;
-    QStringList chainOrder;
+    auto residues = d.residues();
+    QVector<ChainId> chainOrder;
     for (const auto &r : std::as_const(residues))
         if (!chainOrder.contains(r.chain))
             chainOrder << r.chain;
@@ -921,16 +922,20 @@ void MoleculePanel::refresh() {
         // The free ends of the chain, in the words of the "N末端" and "C末端" choices of this page.
         QStringList ends;
         const auto n = r.nTerminal, c = r.cTerminal;
-        if (n == "charged" || n == "neutral" || n == "ACE")
-            ends << tr("N末端 %1").arg(n == "charged" ? tr("プロトン化") : n == "neutral" ? tr("非荷電") : n);
-        if (c == "charged" || c == "neutral" || c == "NME")
+        if (n == TerminalState::Charged || n == TerminalState::Neutral || n == TerminalState::Ace)
+            ends << tr("N末端 %1")
+                        .arg(n == TerminalState::Charged   ? tr("プロトン化")
+                             : n == TerminalState::Neutral ? tr("非荷電")
+                                                           : terminalStateName(n));
+        if (c == TerminalState::Charged || c == TerminalState::Neutral || c == TerminalState::Nme)
             ends << tr("C末端 %1")
-                        .arg(c == "charged"   ? QString("COO−")
-                             : c == "neutral" ? QString("COOH")
-                                              : c);
+                        .arg(c == TerminalState::Charged   ? QString("COO−")
+                             : c == TerminalState::Neutral ? QString("COOH")
+                                                           : terminalStateName(c));
         auto *item =
             new QListWidgetItem(ends.isEmpty() ? label : label + " · " + ends.join(" · "), residueList);
-        item->setData(Qt::UserRole, r.id);
+        item->setData(Qt::UserRole, d.externalId(r.id));
+        item->setData(Qt::UserRole + 1, QVariant::fromValue(r.id));
     }
     sequence->setDocument(d);
     chargePage->refresh();
@@ -954,13 +959,13 @@ QString MoleculePanel::selectionUnit() const {
                                       : QString("atom");
 }
 
-QJsonObject MoleculePanel::currentTemplate() const {
+Template MoleculePanel::currentTemplate() const {
     return partPalette->currentTemplate();
 }
 
 void MoleculePanel::paletteChosen(const PaletteEntry &entry) {
     if (entry.kind == PaletteKind::Smiles) {
-        runWorker(document().atoms.isEmpty() ? "smiles" : "fragment", entry.value);
+        runWorker(document().isEmpty() ? "smiles" : "fragment", entry.value);
         return;
     }
     if (entry.element())
@@ -969,7 +974,7 @@ void MoleculePanel::paletteChosen(const PaletteEntry &entry) {
         showProperties(tr("配位"));
     else if (entry.kind == PaletteKind::Amino) {
         showProperties(tr("残基"));
-        if (partPalette->growing() && !growthResidue.isEmpty() && !hasCandidate())
+        if (partPalette->growing() && growthResidue.valid() && !hasCandidate())
             addAmino(growthResidue, growthN);
     }
     // The replace tool keeps working with whatever is chosen: it replaces atoms with that part.
@@ -994,52 +999,49 @@ void MoleculePanel::refreshSelectionControls() {
         page->refreshSelectionControls();
 }
 
-Ids MoleculePanel::requireSelection(int count) const {
+AtomIds MoleculePanel::requireSelection(int count) const {
     return requiredSelection(selected, count);
 }
 
-Ids MoleculePanel::expandedSelection(const Ids &ids) const {
+AtomIds MoleculePanel::expandedSelection(const AtomIds &ids) const {
     const auto &d = displayDocument();
     QString mode = selectionUnit();
     if (mode == "atom" || mode == "bond" || ids.isEmpty())
         return ids;
     if (mode == "all")
-        return d.ids();
-    // The unit of each atom is looked up once per call, and a unit already taken adds nothing.
-    std::optional<Topology> topology;
-    if (mode == "component")
-        topology.emplace(d);
-    QHash<QString, int> unitOf; // The residue or part holding each atom: the first one.
-    if (mode == "residue")
-        for (int r = d.residues.size() - 1; r >= 0; --r)
-            for (const auto &atom : d.residues[r].atoms)
-                unitOf.insert(atom, r);
-    if (mode == "part")
-        for (int p = d.parts.size() - 1; p >= 0; --p)
-            for (const auto &atom : d.parts[p].atoms)
-                unitOf.insert(atom, p);
-    Ids out;
-    QSet<QString> listed;
-    QSet<int> units;
-    for (const auto &id : ids) {
-        Ids group;
+        return d.atomIds();
+    AtomIds out;
+    QSet<AtomId> listed;
+    QSet<ResidueId> seenResidues;
+    QSet<PartId> seenParts;
+    for (AtomId id : ids) {
+        AtomIds group;
         if (mode == "component") {
-            const int i = topology->index(id);
-            if (i < 0)
+            if (!d.contains(id))
                 fail(tr("原子を選択してください。"));
             if (listed.contains(id))
                 continue;
-            for (int j : topology->component(i))
-                group << d.atoms[j].id;
-        } else if (const int unit = unitOf.value(id, -1); unit >= 0) {
-            if (units.contains(unit))
-                continue;
-            units.insert(unit);
-            group = mode == "residue" ? d.residues[unit].atoms.values() : d.parts[unit].atoms;
+            group = d.component(id);
+        } else if (mode == "residue") {
+            if (const ResidueId rid = d.residueOf(id); rid.valid()) {
+                if (seenResidues.contains(rid))
+                    continue;
+                seenResidues.insert(rid);
+                if (const auto *r = d.findResidue(rid))
+                    group = r->atoms.values();
+            }
+        } else if (mode == "part") {
+            if (const PartId pid = d.partOf(id); pid.valid()) {
+                if (seenParts.contains(pid))
+                    continue;
+                seenParts.insert(pid);
+                if (const auto *p = d.findPart(pid))
+                    group = p->atoms;
+            }
         }
         if (group.isEmpty())
             group << id;
-        for (const auto &a : group)
+        for (AtomId a : group)
             if (!listed.contains(a)) {
                 listed.insert(a);
                 out << a;
@@ -1048,16 +1050,15 @@ Ids MoleculePanel::expandedSelection(const Ids &ids) const {
     return out;
 }
 
-void MoleculePanel::setSelection(const Ids &ids) {
-    const auto present = displayDocument().ids();
-    const QSet<QString> atoms(present.begin(), present.end());
+void MoleculePanel::setSelection(const AtomIds &ids) {
+    const auto &d = displayDocument();
     selected = ids;
-    selected.removeIf([&](const auto &id) { return !atoms.contains(id); });
+    selected.removeIf([&](AtomId id) { return !d.contains(id); });
     view->setSelection(selected);
     refreshSelection();
 }
 
-void MoleculePanel::atomClicked(const QString &id, Qt::KeyboardModifiers mods) {
+void MoleculePanel::atomClicked(AtomId id, Qt::KeyboardModifiers mods) {
     const auto mode = tool();
     if (mode == EditorTool::Select || mode == EditorTool::Move) {
         auto group = expandedSelection({id});
@@ -1068,11 +1069,11 @@ void MoleculePanel::atomClicked(const QString &id, Qt::KeyboardModifiers mods) {
         }
         auto next = selected;
         if (next.contains(id)) {
-            const QSet<QString> removed(group.begin(), group.end());
-            next.removeIf([&](const QString &a) { return removed.contains(a); });
+            const QSet<AtomId> removed(group.begin(), group.end());
+            next.removeIf([&](AtomId a) { return removed.contains(a); });
         } else {
-            QSet<QString> listed(next.begin(), next.end());
-            for (const auto &a : group)
+            QSet<AtomId> listed(next.begin(), next.end());
+            for (AtomId a : group)
                 if (!listed.contains(a)) {
                     listed.insert(a);
                     next << a;
@@ -1092,7 +1093,7 @@ void MoleculePanel::atomClicked(const QString &id, Qt::KeyboardModifiers mods) {
     }
 }
 
-void MoleculePanel::place(const QString &id, const Vec &position) {
+void MoleculePanel::place(AtomId id, const Vec &position) {
     const auto mode = tool();
     const auto entry = paletteChoice();
     auto symbol = value(elementBox), kind = value(bondKind);
@@ -1101,7 +1102,7 @@ void MoleculePanel::place(const QString &id, const Vec &position) {
         double q = chargePage->valueField()->value();
         edit(tr("点電荷を配置"), [=](Document &d) { addPointCharge(d, position, q); });
     } else if (mode == EditorTool::Delete) {
-        if (id.isEmpty())
+        if (!id.valid())
             return;
         deleteAtoms(expandedSelection({id}));
     } else if (mode != EditorTool::Place && mode != EditorTool::Replace)
@@ -1109,7 +1110,7 @@ void MoleculePanel::place(const QString &id, const Vec &position) {
     else if (entry.kind == PaletteKind::Smiles)
         fail(tr("SMILESの項目は、パレットでクリックすると3D構造を作ります。"));
     else if (mode == EditorTool::Replace) {
-        if (id.isEmpty())
+        if (!id.valid())
             return;
         if (entry.part()) {
             auto ids = expandedSelection({id});
@@ -1119,13 +1120,15 @@ void MoleculePanel::place(const QString &id, const Vec &position) {
         } else
             replaceElements(expandedSelection({id}), symbol);
     } else if (entry.kind == PaletteKind::Atom)
-        edit(tr("原子を追加"), [=](Document &d) { addAtom(d, symbol, position, id, kind, hydrogen); });
+        edit(tr("原子を追加"), [=](Document &d) {
+            addAtom(d, symbol, position, id, parseBondKind(kind).value_or(BondKind::Single), hydrogen);
+        });
     else if (entry.kind == PaletteKind::Center) {
         QString g = value(geometryBox);
         double dist = distance->value();
         int ox = oxidation->value();
         edit(tr("配位中心を配置"), [=](Document &d) { addCenter(d, symbol, g, position, dist, ox); });
-    } else if (entry.kind == PaletteKind::Ligand && !id.isEmpty())
+    } else if (entry.kind == PaletteKind::Ligand && id.valid())
         fail(tr(
             "配位中心の紫の番号（空きサイト）をクリックしてください。空白をクリックすると単独で置きます。"));
     // A ligand clicked on a blank is put down on its own, like a skeleton.
@@ -1133,12 +1136,12 @@ void MoleculePanel::place(const QString &id, const Vec &position) {
         auto t = currentTemplate();
         double angle = transformPage->twist();
         if (entry.kind == PaletteKind::Amino) {
-            if (!id.isEmpty()) {
-                auto rid = residueForAtom(document(), id);
-                if (rid.isEmpty())
+            if (id.valid()) {
+                const ResidueId rid = residueForAtom(document(), id);
+                if (!rid.valid())
                     fail(tr("ペプチドの末端の＋を選択してください。"));
                 const auto names = residue(document(), rid).atoms;
-                QString parent = id;
+                AtomId parent = id;
                 if (document().atom(id).element == "H" && document().neighbors(id).size() == 1)
                     parent = document().neighbors(id).first();
                 if (parent == names.value("N"))
@@ -1149,25 +1152,26 @@ void MoleculePanel::place(const QString &id, const Vec &position) {
                     fail(tr("N末端またはC末端を選択してください。"));
                 return;
             }
-            QString code = t["code"].toString(), state = t["state"].toString("default"),
-                    ch = value(chiralityBox), nt = value(nTerm), ct = value(cTerm);
+            const QString code = t.code, state = t.state.isEmpty() ? QStringLiteral("default") : t.state,
+                          ch = value(chiralityBox), nt = value(nTerm), ct = value(cTerm);
             edit(tr("アミノ酸を配置"), [=](Document &d) {
-                Ids before = d.ids();
+                const AtomIds beforeIds = d.atomIds();
+                const QSet<AtomId> before(beforeIds.begin(), beforeIds.end());
                 buildPeptide(d, {code}, nt, ct, ch, state);
-                Ids added;
-                for (auto a : d.ids())
+                AtomIds added;
+                for (AtomId a : d.atomIds())
                     if (!before.contains(a))
                         added << a;
                 if (!before.isEmpty())
                     transform(d, added, Mat::Identity(), position);
             });
-        } else if (!id.isEmpty())
+        } else if (id.valid())
             edit(tr("置換基を接続"), [=](Document &d) { attachPart(d, id, t, angle); });
         else if (entry.kind == PaletteKind::Substituent)
             fail(tr("置換する水素へクリックまたはドロップしてください。"));
         else
             edit(tr("部品を配置"),
-                 [=](Document &d) { placeTemplate(d, t, d.atoms.isEmpty() ? Vec::Zero() : position); });
+                 [=](Document &d) { placeTemplate(d, t, d.isEmpty() ? Vec::Zero() : position); });
         if (!keepTool->isChecked())
             setTool(EditorTool::Select);
     }
@@ -1211,20 +1215,16 @@ void MoleculePanel::showCoordinateTable() {
 
 void MoleculePanel::refreshSelection() {
     const auto &d = displayDocument();
-    QHash<QString, int> index;
-    for (int i = 0; !selected.isEmpty() && i < d.atoms.size(); ++i)
-        index.insert(d.atoms[i].id, i);
     QStringList labels;
-    for (const auto &id : selected)
-        if (const int i = index.value(id, -1); i >= 0)
-            labels << d.atoms[i].element + QString::number(i + 1);
+    AtomIds shown;
+    for (AtomId id : selected)
+        if (const int i = d.indexOf(id); i >= 0) {
+            labels << d.atomAt(i).element + QString::number(i + 1);
+            shown << id;
+        }
     // 2–4 atoms in order: their distance, angle or dihedral in the card over the 3D view. Atoms
     // that a candidate removes are left out until it is confirmed or cancelled.
-    Ids shown;
-    for (const auto &id : selected)
-        if (index.contains(id))
-            shown << id;
-    const int count = shown.size();
+    const int count = int(shown.size());
     const bool measuring = count >= 2 && count <= 4 && count == selected.size();
     QString value;
     if (measuring) {
@@ -1273,7 +1273,7 @@ void MoleculePanel::refreshSelection() {
     refreshSelectionControls();
     if (selected.size() == 2)
         if (auto b = d.bond(selected[0], selected[1]))
-            bondKind->setCurrentIndex(bondKind->findData(b->kind));
+            bondKind->setCurrentIndex(bondKind->findData(bondKindName(b->kind)));
     sequence->setSelection(selected);
     if (coordinates)
         coordinates->refreshSelection();
@@ -1317,7 +1317,7 @@ void MoleculePanel::importSmiles(const QString &initial) {
         runWorker("smiles", smiles);
 }
 
-void MoleculePanel::deleteAtoms(const Ids &chosen) {
+void MoleculePanel::deleteAtoms(const AtomIds &chosen) {
     const bool terminate = deleteTerminate && deleteTerminate->isChecked();
     edit(
         tr("選択原子を削除"),
@@ -1327,24 +1327,23 @@ void MoleculePanel::deleteAtoms(const Ids &chosen) {
         true);
 }
 
-void MoleculePanel::proposeLigand(const QString &center, const QList<int> &sites, const QJsonObject &t,
-                                  double twist) {
+void MoleculePanel::proposeLigand(AtomId center, const QList<int> &sites, const Template &t, double twist) {
     edit(tr("配位子を配置"), [=](Document &d) { placeLigand(d, center, sites, t, twist); }, true);
     ligandCandidate = editorContext.candidateSerial();
 }
 
-void MoleculePanel::bondAtoms(const QString &a, const QString &b, const QString &kind) {
+void MoleculePanel::bondAtoms(AtomId a, AtomId b, const QString &kind) {
     const bool hydrogen = autoH->isChecked();
     edit(tr("結合を変更"), [=](Document &d) { changeBond(d, a, b, kind, hydrogen); });
 }
 
-void MoleculePanel::replaceElements(const Ids &ids, const QString &symbol) {
+void MoleculePanel::replaceElements(const AtomIds &ids, const QString &symbol) {
     const bool hydrogen = autoH->isChecked();
     edit(tr("元素を変更"), [=](Document &d) { replaceElement(d, ids, symbol, hydrogen); });
 }
 
 void MoleculePanel::selectAll() {
-    setSelection(displayDocument().ids());
+    setSelection(displayDocument().atomIds());
 }
 
 void MoleculePanel::copySelection() {
@@ -1352,16 +1351,16 @@ void MoleculePanel::copySelection() {
         return;
     Document part = document();
     if (!selected.isEmpty()) {
-        Ids others;
-        for (const auto &a : document().atoms)
+        AtomIds others;
+        for (const auto &a : document().atoms())
             if (!selected.contains(a.id))
                 others << a.id;
-        for (auto &a : part.atoms)
-            a.fixed = false; // Only the copy loses atoms; fixing applies to the document.
-        part.remove(others);
+        for (int i = 0; i < part.atomCount(); ++i)
+            part.updateAtomAt(i, [](Atom &a) { a.fixed = false; }); // Only the copy loses atoms.
+        part.removeAtoms(others);
     }
     QApplication::clipboard()->setText(part.xyz());
-    showMessage(tr("%n原子をXYZでコピーしました。", nullptr, part.atoms.size()), 5000);
+    showMessage(tr("%n原子をXYZでコピーしました。", nullptr, part.atomCount()), 5000);
 }
 
 void MoleculePanel::pasteFragment() {
@@ -1471,8 +1470,8 @@ void MoleculePanel::refreshToolHint() {
                                chosen.toHtmlEscaped()));
 }
 
-void MoleculePanel::contextMenu(const QPoint &p, const QString &id) {
-    if (!id.isEmpty() && !selected.contains(id))
+void MoleculePanel::contextMenu(const QPoint &p, AtomId id) {
+    if (id.valid() && !selected.contains(id))
         setSelection(expandedSelection({id}));
     QMenu menu(this);
     const auto add = [&](QMenu *to, const QString &text, const QString &icon, auto fn) {
@@ -1484,9 +1483,8 @@ void MoleculePanel::contextMenu(const QPoint &p, const QString &id) {
         add(&menu, tr("元素を %1 に変更").arg(value(elementBox)), "replace",
             [this] { replaceElements(requireSelection(), value(elementBox)); });
         // As the coordinate table: fixed only when every selected atom is, else all of them get fixed.
-        const bool allFixed = std::all_of(selected.begin(), selected.end(), [this](const QString &a) {
-            return displayDocument().atom(a).fixed;
-        });
+        const bool allFixed = std::all_of(selected.begin(), selected.end(),
+                                          [this](AtomId a) { return displayDocument().atom(a).fixed; });
         add(&menu, allFixed ? tr("固定を解除") : tr("選択原子を固定"), allFixed ? "unlock" : "lock",
             [this, allFixed] { attributesPage->fixAtoms(requireSelection(), !allFixed); });
         if (selected.size() <= 3)
@@ -1520,7 +1518,7 @@ void MoleculePanel::selectNumbers() {
                                       QLineEdit::Normal, "", &ok);
     if (!ok)
         return;
-    Ids ids;
+    AtomIds ids;
     for (auto part : s.split(QRegularExpression("[,\\s]+"), Qt::SkipEmptyParts)) {
         auto range = part.split('-');
         bool good;
@@ -1533,11 +1531,11 @@ void MoleculePanel::selectNumbers() {
             if (!good || b < a)
                 fail(tr("範囲が不正です。"));
         }
-        if (range.size() > 2 || a < 1 || b > displayDocument().atoms.size())
+        if (range.size() > 2 || a < 1 || b > displayDocument().atomCount())
             fail(tr("原子番号が範囲外です。"));
         for (int i = a; i <= b; ++i)
-            if (!ids.contains(displayDocument().atoms[i - 1].id))
-                ids << displayDocument().atoms[i - 1].id;
+            if (!ids.contains(displayDocument().atomAt(i - 1).id))
+                ids << displayDocument().atomAt(i - 1).id;
     }
     setSelection(ids);
 }
@@ -1568,7 +1566,7 @@ void MoleculePanel::compareDialog() {
     if (!askSuperposition(this, QFileInfo(p).fileName(), fit))
         return;
     edit(
-        tr("比較対象に重ね合わせ"), [&](Document &d) { transform(d, d.ids(), fit.rotation, fit.shift); },
+        tr("比較対象に重ね合わせ"), [&](Document &d) { transform(d, d.atomIds(), fit.rotation, fit.shift); },
         true);
 }
 
@@ -1593,7 +1591,7 @@ void MoleculePanel::symmetryDialog() {
 void MoleculePanel::solvationDialog() {
     if (hasCandidate() || chemistryRunning())
         fail(tr("候補を確定・取消し、整形の終了後に実行してください。"));
-    if (document().atoms.isEmpty())
+    if (document().isEmpty())
         fail(tr("分子が空です。"));
     const auto choice = askSolvation(this, uiContext, int(selection().size()));
     if (!choice)
@@ -1697,16 +1695,14 @@ void MoleculePanel::applyChromeStyle() {
     )");
 }
 void MoleculePanel::pruneSelection(const Document &document) {
-    const auto ids = document.ids();
-    const QSet<QString> present(ids.begin(), ids.end());
-    selected.removeIf([&](const auto &id) { return !present.contains(id); });
+    selected.removeIf([&](AtomId id) { return !document.contains(id); });
 }
 bool MoleculePanel::keepsSelection() const {
     return keepSelection->isChecked();
 }
 void MoleculePanel::cancelGrowth() {
     partPalette->stopGrowing();
-    growthResidue.clear();
+    growthResidue = {};
 }
 void MoleculePanel::stopEditing() {
     // Focus-out signals during the owner's destruction must not access its session or settings: neither
@@ -1741,7 +1737,7 @@ void MoleculePanel::showMessage(const QString &message, int timeout) const {
 bool MoleculePanel::chemistryRunning() const {
     return editorContext.chemistryRunning();
 }
-void MoleculePanel::runWorker(const QString &mode, const QString &smiles, const Ids &moving, int count) {
+void MoleculePanel::runWorker(const QString &mode, const QString &smiles, const AtomIds &moving, int count) {
     editorContext.runWorker(mode, smiles, moving, count);
 }
 void MoleculePanel::cancelWorker() {

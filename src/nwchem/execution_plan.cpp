@@ -99,7 +99,7 @@ ExecutionPlan executionPlan(const Document &d, const QString &base, const QStrin
         if (local && (QFileInfo::exists(target) || QFileInfo(target).isSymLink()))
             fail(tr("可視化ファイルは既に存在します。別の計算名・出力名を指定してください: %1").arg(target));
         if (advanced["vectors_guess"] == "file" &&
-            target == resolved.data["nwchem"].toObject()["advanced"].toObject()["vectors_input"].toString())
+            target == resolved.data()["nwchem"].toObject()["advanced"].toObject()["vectors_input"].toString())
             fail(tr("可視化ファイルと入力movecsには別の保存先を指定してください。"));
     }
     const auto generated = generateNwchemInput(resolved);

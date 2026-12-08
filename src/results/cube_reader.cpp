@@ -50,7 +50,7 @@ GridValues cubeValues(ResultData &r, QString text) {
         row = words(stream.readLine());
         if (row.size() != 5)
             fail(tr("CUBE原子表が不正です。"));
-        d.atoms << atom(symbol(integer(row[0], 1, elements().last().number)), point(row, 2, BohrToAngstrom));
+        d.addAtom(atom(symbol(integer(row[0], 1, elements().last().number)), point(row, 2, BohrToAngstrom)));
         number(row[1]); // Nuclear charge may differ from Z when an ECP is used.
     }
     addFrame(r, d, tr("CUBE原子座標"));
@@ -152,7 +152,7 @@ void combineCubes(const QVector<CubeTerm> &terms, const QString &output) {
                      .arg(QString::number(term.factor, 'g', 10), source.fileName());
     }
     // Gaussian CUBE: lengths in Bohr, the values of each (x, y) column six to a line.
-    const auto &atoms = first.frames.first().molecule.atoms;
+    const auto &atoms = first.frames.first().molecule.atoms();
     QByteArray text = "MolForma combination of CUBE files\n" + parts.join(' ').left(4000).toUtf8() + '\n';
     text.reserve(text.size() + 400 + 80 * atoms.size() + sum.size() * 14 + sum.size() / 6 + 1000);
     const auto bohr = [](const Vec &v) { return v / BohrToAngstrom; };

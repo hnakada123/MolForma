@@ -41,38 +41,36 @@ QVector<std::pair<QString, double>> groupCharges(const QString &code) {
     return {};
 }
 // An end of a chain: an atom bonded only to atoms of its own residue.
-bool chainEnd(const Document &d, const Topology &topology, const Residue &r, const QString &atom) {
-    const int i = topology.index(atom);
-    if (i < 0)
+bool chainEnd(const Document &d, const Residue &r, AtomId atom) {
+    if (!d.contains(atom))
         return false;
-    for (int n : topology.neighbors(i))
-        if (std::find(r.atoms.begin(), r.atoms.end(), d.atoms[n].id) == r.atoms.end())
+    for (AtomId n : d.neighbors(atom))
+        if (d.residueOf(n) != r.id)
             return false;
     return true;
 }
 // The point charges that the atoms not kept leave (SiteCutOptions::charges).
-QVector<PointCharge> surroundings(const Document &d, const Topology &topology, const QVector<bool> &keep,
-                                  double radius) {
+QVector<PointCharge> surroundings(const Document &d, const QVector<bool> &keep, double radius) {
     QVector<PointCharge> out;
-    QSet<QString> registered;
+    QSet<AtomId> registered;
     QVector<Vec> kept;
-    for (int i = 0; i < d.atoms.size(); ++i)
+    for (int i = 0; i < d.atomCount(); ++i)
         if (keep[i])
-            kept << d.atoms[i].position;
-    const auto add = [&](const QString &id, double charge) {
-        const int i = topology.index(id);
+            kept << d.atomAt(i).position;
+    const auto add = [&](AtomId id, double charge) {
+        const int i = d.indexOf(id);
         if (i < 0 || keep[i] || !charge ||
             std::none_of(
                 kept.begin(), kept.end(),
-                [&](const Vec &p) { return (p - d.atoms[i].position).squaredNorm() <= radius * radius; }))
+                [&](const Vec &p) { return (p - d.atomAt(i).position).squaredNorm() <= radius * radius; }))
             return;
         PointCharge q;
-        q.position = d.atoms[i].position;
+        q.position = d.atomAt(i).position;
         q.charge = charge;
         q.source = "site";
         out << q;
     };
-    for (const auto &r : d.residues) {
+    for (const auto &r : d.residues()) {
         for (const auto &id : r.atoms)
             registered.insert(id);
         if (ion(r)) {
@@ -82,39 +80,38 @@ QVector<PointCharge> surroundings(const Document &d, const Topology &topology, c
                 add(r.atoms.value(name), charge);
             if (!aminoResidue(r))
                 continue;
-            if (chainEnd(d, topology, r, r.atoms["N"]))
-                add(r.atoms["N"], 1);
+            if (chainEnd(d, r, r.atoms.value("N")))
+                add(r.atoms.value("N"), 1);
             if (r.atoms.contains("OXT")) {
                 add(r.atoms.value("O"), -.5);
-                add(r.atoms["OXT"], -.5);
+                add(r.atoms.value("OXT"), -.5);
             }
         } else if (!waterResidue(r.code)) {
             for (const auto &id : r.atoms)
-                add(id, topology.atom(d, id).charge);
+                add(id, d.atom(id).charge);
         }
     }
-    for (const auto &a : d.atoms)
+    for (const auto &a : d.atoms())
         if (!registered.contains(a.id))
             add(a.id, a.charge);
     return out;
 }
 } // namespace
-Ids siteAtoms(const Document &d, const Ids &center, const SiteOptions &options) {
-    const auto centerAtoms = d.indices(center);
+AtomIds siteAtoms(const Document &d, const AtomIds &center, const SiteOptions &options) {
+    const auto centerAtoms = d.indicesOf(center);
     if (centerAtoms.isEmpty())
         fail(tr("中心にする原子（配位子や残基）を選択してください。"));
     const Topology topology(d);
-    const int n = d.atoms.size();
+    const int n = d.atomCount();
     // The units that come whole: residues, and the molecules of the atoms outside residues.
     QVector<int> unit(n, -1);
     QVector<QVector<int>> units;
-    const auto residues = atomResidues(d);
-    QHash<QString, int> residueUnit;
+    QHash<ResidueId, int> residueUnit;
     for (int i = 0; i < n; ++i)
-        if (const auto residue = residues.value(d.atoms[i].id); !residue.isEmpty()) {
+        if (const ResidueId residue = d.residueOf(d.atomAt(i).id); residue.valid()) {
             auto it = residueUnit.find(residue);
             if (it == residueUnit.end()) {
-                it = residueUnit.insert(residue, units.size());
+                it = residueUnit.insert(residue, int(units.size()));
                 units.emplaceBack();
             }
             unit[i] = *it;
@@ -122,7 +119,7 @@ Ids siteAtoms(const Document &d, const Ids &center, const SiteOptions &options) 
         }
     for (int i = 0; i < n; ++i)
         if (unit[i] < 0) {
-            unit[i] = units.size();
+            unit[i] = int(units.size());
             QVector<int> molecule{i};
             for (int k = 0; k < molecule.size(); ++k)
                 for (int m : topology.neighbors(molecule[k]))
@@ -135,9 +132,9 @@ Ids siteAtoms(const Document &d, const Ids &center, const SiteOptions &options) 
     const auto water = [&](int u) {
         int oxygens = 0;
         for (int i : units[u])
-            if (d.atoms[i].element == "O")
+            if (d.atomAt(i).element == "O")
                 ++oxygens;
-            else if (d.atoms[i].element != "H")
+            else if (d.atomAt(i).element != "H")
                 return false;
         return oxygens == 1 && units[u].size() <= 3;
     };
@@ -148,9 +145,9 @@ Ids siteAtoms(const Document &d, const Ids &center, const SiteOptions &options) 
     for (int i = 0; i < n; ++i) {
         if (chosen[i] || (!options.waters && water(unit[i])))
             continue;
-        const auto &position = d.atoms[i].position;
+        const auto &position = d.atomAt(i).position;
         if (std::none_of(centerAtoms.begin(), centerAtoms.end(),
-                         [&](int c) { return (position - d.atoms[c].position).squaredNorm() <= limit; }))
+                         [&](int c) { return (position - d.atomAt(c).position).squaredNorm() <= limit; }))
             continue;
         chosen[i] = true;
         if (options.wholeResidues)
@@ -164,36 +161,35 @@ Ids siteAtoms(const Document &d, const Ids &center, const SiteOptions &options) 
     }
     // A hydrogen goes with its atom: none is left without it, nor left behind by it.
     for (int i = 0; i < n; ++i)
-        if (d.atoms[i].element == "H")
+        if (d.atomAt(i).element == "H")
             for (int m : topology.neighbors(i))
-                if (d.atoms[m].element != "H") {
+                if (d.atomAt(m).element != "H") {
                     chosen[i] = chosen[m];
                     break;
                 }
-    Ids out;
+    AtomIds out;
     for (int i = 0; i < n; ++i)
         if (chosen[i])
-            out << d.atoms[i].id;
+            out << d.atomAt(i).id;
     return out;
 }
-Ids cutOutSite(Document &d, const Ids &kept, const SiteCutOptions &options) {
+AtomIds cutOutSite(Document &d, const AtomIds &kept, const SiteCutOptions &options) {
     if (kept.isEmpty())
         fail(tr("切り出す原子を選択してください。"));
-    const Topology topology(d);
-    QVector<bool> keep(d.atoms.size());
-    for (int i : d.indices(kept))
+    QVector<bool> keep(d.atomCount());
+    for (int i : d.indicesOf(kept))
         keep[i] = true;
     struct Link {
-        QString atom;
+        AtomId atom;
         Vec position;
     };
     QVector<Link> links;
-    for (const auto &bond : d.bonds) {
-        const int a = topology.index(bond.a), b = topology.index(bond.b);
+    for (const auto &bond : d.bonds()) {
+        const int a = d.indexOf(bond.a), b = d.indexOf(bond.b);
         if (a < 0 || b < 0 || keep[a] == keep[b])
             continue;
-        const auto &inside = d.atoms[keep[a] ? a : b], &outside = d.atoms[keep[a] ? b : a];
-        if (bond.kind == "dative" || inside.element == "H" || inside.ghost || metal(inside.element) ||
+        const auto &inside = d.atomAt(keep[a] ? a : b), &outside = d.atomAt(keep[a] ? b : a);
+        if (bond.kind == BondKind::Dative || inside.element == "H" || inside.ghost || metal(inside.element) ||
             metal(outside.element))
             continue;
         const Vec along = (outside.position - inside.position).normalized();
@@ -201,30 +197,26 @@ Ids cutOutSite(Document &d, const Ids &kept, const SiteCutOptions &options) {
             {inside.id, inside.position + along * (element(inside.element).radius + element("H").radius)});
     }
     const auto charges =
-        options.charges ? surroundings(d, topology, keep, options.chargeRadius) : QVector<PointCharge>();
-    Ids removed, added;
-    for (int i = 0; i < d.atoms.size(); ++i)
+        options.charges ? surroundings(d, keep, options.chargeRadius) : QVector<PointCharge>();
+    AtomIds removed, added;
+    for (int i = 0; i < d.atomCount(); ++i)
         if (!keep[i])
-            removed << d.atoms[i].id;
+            removed << d.atomAt(i).id;
     followingCharge(d, [&] {
-        d.remove(removed);
+        d.removeAtoms(removed);
         for (const auto &link : links) {
             Atom hydrogen;
             hydrogen.element = "H";
             hydrogen.position = link.position;
-            Bond bond;
-            bond.a = link.atom;
-            bond.b = hydrogen.id;
-            d.atoms << hydrogen;
-            d.bonds << bond;
-            added << hydrogen.id;
+            const AtomId hid = d.addAtom(std::move(hydrogen));
+            d.setBond(link.atom, hid, BondKind::Single);
+            added << hid;
         }
-        if (options.fixCuts) {
-            const Topology cut(d);
+        if (options.fixCuts)
             for (const auto &link : links)
-                cut.atom(d, link.atom).fixed = true;
-        }
-        d.pointCharges += charges;
+                d.updateAtom(link.atom, [](Atom &a) { a.fixed = true; });
+        for (const auto &q : charges)
+            d.addPointCharge(q);
     });
     if (options.hydrogens)
         protonate(d);
@@ -232,77 +224,69 @@ Ids cutOutSite(Document &d, const Ids &kept, const SiteCutOptions &options) {
 }
 void protonate(Document &d) {
     followingCharge(d, [&] {
-        const Topology topology(d);
-        const auto bondOf = [&](const QString &a, const QString &b) -> Bond * {
-            const int i = topology.index(a);
-            if (i < 0 || b.isEmpty())
-                return nullptr;
-            for (int k : topology.bonds(i))
-                if (d.bonds[k].a == b || d.bonds[k].b == b)
-                    return &d.bonds[k];
-            return nullptr;
+        const auto setKind = [&](AtomId a, AtomId b, BondKind kind) {
+            if (!a.valid() || !b.valid())
+                return;
+            if (const auto *bond = d.bond(a, b); bond && bond->kind != kind)
+                d.setBond(a, b, kind, bond->source);
         };
-        const auto setKind = [](Bond *bond, const QString &kind) {
-            if (bond && bond->kind != kind) {
-                bond->kind = kind;
-                bond->stereo.clear();
-            }
-        };
-        const auto boundToMetal = [&](const QString &id) {
-            const int i = topology.index(id);
-            for (int n : i < 0 ? std::span<const int>() : topology.neighbors(i))
-                if (metal(d.atoms[n].element))
+        const auto boundToMetal = [&](AtomId id) {
+            if (!d.contains(id))
+                return false;
+            for (AtomId n : d.neighbors(id))
+                if (metal(d.atom(n).element))
                     return true;
             return false;
         };
         // Bonds to metals: dative bonds from the donor, which hydrogens do not count as a valence.
-        for (auto &bond : d.bonds) {
-            const bool a = metal(topology.atom(d, bond.a).element),
-                       b = metal(topology.atom(d, bond.b).element);
-            if (a == b || bond.kind == "dative")
+        struct DativeFlip {
+            AtomId donor, metalAtom;
+            BondSource source;
+        };
+        QVector<DativeFlip> toDative;
+        for (const auto &bond : d.bonds()) {
+            const bool a = metal(d.atom(bond.a).element), b = metal(d.atom(bond.b).element);
+            if (a == b || bond.kind == BondKind::Dative)
                 continue;
-            if (a)
-                std::swap(bond.a, bond.b);
-            bond.kind = "dative";
-            bond.stereo.clear();
+            toDative << DativeFlip{a ? bond.b : bond.a, a ? bond.a : bond.b, bond.source};
         }
-        for (auto &r : d.residues) {
-            const auto atom = [&](const char *name) -> Atom * {
-                const auto id = r.atoms.value(name);
-                return id.isEmpty() ? nullptr : &topology.atom(d, id);
-            };
+        for (const auto &f : toDative)
+            d.setBond(f.donor, f.metalAtom, BondKind::Dative, f.source);
+        for (int idx = 0; idx < d.residues().size(); ++idx) {
+            const auto r = d.residues()[idx];
             const auto charge = [&](const char *name, int value) {
-                if (auto *a = atom(name))
-                    a->charge = value;
+                if (const AtomId id = r.atoms.value(name); id.valid())
+                    d.updateAtom(id, [value](Atom &a) { a.charge = value; });
             };
             // A carboxylate: the double bond to the oxygen the geometry gave it (else the first), the
             // charge or the hydrogen on the other.
             const auto carboxylate = [&](const char *c, const char *o1, const char *o2, bool charged) {
-                auto *first = bondOf(r.atoms.value(c), r.atoms.value(o1)),
-                     *second = bondOf(r.atoms.value(c), r.atoms.value(o2));
+                const AtomId cid = r.atoms.value(c), o1id = r.atoms.value(o1), o2id = r.atoms.value(o2);
+                const auto *first = d.bond(cid, o1id), *second = d.bond(cid, o2id);
                 if (!first || !second)
                     return;
-                const bool swapped = second->kind == "double" && first->kind != "double";
-                setKind(swapped ? second : first, "double");
-                setKind(swapped ? first : second, "single");
+                const bool swapped = second->kind == BondKind::Double && first->kind != BondKind::Double;
+                setKind(cid, swapped ? o2id : o1id, BondKind::Double);
+                setKind(cid, swapped ? o1id : o2id, BondKind::Single);
                 charge(swapped ? o2 : o1, 0);
                 charge(swapped ? o1 : o2, charged ? -1 : 0);
             };
             if (ion(r)) {
-                topology.atom(d, r.atoms.first()).charge = ions()[r.code];
+                d.updateAtom(r.atoms.first(), [&](Atom &a) { a.charge = ions()[r.code]; });
                 continue;
             }
             if (r.code == "SO4") { // Sulfate: two S=O, two S–O−.
                 for (const auto *o : {"O1", "O2", "O3", "O4"}) {
                     const bool single = o == QString("O3") || o == QString("O4");
-                    setKind(bondOf(r.atoms.value("S"), r.atoms.value(o)), single ? "single" : "double");
+                    setKind(r.atoms.value("S"), r.atoms.value(o),
+                            single ? BondKind::Single : BondKind::Double);
                     charge(o, single ? -1 : 0);
                 }
                 continue;
             }
             if (!aminoResidue(r))
                 continue;
-            charge("N", chainEnd(d, topology, r, r.atoms["N"]) ? 1 : 0);
+            charge("N", chainEnd(d, r, r.atoms.value("N")) ? 1 : 0);
             if (r.atoms.contains("OXT"))
                 carboxylate("C", "O", "OXT", true);
             const auto &code = r.code;
@@ -318,29 +302,31 @@ void protonate(Document &d) {
                 // The charge on the nitrogen of the C=N bond, as the geometry gave it (else NH2).
                 QString charged = "NH2";
                 for (const auto *n : {"NE", "NH1", "NH2"})
-                    if (auto *bond = bondOf(r.atoms.value("CZ"), r.atoms.value(n));
-                        bond && bond->kind == "double")
+                    if (const auto *bond = d.bond(r.atoms.value("CZ"), r.atoms.value(n));
+                        bond && bond->kind == BondKind::Double)
                         charged = n;
                 for (const auto *n : {"NE", "NH1", "NH2"}) {
-                    setKind(bondOf(r.atoms.value("CZ"), r.atoms.value(n)),
-                            charged == n ? "double" : "single");
+                    setKind(r.atoms.value("CZ"), r.atoms.value(n),
+                            charged == n ? BondKind::Double : BondKind::Single);
                     charge(n, charged == n ? 1 : 0);
                 }
             } else if (QStringList{"HIS", "HID", "HIE", "HIP"}.contains(code)) {
                 // The tautomer as a Kekulé structure: the nitrogen with two single bonds takes the hydrogen.
                 const bool nd1 = boundToMetal(r.atoms.value("ND1")), ne2 = boundToMetal(r.atoms.value("NE2"));
                 QString state = code == "HIS" ? (ne2 && !nd1 ? "HID" : "HIE") : code;
-                const auto ring = [&](const char *a, const char *b, const char *kind) {
-                    setKind(bondOf(r.atoms.value(a), r.atoms.value(b)), kind);
+                const auto ring = [&](const char *a, const char *b, BondKind kind) {
+                    setKind(r.atoms.value(a), r.atoms.value(b), kind);
                 };
-                ring("CG", "CD2", "double");
-                ring("CG", "ND1", "single");
-                ring("ND1", "CE1", state == "HID" ? "single" : "double");
-                ring("CE1", "NE2", state == "HID" ? "double" : "single");
-                ring("NE2", "CD2", "single");
+                ring("CG", "CD2", BondKind::Double);
+                ring("CG", "ND1", BondKind::Single);
+                ring("ND1", "CE1", state == "HID" ? BondKind::Single : BondKind::Double);
+                ring("CE1", "NE2", state == "HID" ? BondKind::Double : BondKind::Single);
+                ring("NE2", "CD2", BondKind::Single);
                 charge("ND1", state == "HIP" ? 1 : 0);
                 charge("NE2", 0);
-                r.state = state;
+                Residue updated = r;
+                updated.state = state;
+                d.updateResidue(updated);
             }
         }
         completeHydrogens(d);

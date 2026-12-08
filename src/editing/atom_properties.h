@@ -16,5 +16,5 @@ struct AtomProperties {
 AtomProperties atomMassInput(const QString &text);
 Atom withAtomProperties(Atom atom, const AtomProperties &properties);
 // Validate the whole selection before changing any atom.
-void setAtomProperties(Document &document, const Ids &ids, const AtomProperties &properties);
+void setAtomProperties(Document &document, const AtomIds &ids, const AtomProperties &properties);
 } // namespace mf

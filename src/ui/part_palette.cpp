@@ -35,7 +35,12 @@ class PaletteList : public QListWidget {
 
 PartPalette::PartPalette(EditorContext &editorServices, UiServices &uiServices, QWidget *parent)
     : QWidget(parent), editorContext(editorServices), uiContext(uiServices) {
-    customParts = uiContext.preference(Preference::customParts).toJsonArray();
+    for (const auto &v : uiContext.preference(Preference::customParts).toJsonArray()) {
+        try {
+            customParts.append(Template::fromJson(v.toObject()));
+        } catch (const std::exception &) {
+        }
+    }
     // The palette: search, categories, the common elements and the parts as tiles.
     setObjectName("paletteColumn");
     setAttribute(Qt::WA_StyledBackground);
@@ -203,7 +208,7 @@ void PartPalette::refresh() {
     // The tooltip names the item in the interface language (tip, else the search text); searches
     // find the names in either language.
     auto add = [&](const QString &label, const QString &id, const QString &searchText,
-                   const QJsonObject &t = QJsonObject(), const QString &tip = QString()) {
+                   const Template &t = Template(), const QString &tip = QString()) {
         // Atoms (and centers under "配位中心") are chosen below by symbol, name or number; the other
         // parts by their text.
         const auto entry = paletteEntry(id, t);
@@ -214,7 +219,7 @@ void PartPalette::refresh() {
         auto *item = new QListWidgetItem(label, palette);
         item->setData(Qt::UserRole, id);
         if (!t.isEmpty())
-            item->setData(TemplateDelegate::TemplateRole, t);
+            item->setData(TemplateDelegate::TemplateRole, QVariant::fromValue(t));
         if (entry.kind == PaletteKind::Atom)
             item->setData(TemplateDelegate::ElementRole, entry.value);
         else if (entry.kind == PaletteKind::Center) {
@@ -272,38 +277,26 @@ void PartPalette::refresh() {
                 tr("%1  %2\n原子番号 %3").arg(e.symbol, names).arg(e.number));
         }
     }
-    const auto addTemplates = [&](const std::function<bool(const QJsonObject &)> &belongs,
+    const auto addTemplates = [&](const std::function<bool(const Template &)> &belongs,
                                   const QString &title) {
-        QJsonArray all = templates();
-        for (auto t : customParts)
-            all.append(t);
+        const auto &lib = templateLibrary();
         bool first = true;
-        for (auto v : all) {
-            auto t = v.toObject();
+        const auto visit = [&](const Template &t) {
             if (!belongs(t))
-                continue;
-            QString text = t["name_ja"].toString() + "  " + t["name_en"].toString() + " " +
-                           t["smiles"].toString() + " " + idsFromJson(t["aliases"]).join(' ');
-            const auto tip = english() ? QString("%1  %2 %3")
-                                             .arg(t["name_en"].toString(), t["smiles"].toString(),
-                                                  idsFromJson(t["aliases"]).join(' '))
-                                       : QString();
-            QString label = templateName(t);
-            if (label.isEmpty())
-                label = t["name_en"].toString(); // A part named in English only.
-            if (t["category"] == "amino") {
-                int variants = 0;
-                for (auto other : templates())
-                    if (other.toObject()["category"] == "amino" && other.toObject()["code"] == t["code"])
-                        ++variants;
-                if (variants > 1) {
+                return;
+            QString text = t.nameJa + "  " + t.nameEn + " " + t.smiles + " " + t.aliases.join(' ');
+            const auto tip =
+                english() ? QString("%1  %2 %3").arg(t.nameEn, t.smiles, t.aliases.join(' ')) : QString();
+            QString label = t.displayName();
+            if (t.category == TemplateCategory::Amino) {
+                if (lib.aminoVariantCount(t.code) > 1) {
                     QStringList states;
-                    bool histidine = t["code"] == "HIS";
+                    const bool histidine = t.code == "HIS";
                     if (histidine)
-                        states << t["state"].toString();
-                    int charge = t["formal_charge"].toInt();
-                    if (charge)
-                        states << (charge > 0 ? "+" : "−") + QString::number(std::abs(charge));
+                        states << t.state;
+                    if (t.formalCharge)
+                        states << (t.formalCharge > 0 ? "+" : "−") +
+                                      QString::number(std::abs(t.formalCharge));
                     else if (!histidine)
                         states << tr("中性");
                     label = tr("%1（%2）").arg(label, states.join(", "));
@@ -312,21 +305,28 @@ void PartPalette::refresh() {
             if (first)
                 heading(title);
             first = false;
-            add(label, t["id"].toString(), text, t, tip);
-        }
+            add(label, t.id, text, t, tip);
+        };
+        for (const auto &t : lib.all())
+            visit(t);
+        for (const auto &t : std::as_const(customParts))
+            visit(t);
     };
-    const auto builtIn = [](const QJsonObject &t, const QStringList &categories) {
-        return !t["id"].toString().startsWith("my:") && categories.contains(t["category"].toString());
+    const auto builtIn = [](const Template &t, std::initializer_list<TemplateCategory> categories) {
+        return !t.isCustom() &&
+               std::find(categories.begin(), categories.end(), t.category) != categories.end();
     };
-    for (const auto &[group, title] : {std::pair{"skeleton", tr("骨格")},
-                                       {"substituent", tr("置換基")},
-                                       {"ligand", tr("配位子")},
-                                       {"amino", tr("アミノ酸・末端キャップ")}})
+    for (const auto &[group, category, title] :
+         {std::tuple{"skeleton", TemplateCategory::Skeleton, tr("骨格")},
+          {"substituent", TemplateCategory::Substituent, tr("置換基")},
+          {"ligand", TemplateCategory::Ligand, tr("配位子")},
+          {"amino", TemplateCategory::Amino, tr("アミノ酸・末端キャップ")}})
         if (cat == "all" || cat == group)
             addTemplates(
-                [&, group = QString(group)](const QJsonObject &t) {
-                    return builtIn(t, group == "amino" && cat == "all" ? QStringList{"amino", "cap"}
-                                                                       : QStringList{group});
+                [&, category = category](const Template &t) {
+                    return category == TemplateCategory::Amino && cat == "all"
+                               ? builtIn(t, {TemplateCategory::Amino, TemplateCategory::Cap})
+                               : builtIn(t, {category});
                 },
                 title);
     if (cat == "all" || cat == "center") {
@@ -352,8 +352,7 @@ void PartPalette::refresh() {
         }
     }
     if (cat == "all" || cat == "my")
-        addTemplates([](const QJsonObject &t) { return t["id"].toString().startsWith("my:"); },
-                     tr("マイ部品"));
+        addTemplates([](const Template &t) { return t.isCustom(); }, tr("マイ部品"));
     // A search that names no part may be a SMILES: offer to build it (a fragment beside the molecule).
     static const QRegularExpression smilesText(R"(^[A-Za-z0-9@+\-\[\]()=#$/\\%.:*]+$)");
     if (cat == "all" && !palette->count() && smilesText.match(needle).hasMatch())
@@ -399,20 +398,20 @@ void PartPalette::chooseElement(const QString &symbol) {
     choose();
 }
 
-QJsonObject PartPalette::currentTemplate() const {
+Template PartPalette::currentTemplate() const {
     if (!palette->currentItem())
         fail(tr("左のパレットから部品を選択してください。"));
-    QString id = palette->currentItem()->data(Qt::UserRole).toString();
-    for (auto t : customParts)
-        if (t.toObject()["id"] == id)
-            return t.toObject();
+    const QString id = palette->currentItem()->data(Qt::UserRole).toString();
+    for (const auto &t : customParts)
+        if (t.id == id)
+            return t;
     return findTemplate(id);
 }
 
 PaletteEntry PartPalette::choice() const {
     const auto *item = palette->currentItem();
     return item ? paletteEntry(item->data(Qt::UserRole).toString(),
-                               item->data(TemplateDelegate::TemplateRole).toJsonObject())
+                               item->data(TemplateDelegate::TemplateRole).value<Template>())
                 : PaletteEntry();
 }
 
@@ -481,7 +480,10 @@ void PartPalette::refreshSelection() {
 }
 
 void PartPalette::savePreferences() {
-    uiContext.setPreference(Preference::customParts, customParts);
+    QJsonArray serialized;
+    for (const auto &t : customParts)
+        serialized.append(t.toJson());
+    uiContext.setPreference(Preference::customParts, serialized);
 }
 
 void PartPalette::savePart() {
@@ -503,9 +505,9 @@ void PartPalette::savePart() {
                                              tr("部品 (*.molforma-part.json)"));
     if (p.isEmpty())
         return;
-    writeFile(p, QJsonDocument(t).toJson());
-    customParts.append(t);
-    uiContext.setPreference(Preference::customParts, customParts);
+    writeFile(p, QJsonDocument(t.toJson()).toJson());
+    customParts.append(std::move(t));
+    savePreferences();
     refresh();
 }
 
@@ -517,15 +519,14 @@ void PartPalette::loadPart() {
 }
 
 void PartPalette::loadPartFile(const QString &p) {
-    auto t = parseJson(readFile(p));
-    validateTemplate(t);
-    if (!t["id"].toString().startsWith("my:"))
+    auto t = Template::fromJson(parseJson(readFile(p)));
+    if (!t.isCustom())
         fail(tr("マイ部品のIDはmy:で始まる必要があります。"));
     for (int i = customParts.size() - 1; i >= 0; --i)
-        if (customParts[i].toObject()["id"] == t["id"])
+        if (customParts[i].id == t.id)
             customParts.removeAt(i);
-    customParts.append(t);
-    uiContext.setPreference(Preference::customParts, customParts);
+    customParts.append(std::move(t));
+    savePreferences();
     setCategory("my");
     emit showRequested();
     refresh();
@@ -533,12 +534,12 @@ void PartPalette::loadPartFile(const QString &p) {
 
 void PartPalette::removePart() {
     auto t = currentTemplate();
-    if (!t["id"].toString().startsWith("my:"))
+    if (!t.isCustom())
         fail(tr("マイ部品をパレットで選択してください。"));
     for (int i = customParts.size() - 1; i >= 0; --i)
-        if (customParts[i].toObject()["id"] == t["id"])
+        if (customParts[i].id == t.id)
             customParts.removeAt(i);
-    uiContext.setPreference(Preference::customParts, customParts);
+    savePreferences();
     refresh();
 }
 } // namespace mf

@@ -21,7 +21,7 @@ struct SequenceToken {
     QChar letter; // None for ligands, ions, caps and unknown residues.
     int number = 0, chainIndex = 0;
     bool polymer = false; // An amino acid or nucleotide of a chain (N, CA, C or C1').
-    Ids atoms;            // What a click selects.
+    AtomIds atoms;        // What a click selects.
 };
 // The residues N → C by chain and number (caps added after the chain was built, ACE 0 and NME n+1,
 // take their place), the waters of each chain at its end.
@@ -40,7 +40,7 @@ class SequenceStrip : public QWidget {
     explicit SequenceStrip(QWidget *parent = nullptr);
     void setTokens(const QVector<SequenceToken> &tokens);
     // Shows the selection; a selection that changed and is out of sight is scrolled to.
-    void setSelection(const Ids &atoms);
+    void setSelection(const AtomIds &atoms);
     void setLetters(Letters letters);
     bool threeLetters() const {
         return three;
@@ -63,7 +63,7 @@ class SequenceStrip : public QWidget {
     QSize sizeHint() const override;
     QSize minimumSizeHint() const override;
   signals:
-    void selectionRequested(mf::Ids atoms);
+    void selectionRequested(mf::AtomIds atoms);
     void laidOut(); // The letters or the part in sight changed.
 
   protected:
@@ -82,7 +82,7 @@ class SequenceStrip : public QWidget {
     QVector<int> xs, widths;
     QVector<uchar> states; // 0 unselected, 1 partly, 2 wholly selected.
     QVector<std::pair<int, int>> chainExtents;
-    Ids selectedAtoms;
+    AtomIds selectedAtoms;
     Letters letters = Automatic;
     bool three = false, emitting = false, dragging = false, draggingOverview = false;
     int contentWidth = 0, scroll = 0, hover = -1, anchor = -1, dragTo = -1;
@@ -98,7 +98,7 @@ class SequenceStrip : public QWidget {
     void scrollOverview(double x);
     void select(int from, int to);
     void toggle(int index);
-    void request(const Ids &atoms);
+    void request(const AtomIds &atoms);
     QString toolTipOf(int index) const;
 };
 
@@ -111,7 +111,7 @@ class SequenceTrack : public QFrame {
     SequenceTrack(UiServices &uiContext, QWidget *parent = nullptr);
     // Shown while the document has residues.
     void setDocument(const Document &document);
-    void setSelection(const Ids &atoms);
+    void setSelection(const AtomIds &atoms);
     SequenceStrip *strip() const {
         return sequence;
     }
@@ -120,7 +120,7 @@ class SequenceTrack : public QFrame {
     }
     void setCollapsed(bool collapsed);
   signals:
-    void selectionRequested(mf::Ids atoms);
+    void selectionRequested(mf::AtomIds atoms);
 
   private:
     UiServices &uiContext;

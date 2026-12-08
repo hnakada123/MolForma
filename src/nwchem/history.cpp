@@ -218,7 +218,7 @@ void setHistoryMemo(const QString &directory, const QString &text) {
 }
 HistoryMolecule historyMolecule(const QString &directory) {
     const auto d = Document::fromProject(parseJson(readJobFile(directory, JobFile::project, projectLimit)));
-    return {int(d.atoms.size()), d.charge, d.multiplicity};
+    return {d.atomCount(), d.charge(), d.multiplicity()};
 }
 int historyJobCount(const QString &root, int limit) {
     if (!QFileInfo(root).isDir() || !QFileInfo(root).isReadable())

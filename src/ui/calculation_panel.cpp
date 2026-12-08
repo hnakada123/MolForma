@@ -639,10 +639,10 @@ CalculationPanel::CalculationPanel(EditorContext &editorServices, UiServices &ui
             return;
         uiContext.safe([&] {
             editorContext.edit(tr("NWChemの追加入力を変更"), [&](Document &d) {
-                auto s = d.data["nwchem"].toObject();
+                auto s = d.data()["nwchem"].toObject();
                 s["extra_input"] = before;
                 s["extra_tasks"] = after;
-                d.data["nwchem"] = s;
+                d.setDataEntry("nwchem", s);
             });
         });
     });
@@ -1044,7 +1044,7 @@ void CalculationPanel::help(QFormLayout *form, const QString &text) {
 }
 void CalculationPanel::refreshElementBases(const QJsonObject &s) {
     QStringList symbols;
-    for (const auto &a : editorContext.displayDocument().atoms)
+    for (const auto &a : editorContext.displayDocument().atoms())
         if (!symbols.contains(a.element))
             symbols << a.element;
     std::sort(symbols.begin(), symbols.end(),
@@ -1128,16 +1128,13 @@ void CalculationPanel::refreshConstraints(const QJsonObject &s) {
         const QSignalBlocker fragmentBlocker(fragments);
         const auto list = s["fragment_guess"].toArray();
         fragments->setRowCount(list.size());
-        QHash<QString, int> index;
-        for (int i = 0; i < d.atoms.size(); ++i)
-            index[d.atoms[i].id] = i;
         for (int row = 0; row < list.size(); ++row) {
             const auto o = list[row].toObject();
             QMap<QString, int> counts;
             QStringList numbers;
             for (const auto &id : idsFromJson(o["atoms"]))
-                if (const int i = index.value(id, -1); i >= 0) {
-                    ++counts[d.atoms[i].element];
+                if (const int i = d.indexOf(d.resolveAtom(id)); i >= 0) {
+                    ++counts[d.atomAt(i).element];
                     numbers << QString::number(i + 1);
                 }
             QString formula;
@@ -1164,13 +1161,13 @@ void CalculationPanel::refreshConstraints(const QJsonObject &s) {
     }
     if (const auto end = nwchemNebEnd(d); end.document) {
         double squares = 0, largest = 0;
-        for (int i = 0; i < d.atoms.size(); ++i) {
-            const double moved = (end.document->atoms[i].position - d.atoms[i].position).norm();
+        for (int i = 0; i < d.atomCount(); ++i) {
+            const double moved = (end.document->atomAt(i).position - d.atomAt(i).position).norm();
             squares += moved * moved;
             largest = std::max(largest, moved);
         }
         nebEnd->setText(tr("設定済み: 始点とのRMSD %1 Å、最大の移動 %2 Å")
-                            .arg(std::sqrt(squares / std::max<qsizetype>(1, d.atoms.size())), 0, 'f', 3)
+                            .arg(std::sqrt(squares / std::max<qsizetype>(1, d.atomCount())), 0, 'f', 3)
                             .arg(largest, 0, 'f', 3));
     } else
         nebEnd->setText(s["neb_end"].toObject().isEmpty() ? tr("未設定") : end.problem);
@@ -1178,7 +1175,7 @@ void CalculationPanel::refreshConstraints(const QJsonObject &s) {
     for (const auto &atoms : nwchemBsseMonomers(d)) {
         QMap<QString, int> counts;
         for (int i : atoms)
-            ++counts[d.atoms[i].element];
+            ++counts[d.atomAt(i).element];
         QString formula;
         for (const auto &symbol : counts.keys())
             formula += symbol + (counts[symbol] > 1 ? QString::number(counts[symbol]) : QString());
@@ -1245,18 +1242,18 @@ void CalculationPanel::swapNebEnds() {
     const auto end = nwchemNebEnd(editorContext.document());
     if (!end.document)
         fail(end.problem);
-    for (const auto &a : editorContext.document().atoms)
+    for (const auto &a : editorContext.document().atoms())
         if (a.fixed)
             fail(tr("固定原子を含む構造では始点と終点を入れ替えられません。"));
     editorContext.edit(tr("NEBの始点と終点を入れ替え"), [&](Document &d) {
         const auto start = nwchemNebEndSetting(d, d, false); // The molecule's positions, by atom ID.
-        for (int i = 0; i < d.atoms.size(); ++i)
-            d.atoms[i].position = end.document->atoms[i].position;
+        for (int i = 0; i < d.atomCount(); ++i)
+            d.setAtomPositionAt(i, end.document->atomAt(i).position);
         setNwchemSetting(d, "neb_end", start);
     });
 }
 // The internal coordinate of the ordered selection in the editor, with its current value.
-static std::pair<Ids, double> selectedCoordinate(EditorContext &editorContext, const Ids &selection) {
+static std::pair<AtomIds, double> selectedCoordinate(EditorContext &editorContext, const AtomIds &selection) {
     if (selection.size() < 2 || selection.size() > 4)
         fail(tr("「1 分子」で2〜4原子を順に選択してください（距離・角度・二面角）。"));
     return {selection, measure(editorContext.document(), selection)};
@@ -1264,8 +1261,10 @@ static std::pair<Ids, double> selectedCoordinate(EditorContext &editorContext, c
 void CalculationPanel::addConstraint() {
     uiContext.safe([&] {
         const auto [ids, value] = selectedCoordinate(editorContext, editorContext.selection());
-        auto list = nwchemSettings(editorContext.document())["constraints"].toArray();
-        list.append(QJsonObject{{"atoms", idsToJson(ids)}, {"value", std::round(value * 1e4) / 1e4}});
+        const auto &doc = editorContext.document();
+        auto list = nwchemSettings(doc)["constraints"].toArray();
+        list.append(QJsonObject{{"atoms", idsToJson(doc.externalIds(ids))},
+                                {"value", std::round(value * 1e4) / 1e4}});
         change("constraints", list);
     });
 }
@@ -1281,12 +1280,12 @@ void CalculationPanel::setScanCoordinate(bool second) {
             return;
         const QString prefix = second ? "scan2_" : "scan_";
         editorContext.edit(second ? tr("スキャン座標2を設定") : tr("スキャン座標を設定"), [&](Document &d) {
-            auto s = d.data["nwchem"].toObject();
-            s[prefix + "atoms"] = idsToJson(ids);
+            auto s = d.data()["nwchem"].toObject();
+            s[prefix + "atoms"] = idsToJson(d.externalIds(ids));
             s[prefix + "start"] = start;
             s[prefix + "end"] = end;
             s["task"] = "scan";
-            d.data["nwchem"] = s;
+            d.setDataEntry("nwchem", s);
         });
     });
 }
@@ -1296,13 +1295,14 @@ void CalculationPanel::addFragment(bool rest) {
             return;
         const auto &d = editorContext.document();
         auto list = nwchemSettings(d)["fragment_guess"].toArray();
-        QSet<QString> taken;
+        QSet<AtomId> taken;
         for (const auto &value : std::as_const(list))
             for (const auto &id : idsFromJson(value.toObject()["atoms"]))
-                taken.insert(id);
-        Ids atoms;
+                if (const AtomId aid = d.resolveAtom(id); aid.valid())
+                    taken.insert(aid);
+        AtomIds atoms;
         if (rest) {
-            for (const auto &a : d.atoms)
+            for (const auto &a : d.atoms())
                 if (!taken.contains(a.id))
                     atoms << a.id;
             if (atoms.isEmpty())
@@ -1311,20 +1311,20 @@ void CalculationPanel::addFragment(bool rest) {
             atoms = editorContext.selection();
             if (atoms.isEmpty())
                 fail(tr("フラグメントにする原子を「1 分子」で選択してください。"));
-            for (const auto &id : std::as_const(atoms))
+            for (AtomId id : std::as_const(atoms))
                 if (taken.contains(id))
                     fail(tr("選択した原子は、すでに別のフラグメントに含まれています。"));
         }
         // The formal charges of its atoms (oxidation numbers of coordination centers), and the lowest
         // multiplicity of its electrons.
         int charge = 0, electrons = 0;
-        for (const auto &id : std::as_const(atoms)) {
+        for (AtomId id : std::as_const(atoms)) {
             const auto &a = d.atom(id);
             const auto *center = d.findCenter(id);
             charge += center ? center->oxidation : a.charge;
             electrons += element(a.element).number;
         }
-        list.append(QJsonObject{{"atoms", idsToJson(atoms)},
+        list.append(QJsonObject{{"atoms", idsToJson(d.externalIds(atoms))},
                                 {"charge", charge},
                                 {"multiplicity", (electrons - charge) % 2 ? 2 : 1}});
         change("fragment_guess", list);
@@ -1463,10 +1463,10 @@ void CalculationPanel::reset(const QStringList &keys, const QString &name, const
     }
     uiContext.safe([&] {
         editorContext.edit(title, [&](Document &d) {
-            auto s = d.data["nwchem"].toObject();
+            auto s = d.data()["nwchem"].toObject();
             for (const auto &key : targets)
                 s[key] = defaults[key];
-            d.data["nwchem"] = s;
+            d.setDataEntry("nwchem", s);
             for (const auto &key : options)
                 setNwchemAdvanced(d, key, QJsonValue::Undefined);
         });

@@ -31,17 +31,17 @@ double required(const QJsonObject &p, const QString &key) {
 }
 } // namespace
 QJsonObject tmsShieldingReference(const ResultData &result) {
-    if (result.frames.isEmpty() || result.frames.last().molecule.atoms.size() != 17 ||
+    if (result.frames.isEmpty() || result.frames.last().molecule.atomCount() != 17 ||
         (result.properties.contains("spin_multiplicity") && result.properties["spin_multiplicity"] != 1))
         fail(tr("TMS（Si(CH₃)₄）の構造と遮蔽定数を含む計算ログを選んでください。"));
     const auto &molecule = result.frames.last().molecule;
     const Topology topology(molecule);
     QMap<QString, int> counts;
-    for (int i = 0; i < molecule.atoms.size(); ++i) {
-        const auto &atom = molecule.atoms[i];
+    for (int i = 0; i < molecule.atomCount(); ++i) {
+        const auto &atom = molecule.atomAt(i);
         QMap<QString, int> neighbors;
         for (int j : topology.neighbors(i))
-            ++neighbors[molecule.atoms[j].element];
+            ++neighbors[molecule.atomAt(j).element];
         if (atom.ghost || atom.charge || atom.radical ||
             (atom.element == "Si"  ? neighbors != QMap<QString, int>{{"C", 4}}
              : atom.element == "C" ? neighbors != QMap<QString, int>{{"Si", 1}, {"H", 3}}
@@ -58,8 +58,8 @@ QJsonObject tmsShieldingReference(const ResultData &result) {
     for (const auto &value : result.properties["shielding"].toArray()) {
         const auto row = value.toObject();
         const int index = row["atom"].toInt() - 1;
-        if (index < 0 || index >= molecule.atoms.size() || atoms.contains(index) ||
-            row["element"].toString() != molecule.atoms[index].element || !row["isotropic"].isDouble() ||
+        if (index < 0 || index >= molecule.atomCount() || atoms.contains(index) ||
+            row["element"].toString() != molecule.atomAt(index).element || !row["isotropic"].isDouble() ||
             !std::isfinite(row["isotropic"].toDouble()))
             fail(tr("TMSの基準には、水素12個・炭素4個すべての有効な遮蔽定数が必要です。"));
         atoms.insert(index);
@@ -101,24 +101,21 @@ namespace {
 // Atoms alike by their bonds (topologically equivalent): classes refined from element and isotope by the
 // classes of their neighbors until they split no further (Morgan / Weisfeiler–Lehman).
 QVector<int> topologicalClasses(const Document &d) {
-    const int n = int(d.atoms.size());
-    QHash<QString, int> index;
-    for (int i = 0; i < n; ++i)
-        index[d.atoms[i].id] = i;
+    const int n = d.atomCount();
     QVector<QVector<int>> neighbors(n);
-    for (const auto &b : d.bonds)
-        if (index.contains(b.a) && index.contains(b.b)) {
-            neighbors[index[b.a]] << index[b.b];
-            neighbors[index[b.b]] << index[b.a];
+    for (const auto &b : d.bonds()) {
+        const int ia = d.indexOf(b.a), ib = d.indexOf(b.b);
+        if (ia >= 0 && ib >= 0) {
+            neighbors[ia] << ib;
+            neighbors[ib] << ia;
         }
+    }
     QVector<int> classes(n);
     QMap<QString, int> first;
-    for (int i = 0; i < n; ++i)
-        classes[i] = first
-                         .insert(d.atoms[i].element + '/' + QString::number(d.atoms[i].isotope),
-                                 first.value(d.atoms[i].element + '/' + QString::number(d.atoms[i].isotope),
-                                             int(first.size())))
-                         .value();
+    for (int i = 0; i < n; ++i) {
+        const QString key = d.atomAt(i).element + '/' + QString::number(d.atomAt(i).isotope);
+        classes[i] = first.insert(key, first.value(key, int(first.size()))).value();
+    }
     for (int round = 0; round < n; ++round) {
         QMap<QVector<int>, int> kinds;
         QVector<int> next(n);
@@ -217,8 +214,8 @@ void collectPeaks(const ResultData &result, SpectrumData &out) {
                 if (it.key() - 1 < classes.size())
                     observed[classes[it.key() - 1]] << it.key() - 1;
             const QStringList splitting = element == "H" ? QStringList{"H", "F", "P"} : QStringList{"F", "P"};
-            for (int i = 0; i < molecule.atoms.size(); ++i)
-                if (splitting.contains(molecule.atoms[i].element) && !molecule.atoms[i].ghost)
+            for (int i = 0; i < molecule.atomCount(); ++i)
+                if (splitting.contains(molecule.atomAt(i).element) && !molecule.atomAt(i).ghost)
                     partners[classes[i]] << i;
             const double hzPerPpm = mhz * frequencyRatio(element);
             for (auto group = observed.begin(); group != observed.end(); ++group) {

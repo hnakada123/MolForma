@@ -9,7 +9,7 @@
 namespace mf {
 struct ChemistryRequest {
     QString mode, smiles;
-    Ids moving;
+    AtomIds moving;
     int count = 10;
     bool remote = false;
     // mode "xtb": the program (Preferences) and the conditions; its moving atoms are `xtb.moving`.

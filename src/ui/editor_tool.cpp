@@ -21,7 +21,7 @@ QString editorToolKey(EditorTool tool) {
     }
     return {};
 }
-PaletteEntry paletteEntry(const QString &key, const QJsonObject &part) {
+PaletteEntry paletteEntry(const QString &key, const Template &part) {
     for (const auto &[prefix, kind] : {std::pair{"atom:", PaletteKind::Atom},
                                        {"center:", PaletteKind::Center},
                                        {"smiles:", PaletteKind::Smiles}})
@@ -29,12 +29,18 @@ PaletteEntry paletteEntry(const QString &key, const QJsonObject &part) {
             return {kind, key.mid(QString(prefix).size())};
     if (key.isEmpty())
         return {};
-    const auto category = part["category"].toString();
-    return {category == "substituent" ? PaletteKind::Substituent
-            : category == "ligand"    ? PaletteKind::Ligand
-            : category == "amino"     ? PaletteKind::Amino
-                                      : PaletteKind::Part,
-            {}};
+    switch (part.category) {
+    case TemplateCategory::Substituent:
+        return {PaletteKind::Substituent, {}};
+    case TemplateCategory::Ligand:
+        return {PaletteKind::Ligand, {}};
+    case TemplateCategory::Amino:
+        return {PaletteKind::Amino, {}};
+    case TemplateCategory::Skeleton:
+    case TemplateCategory::Cap:
+        return {PaletteKind::Part, {}};
+    }
+    return {PaletteKind::Part, {}};
 }
 QString paletteKey(PaletteKind kind, const QString &value) {
     switch (kind) {

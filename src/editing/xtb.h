@@ -11,7 +11,7 @@ struct XtbOptions {
     QString method = "gfn2";  // "gfn2" (GFN2-xTB), "gfn1" (GFN1-xTB) or "gfnff" (GFN-FF).
     QString level = "normal"; // Convergence of xtb --opt: "crude", "loose", "normal" or "tight".
     QString solvent;          // An ALPB solvent of xtbSolvents(), or empty for the gas phase.
-    Ids moving;               // Only these atoms move, the others are fixed; empty: all but fixed atoms.
+    AtomIds moving;           // Only these atoms move, the others are fixed; empty: all but fixed atoms.
     bool operator==(const XtbOptions &) const = default;
 };
 QStringList xtbMethods();

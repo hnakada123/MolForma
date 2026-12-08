@@ -95,14 +95,14 @@ QJsonObject energyRecord(const ResultData &r, const Document &original, const QJ
     const auto final = resultFinalEnergy(r).value_or(ResultFinalEnergy());
     const double energy = number(final.stored, "hartree");
     QJsonObject composition;
-    for (const auto &a : original.atoms) {
+    for (const auto &a : original.atoms()) {
         if (a.ghost)
             fail(tr("ゴースト中心を含む計算は反応エネルギー比較に登録できません。"));
         composition[a.element] = composition[a.element].toInt() + 1;
     }
     const auto geometry =
         (final.source == ResultEnergySource::FrequencyReference || r.properties.contains("raman")) &&
-                !r.vibrationGeometry.atoms.isEmpty()
+                !r.vibrationGeometry.isEmpty()
             ? r.vibrationGeometry
         : r.frames.isEmpty() ? original
                              : r.frames.last().molecule;
@@ -124,8 +124,8 @@ QJsonObject energyRecord(const ResultData &r, const Document &original, const QJ
         {"energy_source", final.stored},
         {"settings", settings},
         {"composition", composition},
-        {"charge", original.charge},
-        {"multiplicity", original.multiplicity},
+        {"charge", original.charge()},
+        {"multiplicity", original.multiplicity()},
         {"geometry", geometry.xyz()},
         {"normal", r.outcome == ResultOutcome::Normal},
         {"thermochemistry", r.properties["thermochemistry"]},
@@ -325,7 +325,7 @@ QJsonArray conformerPopulations(const QJsonArray &records, const QString &metric
             QJsonObject{{"name", r["name"]},
                         {"terms", QJsonArray{QJsonObject{{"record", r["id"]}, {"coefficient", 1}}}}});
         geometries.append(Document::fromXyz(r["geometry"].toString()));
-        if (geometries.last().atoms.size() * records.size() * records.size() > 2000000)
+        if (geometries.last().atomCount() * records.size() * records.size() > 2000000)
             fail(tr("RMSD比較が大きすぎます。比較する配座を減らしてください。"));
     }
     QJsonObject profile{{"format", "molforma-energy-profile"},

@@ -211,7 +211,7 @@ class HistoryTest : public QObject {
         s["start"] = "pbe_water";
         s["method"] = "dft";
         s["functional"] = "pbe";
-        d.data["nwchem"] = s;
+        d.setDataEntry("nwchem", s);
         auto second = saveExecutionBundle(d, tmp.path());
         manifest(second, "running", 100);
         MainWindow w;
@@ -318,8 +318,8 @@ class HistoryTest : public QObject {
         panel->reuseSelected();
         QCOMPARE(nwchemSettings(w.document())["method"].toString(), "hf");
         QVERIFY(!w.history()->isClean());
-        QVERIFY(w.document().atoms[0].fixed);
-        QCOMPARE(w.document().envelope["future"], before["future"]);
+        QVERIFY(w.document().atomAt(0).fixed);
+        QCOMPARE(w.document().envelope()["future"], before["future"]);
         QCOMPARE(widget<QTabWidget>(w, "workspaceTabs")->currentIndex(), 1);
         QCOMPARE(readFile(first.directory + "/input.nw"), savedInput);
         QVERIFY(!widget<ExecutionPanel>(w, "executionTab")->running());
@@ -350,7 +350,7 @@ class HistoryTest : public QObject {
                                 {"enabled", true}, {"name", "MOLFORMA_FAKE_MODE"}, {"value", "optimize"}}});
         auto s = nwchemSettings(d);
         s["task"] = "optimize";
-        d.data["nwchem"] = s;
+        d.setDataEntry("nwchem", s);
         MainWindow w;
         w.loadDocument(d);
         w.trustCurrentExecution(); // As if the user confirmed the test engine before the first run.
@@ -446,7 +446,7 @@ class HistoryTest : public QObject {
         QVERIFY(!QFileInfo::exists(job + "/unrelated.dat") && !QFileInfo::exists(job + "/other.out"));
         // The molecule and conditions are reusable like those of any job.
         const auto d = historyDocument(job);
-        QCOMPARE(d.atoms.size(), 3);
+        QCOMPARE(d.atomCount(), 3);
         QCOMPARE(nwchemSettings(d)["task"].toString(), "optimize");
         QCOMPARE(nwchemSettings(d)["basis"].toString(), "6-31g*");
         // The folder is taken for its one NWChem output; without an input the log gives the structure.
@@ -458,7 +458,7 @@ class HistoryTest : public QObject {
         QCOMPARE(e.status, RunState::Interrupted);
         QCOMPARE(e.formula, "H2O");
         QVERIFY(e.manifest["error"].toString().contains("正常終了の記録"));
-        QCOMPARE(historyDocument(second).atoms.size(), 3);
+        QCOMPARE(historyDocument(second).atomCount(), 3);
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, importExternalRun(work + "/other.out", root));
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, importExternalRun(tmp.filePath("missing"), root));
         writeFile(bare + "/again.out", externalLog(true));
@@ -593,7 +593,10 @@ class HistoryTest : public QObject {
         auto *panel = widget<HistoryPanel>(w, "historyTab");
         panel->selectDirectory(p.directory);
         QTRY_VERIFY(!panel->scanning());
-        w.edit("changed", [](Document &n) { n.atoms[1].position.x() += .1; });
+        w.edit("changed", [](Document &n) {
+            const auto &a = n.atomAt(1);
+            n.setAtomPosition(a.id, a.position + Vec(.1, 0, 0));
+        });
         const auto changed = w.document().project();
         QTimer::singleShot(10, &w, [&] {
             auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
@@ -602,7 +605,13 @@ class HistoryTest : public QObject {
         });
         panel->reuseSelected();
         QCOMPARE(w.document().project(), changed);
-        w.edit("candidate", [](Document &n) { n.atoms[1].position.y() += .1; }, true);
+        w.edit(
+            "candidate",
+            [](Document &n) {
+                const auto &a = n.atomAt(1);
+                n.setAtomPosition(a.id, a.position + Vec(0, .1, 0));
+            },
+            true);
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, panel->reuseSelected());
         QVERIFY(w.hasCandidate());
         w.cancelCandidate();
@@ -629,7 +638,7 @@ class HistoryTest : public QObject {
         s["start"] = "water_pbe";
         s["method"] = "dft";
         s["functional"] = "pbe";
-        d.data["nwchem"] = s;
+        d.setDataEntry("nwchem", s);
         auto other = saveExecutionBundle(d, tmp.path());
         manifest(other, "timed_out", 120);
         MainWindow w;

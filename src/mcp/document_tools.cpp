@@ -61,7 +61,7 @@ QJsonObject residueSummary(const Document &d) {
     QHash<QString, int> chainIndex;
     QJsonArray others;
     qsizetype registered = 0;
-    for (const auto &r : d.residues) {
+    for (const auto &r : d.residues()) {
         registered += r.atoms.size();
         const auto chain = r.metadata.value("pdb_chain").toString();
         const bool polymer = polymerResidue(r), water = waterResidue(r.code);
@@ -87,7 +87,7 @@ QJsonObject residueSummary(const Document &d) {
     QJsonArray list;
     for (const auto &o : chains)
         list.append(o);
-    return {{"chains", list}, {"others", others}, {"atomsOutsideResidues", d.atoms.size() - registered}};
+    return {{"chains", list}, {"others", others}, {"atomsOutsideResidues", d.atomCount() - registered}};
 }
 } // namespace
 void McpServer::registerTools() {
@@ -130,7 +130,7 @@ void McpServer::registerTools() {
             return out;
         });
     };
-    const auto requireAtoms = [](const Document &d, const Ids &ids) { d.indices(ids); };
+    const auto requireAtoms = [](const Document &d, const Ids &ids) { return d.resolveAtoms(ids); };
 
     add({.name = "list_documents",
          .title = "List documents",
@@ -181,7 +181,7 @@ void McpServer::registerTools() {
             QJsonObject out{{"documentId", id},
                             {"revision", revision()},
                             {"formula", d.formula()},
-                            {"atomCount", d.atoms.size()}};
+                            {"atomCount", d.atomCount()}};
             if (include.contains("project"))
                 out["project"] = d.project();
             if (include.contains("candidate"))
@@ -201,13 +201,11 @@ void McpServer::registerTools() {
              {"templates"})},
         [](const QJsonObject &) -> QJsonObject {
             QJsonArray entries;
-            for (auto v : templates()) {
-                auto t = v.toObject();
-                entries.append(QJsonObject{{"id", t["id"]},
-                                           {"name", t["name_ja"]},
-                                           {"nameEn", t["name_en"]},
-                                           {"category", t["category"]}});
-            }
+            for (const auto &t : templates())
+                entries.append(QJsonObject{{"id", t.id},
+                                           {"name", t.nameJa},
+                                           {"nameEn", t.nameEn},
+                                           {"category", templateCategoryName(t.category)}});
             return {{"templates", entries}};
         });
     edit({.name = "place_template",
@@ -233,10 +231,8 @@ void McpServer::registerTools() {
          [requireAtoms](Document &next, const QJsonObject &args) {
              SolvationOptions options;
              options.count = args["count"].toInt(6);
-             if (args.contains("ids")) {
-                 options.around = idsFromJson(args["ids"]);
-                 requireAtoms(next, options.around);
-             }
+             if (args.contains("ids"))
+                 options.around = requireAtoms(next, idsFromJson(args["ids"]));
              solvate(next, findTemplate(args["solvent"].toString()), options);
          });
     edit({.name = "add_atom",
@@ -247,9 +243,11 @@ void McpServer::registerTools() {
                          {"anchorId", type("string")},
                          {"hydrogens", type("boolean")}},
           .required = {"element", "position"}},
-         [](Document &next, const QJsonObject &args) {
-             addAtom(next, args["element"].toString(), vectorFromJson(args["position"]),
-                     args["anchorId"].toString(), "single", args["hydrogens"].toBool());
+         [requireAtoms](Document &next, const QJsonObject &args) {
+             const auto anchorExt = args["anchorId"].toString();
+             const AtomId anchor = anchorExt.isEmpty() ? AtomId{} : requireAtoms(next, {anchorExt}).first();
+             addAtom(next, args["element"].toString(), vectorFromJson(args["position"]), anchor,
+                     BondKind::Single, args["hydrogens"].toBool());
          });
     edit({.name = "set_positions",
           .title = "Set atom positions",
@@ -265,20 +263,19 @@ void McpServer::registerTools() {
                                                     {"required", QJsonArray{"id", "position"}},
                                                     {"additionalProperties", false}}}}}},
           .required = {"positions"}},
-         [](Document &next, const QJsonObject &args) {
-             QSet<QString> seen;
-             const Topology topology(next);
+         [requireAtoms](Document &next, const QJsonObject &args) {
+             QSet<AtomId> seen;
              for (auto v : args["positions"].toArray()) {
                  auto o = v.toObject();
-                 auto atomId = o["id"].toString();
+                 const AtomId atomId = requireAtoms(next, {o["id"].toString()}).first();
                  if (seen.contains(atomId))
                      fail("Duplicate atom ID in positions.");
                  seen.insert(atomId);
-                 auto &a = topology.atom(next, atomId);
-                 auto p = vectorFromJson(o["position"]);
+                 const auto &a = next.atom(atomId);
+                 const auto p = vectorFromJson(o["position"]);
                  if (a.fixed && a.position != p)
                      fail("Fixed atoms cannot move.");
-                 a.position = p;
+                 next.setAtomPosition(atomId, p);
              }
          });
     edit({.name = "set_bond",
@@ -289,11 +286,10 @@ void McpServer::registerTools() {
                          {"kind", choice({"single", "double", "triple", "aromatic", "dative", "none"})}},
           .required = {"a", "b", "kind"}},
          [requireAtoms](Document &next, const QJsonObject &args) {
-             const auto a = args["a"].toString(), b = args["b"].toString();
-             requireAtoms(next, {a, b});
-             if (a == b)
+             const auto ids = requireAtoms(next, {args["a"].toString(), args["b"].toString()});
+             if (ids[0] == ids[1])
                  fail("A bond requires two different atoms.");
-             changeBond(next, a, b, args["kind"].toString());
+             changeBond(next, ids[0], ids[1], args["kind"].toString());
          });
     edit({.name = "delete_atoms",
           .title = "Delete atoms",
@@ -301,20 +297,17 @@ void McpServer::registerTools() {
           .properties = {{"ids", idsSchema()}},
           .required = {"ids"}},
          [requireAtoms](Document &next, const QJsonObject &args) {
-             const auto ids = idsFromJson(args["ids"]);
-             requireAtoms(next, ids);
-             deleteAtoms(next, ids);
+             deleteAtoms(next, requireAtoms(next, idsFromJson(args["ids"])));
          });
     edit({.name = "translate",
           .title = "Translate atoms",
           .description = "Translate atoms in angstrom; reject selections containing fixed atoms.",
           .properties = {{"ids", idsSchema()}, {"offset", vectorSchema()}},
           .required = {"ids", "offset"}},
-         [](Document &next, const QJsonObject &args) {
-             const auto ids = idsFromJson(args["ids"]);
-             const Topology topology(next);
-             for (const auto &atomId : ids)
-                 if (topology.atom(next, atomId).fixed)
+         [requireAtoms](Document &next, const QJsonObject &args) {
+             const auto ids = requireAtoms(next, idsFromJson(args["ids"]));
+             for (AtomId atomId : ids)
+                 if (next.atom(atomId).fixed)
                      fail("Fixed atoms cannot move.");
              transform(next, ids, Mat::Identity(), vectorFromJson(args["offset"]));
          });
@@ -325,11 +318,12 @@ void McpServer::registerTools() {
          .required = {"ids"},
          .output = object({{"value", type("number")}, {"unit", choice({"angstrom", "degree"})}},
                           {"value", "unit"})},
-        [this](const QJsonObject &args) -> QJsonObject {
-            auto ids = idsFromJson(args["ids"]);
+        [this, requireAtoms](const QJsonObject &args) -> QJsonObject {
+            const auto d = document();
+            const auto ids = requireAtoms(d, idsFromJson(args["ids"]));
             if (ids.size() < 2 || ids.size() > 4)
                 fail("measure requires 2, 3 or 4 atom IDs.");
-            return {{"value", measure(document(), ids)}, {"unit", ids.size() == 2 ? "angstrom" : "degree"}};
+            return {{"value", measure(d, ids)}, {"unit", ids.size() == 2 ? "angstrom" : "degree"}};
         });
     edit({.name = "set_dimension",
           .title = "Set distance, angle or dihedral",
@@ -340,8 +334,7 @@ void McpServer::registerTools() {
           .properties = {{"ids", idsSchema()}, {"value", type("number")}},
           .required = {"ids", "value"}},
          [requireAtoms](Document &next, const QJsonObject &args) {
-             const auto ids = idsFromJson(args["ids"]);
-             requireAtoms(next, ids);
+             const auto ids = requireAtoms(next, idsFromJson(args["ids"]));
              setDimension(next, ids, args["value"].toDouble());
          });
     edit(
@@ -368,10 +361,10 @@ void McpServer::registerTools() {
                         {"name", type("string")}},
          .required = {"ids"}},
         [requireAtoms](Document &next, const QJsonObject &args) {
-            const auto ids = idsFromJson(args["ids"]);
-            if (ids.isEmpty())
+            const auto extIds = idsFromJson(args["ids"]);
+            if (extIds.isEmpty())
                 fail("Specify atom IDs.");
-            requireAtoms(next, ids);
+            const auto ids = requireAtoms(next, extIds);
             if (args.contains("isotope") && args.contains("mass"))
                 fail("Set either isotope or mass.");
             if (args.contains("element"))
@@ -397,7 +390,7 @@ void McpServer::registerTools() {
           .title = "Import structure",
           .description =
               "Replace structure from XYZ text (preserving project metadata) or a complete MolForma "
-              "project JSON string (.molforma.json, version 1). With format xyz and append true, the "
+              "project JSON string (.molforma.json, version 1 or 2). With format xyz and append true, the "
               "XYZ molecule is added 3 Å beside the current one instead (e.g. to build a dimer). This "
               "is undoable.",
           .properties = {{"format", choice({"xyz", "project"})},
@@ -477,16 +470,16 @@ void McpServer::registerTools() {
              const auto &imported = read.document;
              replaceCoordinateStructure(next, imported);
              if (QStringList{"nw", "nwinp", "gjf", "com", "gau"}.contains(suffix)) {
-                 next.charge = imported.charge;
-                 next.multiplicity = imported.multiplicity;
+                 next.setCharge(imported.charge());
+                 next.setMultiplicity(imported.multiplicity());
              }
              if (suffix == "nw" || suffix == "nwinp") {
-                 auto settings = imported.data["nwchem"].toObject();
-                 const auto current = next.data["nwchem"].toObject();
+                 auto settings = imported.data()["nwchem"].toObject();
+                 const auto current = next.data()["nwchem"].toObject();
                  for (const auto *key : {"advanced", "extra_input", "extra_tasks"})
                      if (current.contains(key))
                          settings[key] = current[key];
-                 next.data["nwchem"] = settings;
+                 next.setDataEntry("nwchem", settings);
              }
              return read.notes;
          });
@@ -556,11 +549,12 @@ void McpServer::registerTools() {
                  source = read.document;
                  notes = read.notes;
              }
-             Ids center = args.contains("ids") ? idsFromJson(args["ids"]) : Ids();
+             AtomIds center =
+                 args.contains("ids") ? source.resolveAtoms(idsFromJson(args["ids"])) : AtomIds();
              for (const auto &value : args["residues"].toArray()) {
                  const auto selector = value.toObject();
                  bool found = false;
-                 for (const auto &r : source.residues)
+                 for (const auto &r : source.residues())
                      if ((!selector.contains("chain") ||
                           r.metadata["pdb_chain"].toString() == selector["chain"].toString()) &&
                          (!selector.contains("number") || r.number == selector["number"].toInt()) &&
@@ -639,8 +633,8 @@ void McpServer::registerTools() {
             return {{"settings", nwchemSettings(d)},
                     {"defaults", nwchemDefaults()},
                     {"choices", choices},
-                    {"charge", d.charge},
-                    {"multiplicity", d.multiplicity},
+                    {"charge", d.charge()},
+                    {"multiplicity", d.multiplicity()},
                     {"errors", QJsonArray::fromStringList(validation.errors)},
                     {"warnings", QJsonArray::fromStringList(validation.warnings)}};
         });

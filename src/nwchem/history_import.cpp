@@ -124,7 +124,7 @@ QString importLog(const QString &path, const QString &root) {
         inputBytes = readFile(input);
         try {
             d = importNwchemInput(QString::fromUtf8(inputBytes)).document;
-            read = !d.atoms.isEmpty();
+            read = !d.isEmpty();
         } catch (const std::exception &) {
         }
     }
