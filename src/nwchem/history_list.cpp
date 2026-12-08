@@ -34,22 +34,74 @@ bool historyReference(const HistoryEntry &e) {
 HistoryDifference historyDifference(const HistoryEntry &e, const HistoryEntry &reference) {
     if (e.formula.isEmpty() || e.formula != reference.formula)
         return HistoryDifference::Formula;
+    if (e.signature && reference.signature) {
+        if (e.signature->charge != reference.signature->charge ||
+            e.signature->multiplicity != reference.signature->multiplicity)
+            return HistoryDifference::ChargeMultiplicity;
+        if (e.signature->methodKey != reference.signature->methodKey)
+            return HistoryDifference::Method;
+        if (e.signature->basisKey != reference.signature->basisKey)
+            return HistoryDifference::Basis;
+        if (!e.signature->sameConditions(*reference.signature))
+            return HistoryDifference::Conditions;
+        if (canonicalEnergyKind(e.energyMethod, e.energySource) !=
+            canonicalEnergyKind(reference.energyMethod, reference.energySource))
+            return HistoryDifference::EnergyKind;
+        return HistoryDifference::None;
+    }
+    if ((e.charge || reference.charge || e.multiplicity || reference.multiplicity) &&
+        (e.charge != reference.charge || e.multiplicity != reference.multiplicity))
+        return HistoryDifference::ChargeMultiplicity;
     if (e.method != reference.method)
         return HistoryDifference::Method;
     if (e.basis != reference.basis)
         return HistoryDifference::Basis;
-    if (e.energyMethod != reference.energyMethod)
+    if (canonicalEnergyKind(e.energyMethod, e.energySource) !=
+        canonicalEnergyKind(reference.energyMethod, reference.energySource))
         return HistoryDifference::EnergyKind;
     return HistoryDifference::None;
+}
+QPair<QString, QString> historyConditionDifference(const CalculationSignature &a,
+                                                   const CalculationSignature &b) {
+    auto flag = [](bool on) { return on ? tr("あり") : tr("なし"); };
+    if (a.dispersion != b.dispersion)
+        return {tr("分散補正: %1").arg(a.dispersion), tr("分散補正: %1").arg(b.dispersion)};
+    if (a.solvent != b.solvent)
+        return {tr("溶媒: %1").arg(a.solvent), tr("溶媒: %1").arg(b.solvent)};
+    if (a.relativistic != b.relativistic)
+        return {tr("相対論: %1").arg(a.relativistic), tr("相対論: %1").arg(b.relativistic)};
+    if (a.basisFunctions != b.basisFunctions)
+        return {tr("基底関数: %1").arg(a.basisFunctions), tr("基底関数: %1").arg(b.basisFunctions)};
+    if (a.reference != b.reference)
+        return {tr("参照状態: %1").arg(a.reference), tr("参照状態: %1").arg(b.reference)};
+    if (a.grid != b.grid)
+        return {tr("グリッド: %1").arg(a.grid), tr("グリッド: %1").arg(b.grid)};
+    if (a.riJ != b.riJ)
+        return {tr("RI-J: %1").arg(flag(a.riJ)), tr("RI-J: %1").arg(flag(b.riJ))};
+    if (a.freezeCore != b.freezeCore || a.corrFreeze != b.corrFreeze) {
+        auto freezeText = [&](const CalculationSignature &s) {
+            return s.corrFreeze ? QString::number(*s.corrFreeze) : flag(s.freezeCore);
+        };
+        return {tr("内殻凍結: %1").arg(freezeText(a)), tr("内殻凍結: %1").arg(freezeText(b))};
+    }
+    if (a.pointCharges != b.pointCharges)
+        return {tr("点電荷: %1").arg(flag(a.pointCharges)), tr("点電荷: %1").arg(flag(b.pointCharges))};
+    if (a.hasGhosts != b.hasGhosts)
+        return {tr("ゴースト原子: %1").arg(flag(a.hasGhosts)), tr("ゴースト原子: %1").arg(flag(b.hasGhosts))};
+    return {};
 }
 QString historyIncomparable(const HistoryEntry &e, const HistoryEntry &reference) {
     switch (historyDifference(e, reference)) {
     case HistoryDifference::Formula:
         return tr("組成が基準と異なる");
+    case HistoryDifference::ChargeMultiplicity:
+        return tr("電荷・多重度が基準と異なる");
     case HistoryDifference::Method:
         return tr("手法が基準と異なる");
     case HistoryDifference::Basis:
         return tr("基底が基準と異なる");
+    case HistoryDifference::Conditions:
+        return tr("計算条件が基準と異なる");
     case HistoryDifference::EnergyKind:
         return tr("エネルギーの種類が基準と異なる");
     case HistoryDifference::None:

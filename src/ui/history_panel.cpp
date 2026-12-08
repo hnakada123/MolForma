@@ -1661,7 +1661,8 @@ void HistoryPanel::showEnergy(const HistoryEntry &e, bool owned) {
     if (!comparing) {
         energyCaption->setText(tr("計算のE（%1）").arg(energySource(e)));
         energyValue->setText(e.energy ? hartree(*e.energy, 10) : QString("—"));
-        energySuffix->setText(e.energy ? "Eh · " + historyEnergyMethod(e.energyMethod) : QString());
+        energySuffix->setText(e.energy ? "Eh · " + historyEnergyMethod(e.energyMethod, e.energySource)
+                                       : QString());
         energyNote->setText(e.energy ? RunRecord(e.manifest).summary().energy
                                            ? tr("最後のtaskの値です。収束の保証ではありません。")
                                            : tr("ログ末尾128 KiB内の最後の値です。収束の保証ではありません。")
@@ -1699,14 +1700,30 @@ void HistoryPanel::showEnergy(const HistoryEntry &e, bool owned) {
             case HistoryDifference::Formula:
                 pair(e.formula, base->formula);
                 break;
+            case HistoryDifference::ChargeMultiplicity: {
+                const auto text = [](const HistoryEntry &x) {
+                    return tr("電荷 %1・多重度 %2")
+                        .arg(x.charge ? QString::number(*x.charge) : "?",
+                             x.multiplicity ? QString::number(*x.multiplicity) : "?");
+                };
+                pair(text(e), text(*base));
+                break;
+            }
             case HistoryDifference::Method:
                 pair(e.method, base->method);
                 break;
             case HistoryDifference::Basis:
                 pair(e.basis, base->basis);
                 break;
+            case HistoryDifference::Conditions:
+                if (e.signature && base->signature)
+                    if (const auto diff = historyConditionDifference(*e.signature, *base->signature);
+                        !diff.first.isEmpty() || !diff.second.isEmpty())
+                        pair(diff.first, diff.second);
+                break;
             case HistoryDifference::EnergyKind:
-                pair(historyEnergyMethod(e.energyMethod), historyEnergyMethod(base->energyMethod));
+                pair(historyEnergyMethod(e.energyMethod, e.energySource),
+                     historyEnergyMethod(base->energyMethod, base->energySource));
                 break;
             case HistoryDifference::None:
                 break;
@@ -1748,8 +1765,10 @@ void HistoryPanel::showFacts(const HistoryEntry &e, bool owned) {
         add(key, name, label);
     };
     const auto energy = [](const HistoryEntry &x) {
-        return x.energy ? tr("%1 Eh（%2）").arg(hartree(*x.energy, 10), historyEnergyMethod(x.energyMethod))
-                        : QString("—");
+        return x.energy
+                   ? tr("%1 Eh（%2）")
+                         .arg(hartree(*x.energy, 10), historyEnergyMethod(x.energyMethod, x.energySource))
+                   : QString("—");
     };
     if (comparing) {
         const auto *base = entry(reference);

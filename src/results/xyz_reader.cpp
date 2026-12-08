@@ -24,6 +24,8 @@ void xyz(ResultData &r, const QStringList &lines) {
         }
         addFrame(r, d, title);
     }
+    if (!r.frames.isEmpty())
+        ensureFrameBonds(r.frames.last());
 }
 
 } // namespace mf::result_detail

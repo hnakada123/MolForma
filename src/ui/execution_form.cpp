@@ -287,18 +287,18 @@ QWidget *ExecutionForm::integer(const QString &label, const QString &key, const 
     connect(spin, &QSpinBox::valueChanged, this, [this, key](int value) { emit changed(key, value); });
     return cell;
 }
-void ExecutionForm::setSettings(const QJsonObject &s) {
+void ExecutionForm::setSettings(const QJsonObject &s, const ExecutionEnvironment &env) {
     {
         // The destinations of Preferences, and one the settings name that is not among them.
         const QSignalBlocker blocker(remote);
         remote->clear();
         remote->addItem(tr("このPC"), QString());
-        for (const auto &host : remoteHosts()) {
+        for (const auto &host : env.remotes) {
             remote->addItem(host.name, host.name);
             remote->setItemData(remote->count() - 1, remoteHostSummary(host), Qt::ToolTipRole);
         }
     }
-    const auto destination = findRemoteHost(s["remote"].toString());
+    const auto destination = env.remote(s["remote"].toString());
     for (auto it = fields.begin(); it != fields.end(); ++it) {
         const QSignalBlocker blocker(it.value());
         if (it.value() == remote) {

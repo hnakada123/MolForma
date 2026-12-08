@@ -86,84 +86,105 @@ by responsibility, with paired headers and implementations in the same directory
   "2 計算条件" sections (`NwchemSection`, `nwchemSectionUse`; panels verbalize results, never compare
   translated text). It also owns site-cut point charges (`cutOutNwchemSite`, `replaceWithNwchemSite`)
   and derived tasks/names (`deriveNwchemCalculation`: "_ts", "_irc", within `MaximumNwchemNameLength`).
+  `nwchem_config.*` owns typed `NwchemConfig` (revision-memoized on `Document`, migrating legacy
+  `"spherical"` while preserving unknown keys) and `CalculationSignature`.
+  `nwchem_syntax.*` owns the unified NWChem lexer and block AST used by input import, basis/task/stage
+  scanning and additional-input checks.
   `nwchem_catalog.*` shares basis/functionals and pasted-basis parsing; `nwchem_paths.*` handles
-  constraints, scans, fragments and NEB endpoints; `nwchem_validation.*` checks settings and chemistry.
-  `nwchem_plan.*` is the sole task source: ordered phases/commands and restart skips (the first
-  `finished` generated steps). Restart validation compares plan commands with finished tasks;
-  never generate input to discover tasks or extract tasks from generated text. `nwchem_input.cpp`
-  and `nwchem_output.*` emit the next generated step through `NwchemTaskCursor`/
-  `NwchemInputBuilder::task`, omitting skipped steps. Additional-input `task` lines remain user text:
-  counted, never skipped or emitted by the generator. `nwchemInputStages`/`nwchemInputDriverSteps`
-  in `nwchem_plan.*` read saved input for progress; results readers read output only.
-  `input_builder.h` records source lines during generation; never infer them by diffing/parsing input.
-  `nwchem_advanced.*` owns typed overrides/applicability; `nwchem_geometry.*` generates geometry and
-  fixed-atom constraints; `nwchem_output.*` checks visualization settings and generates CUBE/MOLDEN tasks.
+  constraints, scans, fragments and NEB endpoints; `nwchem_validation.*` resolves settings via
+  `resolveCalculation()` and runs modular chemistry/setting checks.
+  `nwchem_deck.*` owns the `NwchemDeck` IR (`buildNwchemDeck`, `projectTaskPlan`, `renderNwchemDeck`)
+  unifying all calculation phases into pure projections: `nwchem_plan.*` projects ordered tasks and
+  restart skips (the first `finished` generated steps) and `nwchem_input.cpp` renders text and source
+  lines from the same deck. Restart validation compares plan commands with finished tasks; never
+  generate input to discover tasks or extract tasks from generated text. Additional-input `task` lines
+  remain user text: counted, never skipped or emitted by the generator. `nwchemInputStages`/
+  `nwchemInputDriverSteps` in `nwchem_plan.*` read saved input via `nwchem_syntax.*` for progress;
+  results readers read output only.
+  `nwchem_advanced.*` owns typed overrides/applicability (`nwchemAdvancedDeckLines`,
+  `nwchemAdvancedFileBlocks`); `nwchem_geometry.*` generates geometry and fixed-atom constraints;
+  `nwchem_output.*` checks visualization settings and builds CUBE/MOLDEN deck tasks (`nwchemOutputDeck`).
   `execution_environment.*` reads/saves machine-wide Preferences (new-document execution defaults,
   remote destinations, script preparation lines/header templates) and loads their `ExecutionEnvironment`
   snapshot through `executionEnvironment()`.
   `nwchem_execution.h` aggregates execution headers for outside callers; internal files include only
-  what they use. Responsibilities: `execution_settings.*` owns document launch defaults/ranges/accessors,
-  paths (`absolutePath`, `networkPath`, `untrustedNetworkPath`) and `validateExecution` (find each
-  `ExecutionCheck` by `key`, never label); `execution_plan.*` owns `ExecutionPlan`, `executionPlan`,
-  `executionPreviewPlan`, displayed `executionCommand` and immutable `saveExecutionBundle`;
+  what they use. Responsibilities: `execution_settings.*` owns typed `ExecutionConfig`, document launch
+  defaults/ranges/accessors, paths (`absolutePath`, `networkPath`, `untrustedNetworkPath`) and
+  `validateExecution` (find each `ExecutionCheck` by `key`, never label); `execution_plan.*` owns
+  `ExecutionPlan`, `executionPlan`, `executionPreviewPlan`, displayed `executionCommand` and immutable
+  `saveExecutionBundle`;
   `job_script.*` owns remote `job.sh` (`executionJobScript`), scheduler templates/placeholders
   (`defaultJobHeader`, `jobHeaderErrors`, `renderJobHeader`), displayed `jobSubmitCommand` and
-  `remoteJobPreview`; `run_process.*` owns process identity/liveness (`executionProcessIdentity`,
-  `executionProcessGone`, `executionRunGone`, `runSupervised`) and `requestRunStop`.
-  `nwchem_run.*` owns cancellable `NwchemRun`, as child or persistent supervisor (`run_supervisor.*`:
-  `runJobMain`, `--run-job <job>`, `runSupervisorProgram`), followed/stopped through `run.json` and
-  `stop.request`. `execution_detail.h` declares shared shell quoting, control-character, job-root and
+  `remoteJobPreview`; `run_process.*` owns cross-platform process identity/liveness
+  (`executionProcessIdentity`, `executionProcessGone`, `executionRunGone`, `runSupervised`),
+  `supervisorLockActive` and `requestRunStop`.
+  `nwchem_run.*` owns cancellable `NwchemRun` split across `DirectBackend` and `SupervisedBackend`
+  (`run_supervisor.*`: `runJobMain`, `--run-job <job>`, `runSupervisorProgram`, unified
+  `JobFile::supervisorLock`), followed/stopped through `run.json` and `stop.request`.
+  `execution_detail.h` declares shared shell quoting, control-character, job-root, lock and
   stop-request helpers; define each once.
   `remote_execution.h` aggregates remote headers: `remote_host.*` owns `RemoteHost` validation/text;
-  `remote_shell.*` internal ssh/scp scripts/replies; `remote_supervisor.*` copy/submit/follow/fetch
-  (`remoteJobMain`, `resumeRemoteRun`); `remote_run.*` record interpretation (`remoteRun`,
-  `remoteRunText`); `remote_probe.*` connection checking (`RemoteProbe`, "接続を確認").
+  `remote_shell.*` internal ssh/scp scripts/replies (`localePreamble`, bounded replies);
+  `remote_scheduler.*` owns `SchedulerAdapter` (Slurm, PBS, shell) commands and status/cancel parsers;
+  `remote_supervisor.*` runs an event-driven (`QEventLoop`/`QTimer`/async `QProcess`) supervisor with
+  bounded log streaming (`remote.log_skipped_bytes`) and full retrieval (`remoteJobMain`,
+  `resumeRemoteRun`); `remote_run.*` record interpretation (`remoteRun`, `remoteRunText`);
+  `remote_probe.*` connection checking (`RemoteProbe`, "接続を確認").
   `validateExecution`, `executionPlan`, `executionPreviewPlan`, `executionJobScript`,
   `saveExecutionBundle`, `untrustedNetworkPath` and `remoteJobPreview` take `ExecutionEnvironment`;
   neither they nor callees read preferences. Single calls default to the loader. `NwchemRun::start`,
   queue registration/execution, `RunSession::saveBundle` and the remote supervisor each load one
   snapshot at run/save entry and pass it down (`test_services executionUsesTheEnvironmentItIsGiven`).
-  `nwchem_queue.*` executes bundles sequentially and persists waiting entries; `QueueChain` takes a
-  completed predecessor's structure through `chainedDocument`, then saves its bundle.
-  `run_session.*` owns the session's run, queue, last bundle, conformer batch and continuation state
+  `nwchem_queue.*` executes bundles sequentially and persists waiting entries; `QueueChain` loads a
+  completed predecessor's log asynchronously via `ResultLoader` and extracts its structure through
+  `chainedDocumentFromResult` before saving its bundle.
+  `run_session.*` owns the session's run, queue, current/last bundle (`startRun`, `currentBundle`),
+  conformer batch (pre-validating all geometries before saving) and continuation state
   (supervisor, persisted queue/lock, Preferences `execution/running`: this layer's only preference
   outside `execution_environment.*`). It has no widgets or authorization rules: the window and
   headless MCP each hold a session and gate requests before calling it.
   NEB (`task` "neb") stores its endpoint in `neb_end` by external atom ID, maintained by
   `Document::removeAtoms`/`renameExternalIds` and the project adapter. `nwchem_restart.*` prepares database continuations (`restart`:
   input uses `restart`, omits geometry, skips finished tasks) and copies files to the new job.
-  `run_record.*` alone owns job filenames (`JobFile`) and `run.json` reading/writing (`readRunRecord`,
-  `writeRunRecord`), completion (`recordRunEnd`), saved plans (`runRecordPlan`) and typed `RunRecord`
-  (state, times, exit code, summary, diagnostics, remote part). UI/MCP use it exclusively;
+  `run_record.*` alone owns job filenames (`JobFile`) and `run.json` version-2 reading/writing
+  (auto-migrating v1; `readRunRecord`, `writeRunRecord`), completion (`recordRunEnd`), saved plans
+  (`runRecordPlan`) and typed `RunRecord` (state, times, exit code, charge/multiplicity,
+  `CalculationSignature`, summary, diagnostics, remote part). UI/MCP use it exclusively;
   never name job files or parse `run.json` elsewhere.
   `history.*` scans bundles/validates snapshots; `history_list.cpp` supplies filtered/sorted
-  `historyList` with reference ΔE, state labels (`historyStateName`) and energy-comparison exclusions
-  (`historyDifference`); the history tab only presents it. `history_import.cpp` registers external runs.
+  `historyList` with reference ΔE, state labels (`historyStateName`) and physics-complete
+  `CalculationSignature` energy-comparison exclusions (`historyDifference`, language-neutral
+  `energy_source`); the history tab only presents it. `history_import.cpp` registers external runs.
   `result_files.*` interprets manifests for generic readers, including visualization outputs and
-  excluding intermediate NEB paths. `conformer_set.*` owns version-1 persistence, job associations,
-  cancellable loading and population/spectrum-member preparation; its UI supplies settings/actions only.
-- `src/results/`: `results.*` holds result data and routes readers; `nwchem_log.*`,
-  `xyz_reader.cpp`, `cube_reader.cpp` and `molden_reader.cpp` parse their formats. `nwchem_log.h`
-  declares the log reader (`NwchemLog`, whose state is in the .cpp, and `NwchemEnergySummary`); the
-  wording of NWChem's output is known in `nwchem_log.cpp` alone: other layers ask it what a line says
-  (`nwchemLineReports` for the failures the run diagnostics tell apart, `nwchemOutputStart`, the closing
-  line and its wall time) and do not match log text themselves. `result_parsing.*`
-  shares lexical readers and bounds, `result_surface.cpp` generates bounded isosurfaces,
-  `result_cache.*` keeps parsed data and orbital grids, and `result_codec.*` owns the versioned binary
-  worker/cache payload. `result_worker.cpp` owns the worker entry points. `result_files.*` only
-  discovers physical files, groups animations and checks source stamps; job schemas stay in nwchem.
+  excluding intermediate NEB paths. `conformer_set.*` owns version-2 persistence (auto-migrating v1)
+  with typed `ConformerEntry` and `std::optional<RunState>`, job associations, cancellable loading and
+  population/spectrum-member preparation; its UI supplies settings/actions only.
+- `src/results/`: `result_types.h` defines the typed `ResultData` sub-structs (final energy, BSSE,
+  optimization thresholds, thermochemistry, solvation, frame-indexed dipole/polarizability,
+  populations, NMR shielding/spin-spin, EPR, ECD/ORD, Raman, scan/NEB/IRC paths); `results.*` holds
+  result data and routes readers; `nwchem_log.*`, `xyz_reader.cpp`, `cube_reader.cpp` and
+  `molden_reader.cpp` parse their formats. `nwchem_log.h` declares the log reader (`NwchemLog`,
+  composed of isolated line-consuming block parsers with lazy frame bond inference, and
+  `NwchemEnergySummary`); the wording of NWChem's output is known in `nwchem_log.cpp` alone: other
+  layers ask it what a line says (`nwchemLineReports` for the failures the run diagnostics tell apart,
+  `nwchemOutputStart`, the closing line and its wall time) and do not match log text themselves.
+  `spectrum.*` computes exception-free broadened IR/UV/ECD spectra. `result_parsing.*` shares lexical
+  readers and bounds, `result_surface.cpp` generates bounded isosurfaces, `result_cache.*` keeps parsed
+  data and orbital grids, and `result_codec.*` owns the versioned compact binary worker/cache payload
+  (`MolFormaResult9` / `MolFormaResultCache2`). `result_worker.cpp` owns the worker entry points.
+  `result_files.*` only discovers physical files, groups animations and checks source stamps; job
+  schemas stay in nwchem.
   `NwchemLog` shares one optimization state (task, steps, thresholds and convergence) between live
   progress and loaded results. `result_presentation.*` owns frame/mode selection, playback and the
   reference/visible geometry used by the result viewer and its exports. `molden_orbitals.*` evaluates
   normalized Gaussian MOs with Cartesian/spherical s–g bases. `result_loader.*` owns cancellable
   reader processes and source freshness checks shared by GUI and headless MCP. `result_properties.*` gives the
-  facts of `ResultData::properties` that more than one file reads as typed values (the calculation's
-  energy, whether the optimization converged, the dipole); read them there, not by their keys, which
-  `results.h` lists. `result_path.*` gives the
+  facts of `ResultData` that more than one file reads as typed values (the calculation's
+  energy, whether the optimization converged, the dipole). `result_path.*` gives the
   reaction path of a result as a typed `ResultPath` (a scan, an NEB or an IRC: its points in the order of
   the path with frame, energy and place, and the reference energy) and its highest point with the ends
-  counted or not; the result viewer's path table and `chainedDocument` take the points of a path from
-  it, not from `ResultData::properties` or from table cells.
+  counted or not; the result viewer's path table and `chainedDocumentFromResult` take the points of a
+  path from it, not from `ResultData::properties` or from table cells.
 - `src/ui/`: `main_window.*` owns project lifecycle, editor context and the session's `RunSession`
   (supervise/restore/end runs; `main.cpp` asks the window). Dialogs take capabilities and a parent,
   never MainWindow: `preferences_dialog.*` ("環境設定", document execution settings via callback),

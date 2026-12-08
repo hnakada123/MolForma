@@ -6,6 +6,7 @@
 #include "nwchem/execution_environment.h"
 #include "nwchem/remote_host.h"
 #include "nwchem/remote_run.h"
+#include "nwchem/remote_scheduler.h"
 #include "nwchem/remote_shell.h"
 #include "nwchem/run_process.h"
 #include "nwchem/run_record.h"
@@ -13,14 +14,16 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
-#include <QElapsedTimer>
+#include <QEventLoop>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QLockFile>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSysInfo>
-#include <QThread>
+#include <QTimer>
+#include <functional>
+#include <memory>
 #ifdef Q_OS_UNIX
 #include <csignal>
 #endif
@@ -35,10 +38,6 @@ const QStringList localFiles{JobFile::record,         JobFile::project, JobFile:
 // What the copy that comes back does not replace: the record and inputs of this computer.
 const QStringList keptFiles{JobFile::record,         JobFile::project, JobFile::memo,  JobFile::stopRequest,
                             JobFile::supervisorLock, JobFile::input,   JobFile::script};
-const QRegularExpression &jobId() {
-    static const QRegularExpression pattern("^[A-Za-z0-9._\\[\\]-]{1,128}$");
-    return pattern;
-}
 #ifdef Q_OS_UNIX
 volatile std::sig_atomic_t remoteSignalled = 0;
 void remoteSignal(int) {
@@ -48,25 +47,45 @@ void remoteSignal(int) {
 constexpr int remoteSignalled = 0;
 #endif
 
-// What a look at a running job found.
-struct Look {
-    bool reached = false, ended = false, missing = false;
-    std::optional<int> exit;
-    QString state, scheduler, accounting;
-    QByteArray log;  // The output there from `from` on.
-    qint64 from = 0; // Past the offset asked for when the output grew by more than one look takes.
-};
 // At most this much of the output comes with one look; the rest comes back with the job folder.
 constexpr qint64 logChunk = 4 * 1024 * 1024;
 
-// The supervisor of one remote run (see remoteJobMain).
+bool replaceRetrievedEntry(const QFileInfo &source, const QString &destination) {
+    const QFileInfo existing(destination);
+    if (existing.isDir() && !existing.isSymLink()) {
+        if (!QDir(destination).removeRecursively())
+            return false;
+    } else if (existing.exists() || existing.isSymLink())
+        QFile::remove(destination);
+    if (QDir().rename(source.absoluteFilePath(), destination))
+        return true;
+    // Fallback for regular files that cannot be unlinked/renamed (e.g. open on Windows or cross-volume).
+    if (!source.isFile() || source.isSymLink())
+        return false;
+    QFile in(source.absoluteFilePath()), out(destination);
+    if (!in.open(QIODevice::ReadOnly) || !out.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        return false;
+    char buffer[65536];
+    for (;;) {
+        const qint64 n = in.read(buffer, sizeof buffer);
+        if (n < 0)
+            return false;
+        if (n == 0)
+            break;
+        if (out.write(buffer, n) != n)
+            return false;
+    }
+    return in.error() == QFile::NoError && out.flush() && out.error() == QFile::NoError;
+}
+
+// Event-driven state machine supervising one remote run (no blocking msleep loops).
 class RemoteSupervisor {
   public:
-    // registered: the destination of that name in the user's Preferences as the supervisor starts.
     RemoteSupervisor(QString job, QJsonObject record, const ExecutionEnvironment &environment)
         : directory(std::move(job)), manifest(std::move(record)) {
         connection.host = RemoteHost::fromJson(remote()["host"].toObject());
         registered = environment.remote(connection.host.name);
+        adapter = schedulerAdapter(connection.host.scheduler);
     }
     int exec();
 
@@ -75,9 +94,21 @@ class RemoteSupervisor {
     QJsonObject manifest;
     Connection connection;
     std::optional<RemoteHost> registered;
+    std::unique_ptr<SchedulerAdapter> adapter;
     RunState status = RunState::Starting;
     bool cancelSent = false, timedOut = false;
-    int unwritable = 0, cancelFailures = 0;
+    int unwritable = 0, cancelFailures = 0, unconfirmed = 0;
+
+    // Event loop and async command state.
+    QEventLoop loop;
+    QTimer watchTimer, waitTimer, cmdTimeout;
+    std::unique_ptr<QProcess> activeProcess;
+    Reply activeReply;
+    bool cmdRunning = false, cmdCancellable = false, cmdCompleted = false;
+    bool waitWatchesStop = true;
+    std::function<void(Reply)> cmdCallback;
+    std::function<void()> waitCallback;
+
     QJsonObject remote() const {
         return manifest["remote"].toObject();
     }
@@ -100,7 +131,6 @@ class RemoteSupervisor {
         return started.isValid() ? std::max<qint64>(0, started.secsTo(QDateTime::currentDateTimeUtc())) : 0;
     }
     void save();
-    // A look that did not reach the destination: why, kept in the record until a look does.
     void unreachable(const char *message, const QString &detail) {
         set("message", QString::fromUtf8(message));
         set("detail", detail);
@@ -113,27 +143,34 @@ class RemoteSupervisor {
         set("detail", {});
         set("failing_since", {});
     }
-    // Waits for the seconds, watching for a stop request. False when a signal ends the supervisor.
-    bool wait(int seconds, bool watchStop = true) const {
-        QElapsedTimer clock;
-        clock.start();
-        while (clock.elapsed() < seconds * 1000LL) {
-            if (remoteSignalled)
-                return false;
-            if (watchStop && stopAsked())
-                return true;
-            QThread::msleep(200);
-        }
-        return !remoteSignalled;
-    }
-    int end(RunState state, const char *message = nullptr, const QString &detail = {},
-            std::optional<int> exitCode = std::nullopt);
-    bool upload();
-    bool submit();
-    Look look();
-    bool cancel();
-    bool retrieve();
+    void finishLoop(int exitCode);
+    void end(RunState state, const char *message = nullptr, const QString &detail = {},
+             std::optional<int> exitCode = std::nullopt);
+
+    // Async primitives (QProcess + QTimer; zero QThread::msleep).
+    void startProcess(const QString &program, const QStringList &arguments, const QByteArray &input,
+                      qint64 timeoutMs, bool cancellable, std::function<void(Reply)> onDone);
+    void runSsh(const QString &script, qint64 timeoutMs, bool cancellable, std::function<void(Reply)> onDone);
+    void runScp(const QStringList &sources, const QString &target, bool cancellable,
+                std::function<void(Reply)> onDone);
+    void completeCommand();
+    void abortActiveProcess(bool cancelled, const QString &reason);
+    void waitThen(int seconds, bool watchStop, std::function<void()> next);
+    void onWatchTick();
+
+    // State-machine steps.
+    void startUpload();
+    void startMkdir(int attempt);
+    void startUploadCopy(int attempt);
+    void startSubmit(int attempt);
+    void startPollTick();
+    void startCancel();
+    void startLook();
+    void enterRetrieve(std::optional<int> exitCode, const QString &accounting, bool missing);
+    void startRetrieve();
+    void finishAfterRetrieve();
 };
+
 void RemoteSupervisor::save() {
     manifest["status"] = runStateKey(status);
     manifest["elapsed_seconds"] = elapsed();
@@ -144,8 +181,27 @@ void RemoteSupervisor::save() {
         ++unwritable;
     }
 }
-int RemoteSupervisor::end(RunState state, const char *message, const QString &detail,
-                          std::optional<int> exitCode) {
+
+void RemoteSupervisor::finishLoop(int exitCode) {
+    watchTimer.stop();
+    waitTimer.stop();
+    cmdTimeout.stop();
+    waitCallback = {};
+    cmdCallback = {};
+    if (activeProcess) {
+        activeProcess->disconnect();
+        if (activeProcess->state() != QProcess::NotRunning) {
+            activeProcess->kill();
+            activeProcess->waitForFinished(3000);
+        }
+        activeProcess.reset();
+    }
+    cmdRunning = false;
+    loop.exit(exitCode);
+}
+
+void RemoteSupervisor::end(RunState state, const char *message, const QString &detail,
+                           std::optional<int> exitCode) {
     status = state;
     set("detail", detail.isEmpty() ? QJsonValue() : QJsonValue(detail));
     set("message", {});
@@ -157,7 +213,6 @@ int RemoteSupervisor::end(RunState state, const char *message, const QString &de
                 writeFile(path(name), {});
             } catch (const std::exception &) {
             }
-    // A job that never ran failed to start; the rest is for the log to tell.
     const bool started = remote().contains("job");
     recordRunEnd(manifest, directory,
                  {.state = state,
@@ -165,17 +220,162 @@ int RemoteSupervisor::end(RunState state, const char *message, const QString &de
                   .normalExit = exitCode.has_value(),
                   .finished = QDateTime::currentDateTimeUtc(),
                   .elapsedSeconds = elapsed(),
-                  // Kept in Japanese whatever the language: the run panel and the history show it through
-                  // translated().
                   .error = message ? QString::fromUtf8(message) : QString(),
                   .launchError = !started && message ? translated(QString::fromUtf8(message)) : QString(),
-                  // A run that did not start there points at its destination, not at the programs of this PC.
                   .launchSetting = "remote"});
     save();
     QFile::remove(path(JobFile::stopRequest));
-    return 0;
+    finishLoop(0);
 }
-bool RemoteSupervisor::upload() {
+
+void RemoteSupervisor::startProcess(const QString &program, const QStringList &arguments,
+                                    const QByteArray &input, qint64 timeoutMs, bool cancellable,
+                                    std::function<void(Reply)> onDone) {
+    waitTimer.stop();
+    waitCallback = {};
+    cmdTimeout.stop();
+    activeReply = Reply{};
+    cmdRunning = true;
+    cmdCancellable = cancellable;
+    cmdCompleted = false;
+    cmdCallback = std::move(onDone);
+
+    activeProcess = std::make_unique<QProcess>();
+    auto *p = activeProcess.get();
+    p->setProgram(program);
+    p->setArguments(arguments);
+
+    QObject::connect(p, &QProcess::readyReadStandardOutput, &loop, [this, p] {
+        if (cmdCompleted)
+            return;
+        activeReply.out += p->readAllStandardOutput();
+        if (activeReply.out.size() > maxRemoteReplyBytes) {
+            activeReply.out.truncate(maxRemoteReplyBytes);
+            abortActiveProcess(
+                false, QString("output exceeded %1 MiB limit").arg(maxRemoteReplyBytes / (1024 * 1024)));
+        }
+    });
+    QObject::connect(p, &QProcess::readyReadStandardError, &loop, [this, p] {
+        if (cmdCompleted)
+            return;
+        activeReply.err += p->readAllStandardError();
+        if (activeReply.err.size() > maxRemoteReplyBytes)
+            activeReply.err = activeReply.err.right(maxRemoteReplyBytes);
+    });
+    QObject::connect(p, &QProcess::errorOccurred, &loop, [this, p](QProcess::ProcessError err) {
+        if (cmdCompleted || err != QProcess::FailedToStart)
+            return;
+        activeReply.failure = p->errorString();
+        completeCommand();
+    });
+    QObject::connect(p, &QProcess::finished, &loop, [this, p](int code, QProcess::ExitStatus exitStatus) {
+        if (cmdCompleted)
+            return;
+        activeReply.out += p->readAllStandardOutput();
+        activeReply.err += p->readAllStandardError();
+        if (activeReply.out.size() > maxRemoteReplyBytes) {
+            activeReply.out.truncate(maxRemoteReplyBytes);
+            activeReply.failure =
+                QString("output exceeded %1 MiB limit").arg(maxRemoteReplyBytes / (1024 * 1024));
+        } else {
+            activeReply.code = exitStatus == QProcess::NormalExit ? code : -1;
+            if (exitStatus != QProcess::NormalExit && activeReply.failure.isEmpty())
+                activeReply.failure = p->errorString();
+        }
+        completeCommand();
+    });
+
+    if (input.isEmpty()) {
+        p->setStandardInputFile(QProcess::nullDevice());
+    } else {
+        QObject::connect(p, &QProcess::started, &loop, [p, input] {
+            p->write(input);
+            p->closeWriteChannel();
+        });
+    }
+
+    if (timeoutMs > 0)
+        cmdTimeout.start(int(std::min<qint64>(timeoutMs, INT_MAX)));
+    p->start();
+}
+
+void RemoteSupervisor::runSsh(const QString &script, qint64 timeoutMs, bool cancellable,
+                              std::function<void(Reply)> onDone) {
+    startProcess(connection.ssh, sshArguments(connection.host), (localePreamble() + script).toUtf8(),
+                 timeoutMs, cancellable, std::move(onDone));
+}
+
+void RemoteSupervisor::runScp(const QStringList &sources, const QString &target, bool cancellable,
+                              std::function<void(Reply)> onDone) {
+    startProcess(connection.scp, scpArguments(connection.host, sources, target), {}, 0, cancellable,
+                 std::move(onDone));
+}
+
+void RemoteSupervisor::completeCommand() {
+    if (cmdCompleted)
+        return;
+    cmdCompleted = true;
+    cmdRunning = false;
+    cmdTimeout.stop();
+    Reply reply = std::move(activeReply);
+    auto cb = std::move(cmdCallback);
+    if (activeProcess) {
+        activeProcess->disconnect();
+        activeProcess.release()->deleteLater();
+    }
+    if (cb)
+        QTimer::singleShot(
+            0, &loop, [cb = std::move(cb), reply = std::move(reply)]() mutable { cb(std::move(reply)); });
+}
+
+void RemoteSupervisor::abortActiveProcess(bool cancelled, const QString &reason) {
+    if (!cmdRunning || cmdCompleted)
+        return;
+    activeReply.cancelled = cancelled;
+    activeReply.failure = reason;
+    if (activeProcess) {
+        activeProcess->disconnect();
+        if (activeProcess->state() != QProcess::NotRunning) {
+            activeProcess->kill();
+            activeProcess->waitForFinished(3000);
+        }
+    }
+    completeCommand();
+}
+
+void RemoteSupervisor::waitThen(int seconds, bool watchStop, std::function<void()> next) {
+    if (remoteSignalled) {
+        finishLoop(0);
+        return;
+    }
+    if (watchStop && stopAsked()) {
+        QTimer::singleShot(0, &loop, std::move(next));
+        return;
+    }
+    waitWatchesStop = watchStop;
+    waitCallback = std::move(next);
+    waitTimer.start(std::max(0, seconds) * 1000);
+}
+
+void RemoteSupervisor::onWatchTick() {
+    if (remoteSignalled) {
+        finishLoop(0); // Leave remote job running for the next supervisor (resumeRemoteRun).
+        return;
+    }
+    if (!stopAsked())
+        return;
+    if (waitTimer.isActive() && waitWatchesStop) {
+        waitTimer.stop();
+        auto next = std::move(waitCallback);
+        if (next)
+            QTimer::singleShot(0, &loop, std::move(next));
+        return;
+    }
+    if (cmdRunning && cmdCancellable)
+        abortActiveProcess(true, QString("cancelled"));
+}
+
+void RemoteSupervisor::startUpload() {
     status = RunState::Starting;
     set("phase", "upload");
     save();
@@ -185,436 +385,449 @@ bool RemoteSupervisor::upload() {
     const auto job = QFileInfo(directory).fileName();
     if (!QRegularExpression("^[A-Za-z0-9._-]+$").match(job).hasMatch()) {
         end(RunState::Failed, QT_TR_NOOP("ジョブフォルダーの名前に、実行先へ送れない文字があります。"), job);
-        return false;
+        return;
     }
-    // The folder there, as an absolute path for scp.
-    QString target;
-    for (int attempt = 0; target.isEmpty(); ++attempt) {
-        if (stopAsked()) {
+    startMkdir(0);
+}
+
+void RemoteSupervisor::startMkdir(int attempt) {
+    if (stopAsked()) {
+        end(RunState::Cancelled);
+        return;
+    }
+    const auto job = QFileInfo(directory).fileName();
+    const auto nonce = newNonce();
+    const QString script = "root=" + remoteRoot(connection.host.directory) + "\n" +
+                           "mkdir -p -- \"$root\" && cd -- \"$root\" && mkdir -p -- " + quote(job) +
+                           " && cd -- " + quote(job) + " || exit 1\n" + scriptStart(nonce) + "pwd -P\n" +
+                           scriptEnd(nonce);
+    runSsh(script, 180000, /*cancellable=*/true, [this, attempt, nonce](Reply reply) {
+        if (reply.cancelled) {
             end(RunState::Cancelled);
-            return false;
+            return;
         }
-        const auto nonce = newNonce();
-        const auto reply = connection.run("root=" + remoteRoot(connection.host.directory) + "\n" +
-                                          "mkdir -p -- \"$root\" && cd -- \"$root\" && mkdir -p -- " +
-                                          quote(job) + " && cd -- " + quote(job) + " || exit 1\n" +
-                                          scriptStart(nonce) + "pwd -P\n" + scriptEnd(nonce));
-        const auto text = answer(reply.out, nonce);
-        if (text) {
-            target = QString::fromUtf8(*text).trimmed();
+        if (const auto text = answer(reply.out, nonce)) {
+            const auto target = QString::fromUtf8(*text).trimmed();
             if (!remotePath().match(target).hasMatch()) {
                 end(RunState::Failed, QT_TR_NOOP("実行先の作業フォルダーのパスに、使えない文字があります。"),
                     target);
-                return false;
+                return;
             }
-            break;
+            set("directory", target);
+            reached();
+            save();
+            startUploadCopy(0);
+            return;
         }
         if (reply.code != 255 || attempt >= 2) {
             end(RunState::Failed, QT_TR_NOOP("実行先にジョブフォルダーを作れません。"), reply.detail());
-            return false;
+            return;
         }
         unreachable(QT_TR_NOOP("実行先へ接続できません。"), reply.detail());
-        if (!wait(10))
-            return false;
+        waitThen(10, true, [this, next = attempt + 1] { startMkdir(next); });
+    });
+}
+
+void RemoteSupervisor::startUploadCopy(int attempt) {
+    if (stopAsked()) {
+        end(RunState::Cancelled);
+        return;
     }
-    set("directory", target);
-    reached();
-    save();
     QStringList sources;
     for (const auto &info :
          QDir(directory).entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden))
         if (!info.isSymLink() && !localFiles.contains(info.fileName()))
             sources << info.absoluteFilePath();
-    for (int attempt = 0;; ++attempt) {
-        const auto reply =
-            connection.copy(sources, connection.remote(target + '/'), [this] { return stopAsked(); });
+    const auto target = remote()["directory"].toString();
+    runScp(sources, connection.remote(target + '/'), /*cancellable=*/true, [this, attempt](Reply reply) {
         if (reply.cancelled) {
             end(RunState::Cancelled);
-            return false;
+            return;
         }
-        if (reply.code == 0 && reply.failure.isEmpty())
-            return true;
+        if (reply.code == 0 && reply.failure.isEmpty()) {
+            set("phase", "submit");
+            save();
+            startSubmit(0);
+            return;
+        }
         if (attempt >= 2) {
             end(RunState::Failed, QT_TR_NOOP("ジョブを実行先へ複写できません。"), reply.detail());
-            return false;
+            return;
         }
         unreachable(QT_TR_NOOP("ジョブを実行先へ複写できません。"), reply.detail());
-        if (!wait(10))
-            return false;
-    }
+        waitThen(10, true, [this, next = attempt + 1] { startUploadCopy(next); });
+    });
 }
-bool RemoteSupervisor::submit() {
-    set("phase", "submit");
-    save();
-    const auto scheduler = connection.host.scheduler;
-    QString command;
-    if (scheduler == "slurm")
-        command = "id=$(sbatch --parsable job.sh) || exit 3\n";
-    else if (scheduler == "pbs")
-        command = "id=$(qsub job.sh) || exit 3\n";
-    else
-        // In a session of its own (setsid), so that a stop reaches the launcher and NWChem as well.
-        command = "if command -v setsid >/dev/null 2>&1; then\n"
-                  "  setsid nohup ./job.sh > job.log 2>&1 < /dev/null &\n"
-                  "else\n"
-                  "  nohup ./job.sh > job.log 2>&1 < /dev/null &\n"
-                  "fi\n"
-                  "id=$!\n";
-    for (int attempt = 0;; ++attempt) {
-        if (stopAsked()) {
-            end(RunState::Cancelled);
-            return false;
-        }
-        const auto nonce = newNonce();
-        const auto reply = connection.run("cd -- " + quote(remote()["directory"].toString()) +
-                                          " || exit 3\nrm -f exit_code\nchmod u+x job.sh\n" + command +
-                                          scriptStart(nonce) + "printf '%s\\n' \"$id\"\n" + scriptEnd(nonce));
+
+void RemoteSupervisor::startSubmit(int attempt) {
+    if (stopAsked()) {
+        end(RunState::Cancelled);
+        return;
+    }
+    const auto nonce = newNonce();
+    const QString script = "cd -- " + quote(remote()["directory"].toString()) +
+                           " || exit 3\nrm -f exit_code\nchmod u+x job.sh\n" + adapter->submitCommand() +
+                           scriptStart(nonce) + "printf '%s\\n' \"$id\"\n" + scriptEnd(nonce);
+    runSsh(script, 180000, /*cancellable=*/false, [this, attempt, nonce](Reply reply) {
         if (const auto text = answer(reply.out, nonce)) {
-            auto id = QString::fromUtf8(*text).trimmed();
-            if (scheduler == "slurm")
-                id = id.section(';', 0, 0); // "<job>;<cluster>"
-            if (!jobId().match(id).hasMatch()) {
+            const auto id = adapter->parseSubmittedId(QString::fromUtf8(*text));
+            if (!adapter->validateJobId(id)) {
                 end(RunState::Failed, QT_TR_NOOP("スケジューラーの返したジョブIDを読めません。"),
                     id.left(200));
-                return false;
+                return;
             }
             set("job", id);
             set("phase", "submitted");
-            set("state", scheduler == "shell" ? "running" : "queued");
+            set("state", adapter->initialState());
             set("submitted_at", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
             reached();
             status = RunState::Running;
             save();
-            return true;
+            startPollTick();
+            return;
         }
-        // ssh itself failed (255): nothing ran there, so the job can be submitted again.
         if (reply.code != 255 || attempt >= 2) {
             end(RunState::Failed, QT_TR_NOOP("ジョブを投入できません。"), reply.detail());
-            return false;
+            return;
         }
         unreachable(QT_TR_NOOP("実行先へ接続できません。"), reply.detail());
-        if (!wait(10))
-            return false;
-    }
+        waitThen(10, true, [this, next = attempt + 1] { startSubmit(next); });
+    });
 }
-Look RemoteSupervisor::look() {
-    Look result;
-    const auto scheduler = connection.host.scheduler;
+
+void RemoteSupervisor::startPollTick() {
+    if (remoteSignalled) {
+        finishLoop(0);
+        return;
+    }
+    if (unwritable > 3) {
+        finishLoop(1); // The job folder is gone.
+        return;
+    }
+    const bool userStop = stopAsked();
+    if (userStop && cancelSent) {
+        end(RunState::Interrupted,
+            QT_TR_NOOP("結果を回収しないまま停止しました。実行先のフォルダーに残っています。"),
+            remote()["directory"].toString());
+        return;
+    }
+    const int timeout = manifest["timeout_seconds"].toInt();
+    const bool shell = adapter->name() == "shell";
+    const bool asked = userStop || (shell && timeout > 0 && elapsed() >= timeout);
+    if (asked && !cancelSent) {
+        timedOut = !userStop;
+        status = RunState::Stopping;
+        save();
+        startCancel();
+        return;
+    }
+    startLook();
+}
+
+void RemoteSupervisor::startCancel() {
     const auto id = remote()["job"].toString();
     const auto nonce = newNonce();
-    const auto quotedId = quote(id);
-    QString query;
-    if (scheduler == "slurm")
-        query = "q=$(squeue -h -j " + quotedId + " -o %T 2>&1); r=$?\n" +
-                "printf 'queue %s %s\\n' \"$r\" \"$(printf '%s' \"$q\" | tr '\\n' ' ')\"\n"
-                "case \"$q\" in ''|*nvalid*) printf 'account %s\\n' \"$(sacct -n -X -P -j " +
-                quotedId + " -o State 2>/dev/null | head -n 1)\";; esac\n";
-    else if (scheduler == "pbs")
-        query = "q=$(qstat -f " + quotedId + " 2>&1); r=$?\n" +
-                "printf 'queue %s %s\\n' \"$r\" \"$(printf '%s' \"$q\" | grep -i -E "
-                "'job_state|exit_status|unknown|finished' | tr '\\n' ' ')\"\n";
-    else
-        query = "if kill -0 " + quotedId + " 2>/dev/null && ps -p " + quotedId +
-                " -o args= 2>/dev/null | grep -q 'job[.]sh'; then printf 'alive\\n'; fi\n";
-    // How much of the output there has come here so far.
-    const auto offset = remote().contains("log_offset")
-                            ? qint64(remote()["log_offset"].toDouble())
-                            : std::max<qint64>(0, QFileInfo(path(JobFile::output)).size());
-    const auto reply = connection.run(
-        scriptStart(nonce) + "if ! cd -- " + quote(remote()["directory"].toString()) +
-        " 2>/dev/null; then printf 'missing\\n%s\\n' " + quote(nonce + "-LOG") + "; " +
-        scriptEnd(nonce).trimmed() + "; exit 0; fi\n" +
-        "if [ -f exit_code ]; then printf 'exit %s\\n' \"$(cat exit_code)\"; fi\n" + query + "from=" +
-        QString::number(offset) + "\nif [ -f output.out ]; then\n  size=$(wc -c < output.out | tr -d ' ')\n" +
-        "  if [ \"$((size - from))\" -gt " + QString::number(logChunk) + " ]; then from=$((size - " +
-        QString::number(logChunk) + ")); fi\nfi\nprintf 'from %s\\n' \"$from\"\n" + "printf '%s\\n' " +
-        quote(nonce + "-LOG") + "\n" + "if [ -f output.out ]; then tail -c +$((from + 1)) output.out; fi\n" +
-        scriptEnd(nonce));
-    const auto text = answer(reply.out, nonce);
-    if (!text) {
-        unreachable(QT_TR_NOOP("実行先の状態を確認できません。"), reply.detail());
-        return result;
-    }
-    const auto split = text->indexOf((nonce + "-LOG\n").toLatin1());
-    if (split < 0) {
-        unreachable(QT_TR_NOOP("実行先の状態を確認できません。"), reply.detail());
-        return result;
-    }
-    result.reached = true;
-    result.log = text->mid(split + nonce.size() + 5);
-    bool alive = false, queued = false, gone = false;
-    for (const auto &raw : QString::fromUtf8(text->left(split)).split('\n', Qt::SkipEmptyParts)) {
-        const auto line = raw.trimmed();
-        const auto word = line.section(' ', 0, 0), rest = line.section(' ', 1).trimmed();
-        if (word == "missing")
-            result.missing = true;
-        else if (word == "from")
-            result.from = std::max<qint64>(0, rest.toLongLong());
-        else if (word == "exit") {
-            bool ok = false;
-            const int code = rest.toInt(&ok);
-            if (ok)
-                result.exit = code;
-        } else if (word == "alive")
-            alive = true;
-        else if (word == "account")
-            result.accounting = rest.section(' ', 0, 0).section('|', 0, 0).toUpper();
-        else if (word == "queue") {
-            const auto code = rest.section(' ', 0, 0).toInt();
-            const auto said = rest.section(' ', 1).trimmed();
-            result.scheduler = said.left(200);
-            if (scheduler == "slurm") {
-                static const QStringList over{"COMPLETED",     "FAILED",      "CANCELLED", "TIMEOUT",
-                                              "NODE_FAIL",     "BOOT_FAIL",   "DEADLINE",  "PREEMPTED",
-                                              "OUT_OF_MEMORY", "SPECIAL_EXIT"};
-                const auto state = said.section(' ', 0, 0).toUpper();
-                if (code == 0 && state.isEmpty())
-                    gone = true;
-                else if (code != 0 && said.contains("nvalid job id", Qt::CaseInsensitive))
-                    gone = true;
-                else if (code == 0) {
-                    gone = over.contains(state);
-                    queued = true;
-                    result.state = state == "PENDING" || state == "CONFIGURING" ? "queued"
-                                   : state == "RUNNING"                         ? "running"
-                                   : state == "COMPLETING"                      ? "ending"
-                                   : state == "SUSPENDED" || state == "STOPPED" ? "held"
-                                   : gone                                       ? "ended"
-                                                                                : "unknown";
-                }
-            } else {
-                static const QRegularExpression stateLine("job_state\\s*=\\s*([A-Za-z])");
-                const auto match = stateLine.match(said);
-                if (code == 0 && match.hasMatch()) {
-                    const auto state = match.captured(1).toUpper();
-                    gone = state == "F" || state == "C" || state == "X";
-                    queued = true;
-                    result.state = state == "Q" || state == "W" || state == "T"   ? "queued"
-                                   : state == "R" || state == "B"                 ? "running"
-                                   : state == "E"                                 ? "ending"
-                                   : state == "H" || state == "S" || state == "U" ? "held"
-                                   : gone                                         ? "ended"
-                                                                                  : "unknown";
-                } else if (code != 0 && (said.contains("unknown job", Qt::CaseInsensitive) ||
-                                         said.contains("finished", Qt::CaseInsensitive)))
-                    gone = true;
+    const QString script = scriptStart(nonce) + adapter->cancelCommand(id) + scriptEnd(nonce);
+    runSsh(script, 180000, /*cancellable=*/false, [this, nonce](Reply reply) {
+        bool ok = false;
+        QString detail = reply.detail();
+        if (const auto text = answer(reply.out, nonce)) {
+            for (const auto &raw : QString::fromUtf8(*text).split('\n', Qt::SkipEmptyParts)) {
+                const auto line = raw.trimmed();
+                if (!line.startsWith("cancel "))
+                    continue;
+                const auto rest = line.mid(7).trimmed();
+                const int rc = rest.section(' ', 0, 0).toInt();
+                const auto out = rest.section(' ', 1).trimmed();
+                ok = adapter->cancelSucceeded(rc, out);
+                if (!ok && !out.isEmpty())
+                    detail = out.left(600);
             }
         }
-    }
-    if (scheduler == "shell") {
-        gone = !alive;
-        result.state = alive ? "running" : "ended";
-    } else if (gone)
-        result.state = "ended";
-    else if (!queued)
-        result.state = "unknown"; // The scheduler did not answer: the job is not taken for ended.
-    result.ended = result.missing || result.exit.has_value() || gone;
-    reached();
-    return result;
+        if (ok) {
+            cancelSent = true;
+            set("cancelled", timedOut ? QJsonValue("time_limit") : QJsonValue("stop"));
+            save();
+            QFile::remove(path(JobFile::stopRequest));
+            startLook();
+            return;
+        }
+        unreachable(QT_TR_NOOP("実行先のジョブを停止できません。"), detail);
+        if (++cancelFailures >= 3) {
+            end(RunState::Interrupted,
+                QT_TR_NOOP("実行先のジョブを停止できませんでした。実行先で確認してください。"),
+                remote()["detail"].toString());
+            return;
+        }
+        startLook();
+    });
 }
-bool RemoteSupervisor::cancel() {
+
+void RemoteSupervisor::startLook() {
     const auto id = remote()["job"].toString();
-    const auto quotedId = quote(id);
-    const auto scheduler = connection.host.scheduler;
-    const QString command =
-        scheduler == "slurm" ? "scancel " + quotedId + " 2>&1 | grep -iv 'invalid job id' >&2; true\n"
-        : scheduler == "pbs" ? "qdel " + quotedId + " 2>&1 | grep -iv -E 'unknown job|finished' >&2; true\n"
-                             : "kill -TERM -- " + quote("-" + id) + " 2>/dev/null || { pkill -TERM -P " +
-                                   quotedId + " 2>/dev/null; kill -TERM " + quotedId + " 2>/dev/null; }\n";
     const auto nonce = newNonce();
-    const auto reply = connection.run(command + scriptStart(nonce) + scriptEnd(nonce));
-    if (answer(reply.out, nonce))
-        return true;
-    unreachable(QT_TR_NOOP("実行先のジョブを停止できません。"), reply.detail());
-    return false;
+    const auto quotedId = quote(id);
+    const qint64 offset = remote().contains("log_offset")
+                              ? qint64(remote()["log_offset"].toDouble())
+                              : std::max<qint64>(0, QFileInfo(path(JobFile::output)).size());
+    const QString chunkStr = QString::number(logChunk);
+    const QString script = scriptStart(nonce) + "if ! cd -- " + quote(remote()["directory"].toString()) +
+                           " 2>/dev/null; then printf 'missing\\n%s\\n' " + quote(nonce + "-LOG") + "; " +
+                           scriptEnd(nonce).trimmed() + "; exit 0; fi\n" +
+                           "if [ -f exit_code ]; then printf 'exit %s\\n' \"$(cat exit_code)\"; fi\n" +
+                           adapter->statusCommand(quotedId) + "from=" + QString::number(offset) +
+                           "\nskipped=0\ntruncated=0\n"
+                           "if [ -f output.out ]; then\n"
+                           "  size=$(wc -c < output.out | tr -d ' ')\n"
+                           "  if [ \"$size\" -lt \"$from\" ]; then\n"
+                           "    truncated=1\n"
+                           "    if [ \"$size\" -gt " +
+                           chunkStr + " ]; then\n      skipped=$((size - " + chunkStr +
+                           "))\n      from=$skipped\n    else\n      from=0\n    fi\n"
+                           "  elif [ \"$((size - from))\" -gt " +
+                           chunkStr +
+                           " ]; then\n"
+                           "    skipped=$((size - from - " +
+                           chunkStr +
+                           "))\n"
+                           "    from=$((size - " +
+                           chunkStr +
+                           "))\n"
+                           "  fi\n"
+                           "fi\n"
+                           "printf 'from %s %s %s\\n' \"$from\" \"$skipped\" \"$truncated\"\n"
+                           "printf '%s\\n' " +
+                           quote(nonce + "-LOG") +
+                           "\n"
+                           "if [ -f output.out ]; then tail -c +$((from + 1)) output.out | head -c " +
+                           chunkStr + "; fi\n" + scriptEnd(nonce);
+
+    runSsh(script, 180000, /*cancellable=*/true, [this, nonce, offset](Reply reply) {
+        if (reply.cancelled) {
+            startPollTick();
+            return;
+        }
+        const auto text = answer(reply.out, nonce);
+        if (!text) {
+            unreachable(QT_TR_NOOP("実行先の状態を確認できません。"), reply.detail());
+            waitThen(unconfirmed ? 5 : connection.host.interval, cancelSent || cancelFailures == 0,
+                     [this] { startPollTick(); });
+            return;
+        }
+        const auto split = text->indexOf((nonce + "-LOG\n").toLatin1());
+        if (split < 0) {
+            unreachable(QT_TR_NOOP("実行先の状態を確認できません。"), reply.detail());
+            waitThen(unconfirmed ? 5 : connection.host.interval, cancelSent || cancelFailures == 0,
+                     [this] { startPollTick(); });
+            return;
+        }
+        const QByteArray logChunkData = text->mid(split + nonce.size() + 5);
+        bool missing = false, truncated = false;
+        qint64 from = offset, skipped = 0;
+        std::optional<int> exitCode;
+        QStringList schedulerLines;
+        for (const auto &raw : QString::fromUtf8(text->left(split)).split('\n', Qt::SkipEmptyParts)) {
+            const auto line = raw.trimmed();
+            const auto word = line.section(' ', 0, 0), rest = line.section(' ', 1).trimmed();
+            if (word == "missing")
+                missing = true;
+            else if (word == "from") {
+                const auto parts = rest.split(' ', Qt::SkipEmptyParts);
+                from = std::max<qint64>(0, parts.value(0).toLongLong());
+                skipped = std::max<qint64>(0, parts.value(1).toLongLong());
+                truncated = parts.value(2).toInt() != 0;
+            } else if (word == "exit") {
+                bool ok = false;
+                const int code = rest.toInt(&ok);
+                if (ok)
+                    exitCode = code;
+            } else {
+                schedulerLines << line;
+            }
+        }
+        const auto schedStatus = adapter->parseStatus(schedulerLines);
+        if (!exitCode && schedStatus.exitCode)
+            exitCode = schedStatus.exitCode;
+        const bool ended = missing || exitCode.has_value() || schedStatus.gone;
+        reached();
+
+        // Stream log into local output.out WITHOUT injecting synthetic skip notices; record any
+        // skipped bytes cleanly in run.json (remote.log_skipped_bytes).
+        if (truncated || !logChunkData.isEmpty() || skipped > 0) {
+            QFile log(path(JobFile::output));
+            const auto mode = truncated ? (QIODevice::WriteOnly | QIODevice::Truncate)
+                                        : (QIODevice::WriteOnly | QIODevice::Append);
+            if (!QFileInfo(path(JobFile::output)).isSymLink() && log.open(mode) && !logChunkData.isEmpty())
+                log.write(logChunkData);
+            const qint64 prevSkipped = truncated ? 0 : qint64(remote()["log_skipped_bytes"].toDouble());
+            if (prevSkipped + skipped > 0)
+                set("log_skipped_bytes", double(prevSkipped + skipped));
+            else if (truncated)
+                set("log_skipped_bytes", {});
+            set("log_offset", double(from + logChunkData.size()));
+        }
+        set("state", schedStatus.state);
+        set("scheduler_state",
+            schedStatus.scheduler.isEmpty() ? QJsonValue() : QJsonValue(schedStatus.scheduler));
+        set("checked_at", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+        save();
+
+        // A job that left no exit code is taken for ended at the second look only: the file may reach a
+        // login node later than the job ends on its compute node.
+        if (ended && (exitCode || missing || ++unconfirmed >= 2)) {
+            enterRetrieve(exitCode, schedStatus.accounting, missing);
+            return;
+        }
+        if (!ended)
+            unconfirmed = 0;
+        waitThen(unconfirmed ? 5 : connection.host.interval, cancelSent || cancelFailures == 0,
+                 [this] { startPollTick(); });
+    });
 }
-bool RemoteSupervisor::retrieve() {
+
+void RemoteSupervisor::enterRetrieve(std::optional<int> exitCode, const QString &accounting, bool missing) {
+    set("phase", "retrieve");
+    set("state", "ended");
+    set("exit", exitCode ? QJsonValue(*exitCode) : QJsonValue());
+    set("accounting", accounting.isEmpty() ? QJsonValue() : QJsonValue(accounting));
+    set("missing", missing ? QJsonValue(true) : QJsonValue());
+    save();
+    startRetrieve();
+}
+
+void RemoteSupervisor::startRetrieve() {
+    if (remote()["missing"].toBool()) {
+        finishAfterRetrieve();
+        return;
+    }
+    if (stopAsked()) {
+        end(RunState::Interrupted,
+            QT_TR_NOOP("結果を回収しないまま停止しました。実行先のフォルダーに残っています。"),
+            remote()["directory"].toString());
+        return;
+    }
     const auto target = path(".retrieved");
     QDir(target).removeRecursively();
-    const auto reply = connection.copy({connection.remote(remote()["directory"].toString())}, target,
-                                       [this] { return stopAsked(); });
-    if (reply.code != 0 || !reply.failure.isEmpty() || !QFileInfo(target).isDir()) {
-        QDir(target).removeRecursively();
-        if (!reply.cancelled)
-            unreachable(QT_TR_NOOP("結果を実行先から回収できません。"), reply.detail());
-        return false;
-    }
-    const auto replaceEntry = [](const QFileInfo &source, const QString &destination) {
-        const QFileInfo existing(destination);
-        if (existing.isDir() && !existing.isSymLink()) {
-            if (!QDir(destination).removeRecursively())
-                return false;
-        } else if (existing.exists() || existing.isSymLink())
-            QFile::remove(destination);
-        if (QDir().rename(source.absoluteFilePath(), destination))
-            return true;
-        // Fallback for regular files that cannot be unlinked/renamed (e.g. open on Windows or cross-volume).
-        if (!source.isFile() || source.isSymLink())
-            return false;
-        QFile in(source.absoluteFilePath()), out(destination);
-        if (!in.open(QIODevice::ReadOnly) || !out.open(QIODevice::WriteOnly | QIODevice::Truncate))
-            return false;
-        char buffer[65536];
-        for (;;) {
-            const qint64 n = in.read(buffer, sizeof buffer);
-            if (n < 0)
-                return false;
-            if (n == 0)
-                break;
-            if (out.write(buffer, n) != n)
-                return false;
-        }
-        return in.error() == QFile::NoError && out.flush() && out.error() == QFile::NoError;
-    };
-    for (const auto &info :
-         QDir(target).entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden)) {
-        const auto name = info.fileName();
-        if (info.isSymLink() || keptFiles.contains(name) || name == ".retrieved")
-            continue;
-        if (!replaceEntry(info, path(name))) {
-            QDir(target).removeRecursively();
-            unreachable(QT_TR_NOOP("回収したファイルを保存できません。"), name);
-            return false;
-        }
-    }
-    QDir(target).removeRecursively();
-    reached();
-    return true;
-}
-int RemoteSupervisor::exec() {
-    // Only a destination of this user's Preferences, where it still leads: a record does not choose
-    // where to connect.
-    if (!registered || registered->host != connection.host.host || registered->port != connection.host.port)
-        return end(RunState::Failed,
-                   QT_TR_NOOP("実行先が環境設定にないか、接続先が変わっています。「3 "
-                              "実行設定」で実行先を確認してください。"),
-                   connection.host.name);
-    if (connection.ssh.isEmpty() || connection.scp.isEmpty())
-        return end(RunState::Failed, QT_TR_NOOP("このPCに ssh と scp が見つかりません。"));
-    manifest["supervisor"] = executionProcessIdentity(QCoreApplication::applicationPid());
-    status = RunRecord(manifest).state();
-    // A stop that an earlier supervisor of the job already delivered.
-    cancelSent = remote().contains("cancelled");
-    timedOut = remote()["cancelled"].toString() == "time_limit";
-    const auto phase = remote()["phase"].toString();
-    if (phase.isEmpty() || phase == "prepared" || phase == "upload") {
-        if (!upload() || !submit())
-            return 0;
-    } else if (phase == "submit")
-        return end(RunState::Interrupted, QT_TR_NOOP("ジョブの投入中に見張り役のプロセスが終了したため、投入"
-                                                     "されたか分かりません。実行先で確認してください。"));
-    else {
-        // What the record names there goes into commands: only what MolForma itself would have written.
-        const auto id = remote()["job"].toString();
-        if (!jobId().match(id).hasMatch() ||
-            (connection.host.scheduler == "shell" && !QRegularExpression("^[0-9]+$").match(id).hasMatch()) ||
-            !remotePath().match(remote()["directory"].toString()).hasMatch())
-            return end(RunState::Failed, QT_TR_NOOP("実行記録にある実行先のジョブを読めません。"),
-                       id.left(200));
-        save(); // The supervisor that takes the job up from here.
-    }
-    // Follow the job until it ends there.
-    const int timeout = manifest["timeout_seconds"].toInt();
-    const bool shell = connection.host.scheduler == "shell";
-    int unconfirmed = 0;
-    Look last;
-    if (remote()["phase"].toString() == "submitted") {
-        for (;;) {
-            if (unwritable > 3)
-                return 1; // The job folder is gone.
-            const bool userStop = stopAsked();
-            if (userStop && cancelSent)
-                return end(RunState::Interrupted,
-                           QT_TR_NOOP("結果を回収しないまま停止しました。実行先のフォルダーに残っています。"),
-                           remote()["directory"].toString());
-            const bool asked = userStop || (shell && timeout > 0 && elapsed() >= timeout);
-            if (asked && !cancelSent) {
-                timedOut = !userStop;
-                status = RunState::Stopping;
-                save();
-                cancelSent = cancel();
-                // Handled: from now on a request asks to stop waiting for the results instead.
-                if (cancelSent) {
-                    set("cancelled", timedOut ? QJsonValue("time_limit") : QJsonValue("stop"));
-                    save();
-                    QFile::remove(path(JobFile::stopRequest));
-                } else {
-                    if (++cancelFailures >= 3)
-                        return end(
-                            RunState::Interrupted,
-                            QT_TR_NOOP("実行先のジョブを停止できませんでした。実行先で確認してください。"),
-                            remote()["detail"].toString());
-                }
-            }
-            last = look();
-            if (last.reached) {
-                // The log as far as it has come, for the run panel; the job folder brings the whole of it.
-                const auto offset = remote().contains("log_offset")
-                                        ? qint64(remote()["log_offset"].toDouble())
-                                        : QFileInfo(path(JobFile::output)).size();
-                if (!last.log.isEmpty() || last.from > offset) {
-                    QFile log(path(JobFile::output));
-                    if (log.open(QIODevice::WriteOnly | QIODevice::Append)) {
-                        if (last.from > offset)
-                            log.write(
-                                QString("\n… %1 bytes of the log are left out here until the job ends …\n")
-                                    .arg(last.from - offset)
-                                    .toUtf8());
-                        log.write(last.log);
-                    }
-                    set("log_offset", double(std::max(offset, last.from) + last.log.size()));
-                }
-                set("state", last.state);
-                set("scheduler_state", last.scheduler.isEmpty() ? QJsonValue() : QJsonValue(last.scheduler));
-                set("checked_at", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
-                save();
-                // A job that left no exit code is taken for ended at the second look only: the file may
-                // reach a login node later than the job ends on its compute node.
-                if (last.ended && (last.exit || last.missing || ++unconfirmed >= 2))
-                    break;
-                if (!last.ended)
-                    unconfirmed = 0;
-            }
-            if (!wait(unconfirmed ? 5 : connection.host.interval, cancelSent || cancelFailures == 0))
-                return 0; // Left to the next supervisor (resumeRemoteRun).
-        }
-        set("phase", "retrieve");
-        set("state", "ended");
-        set("exit", last.exit ? QJsonValue(*last.exit) : QJsonValue());
-        set("accounting", last.accounting.isEmpty() ? QJsonValue() : QJsonValue(last.accounting));
-        set("missing", last.missing ? QJsonValue(true) : QJsonValue());
-        save();
-    }
-    const bool missing = remote()["missing"].toBool();
-    // Copy the folder back, however long that takes to become possible.
-    while (!missing && !retrieve()) {
-        if (stopAsked())
-            return end(RunState::Interrupted,
+    runScp({connection.remote(remote()["directory"].toString())}, target, /*cancellable=*/true,
+           [this, target](Reply reply) {
+               if (reply.cancelled && stopAsked()) {
+                   QDir(target).removeRecursively();
+                   end(RunState::Interrupted,
                        QT_TR_NOOP("結果を回収しないまま停止しました。実行先のフォルダーに残っています。"),
                        remote()["directory"].toString());
-        if (!wait(connection.host.interval))
-            return 0;
-    }
+                   return;
+               }
+               if (reply.code != 0 || !reply.failure.isEmpty() || !QFileInfo(target).isDir()) {
+                   QDir(target).removeRecursively();
+                   if (!reply.cancelled)
+                       unreachable(QT_TR_NOOP("結果を実行先から回収できません。"), reply.detail());
+                   waitThen(connection.host.interval, true, [this] { startRetrieve(); });
+                   return;
+               }
+               for (const auto &info : QDir(target).entryInfoList(QDir::Files | QDir::Dirs |
+                                                                  QDir::NoDotAndDotDot | QDir::Hidden)) {
+                   const auto name = info.fileName();
+                   if (info.isSymLink() || keptFiles.contains(name) || name == ".retrieved")
+                       continue;
+                   if (!replaceRetrievedEntry(info, path(name))) {
+                       QDir(target).removeRecursively();
+                       unreachable(QT_TR_NOOP("回収したファイルを保存できません。"), name);
+                       waitThen(connection.host.interval, true, [this] { startRetrieve(); });
+                       return;
+                   }
+               }
+               QDir(target).removeRecursively();
+               set("log_skipped_bytes", {});
+               reached();
+               finishAfterRetrieve();
+           });
+}
+
+void RemoteSupervisor::finishAfterRetrieve() {
     std::optional<int> code;
     if (remote()["exit"].isDouble())
         code = remote()["exit"].toInt();
     const auto accounting = remote()["accounting"].toString();
-    if (code)
-        return end(*code == 0 ? RunState::Finished : RunState::Failed, nullptr, {}, code);
-    if (timedOut || accounting.startsWith("TIMEOUT"))
-        return end(RunState::TimedOut);
-    if (cancelSent || accounting.startsWith("CANCELLED"))
-        return end(RunState::Cancelled);
-    if (missing)
-        return end(RunState::Interrupted, QT_TR_NOOP("実行先のジョブフォルダーがなくなりました。"),
-                   remote()["directory"].toString());
-    return end(
-        RunState::Interrupted,
+    const bool missing = remote()["missing"].toBool();
+    if (code) {
+        end(*code == 0 ? RunState::Finished : RunState::Failed, nullptr, {}, code);
+        return;
+    }
+    if (timedOut || accounting.startsWith("TIMEOUT")) {
+        end(RunState::TimedOut);
+        return;
+    }
+    if (cancelSent || accounting.startsWith("CANCELLED")) {
+        end(RunState::Cancelled);
+        return;
+    }
+    if (missing) {
+        end(RunState::Interrupted, QT_TR_NOOP("実行先のジョブフォルダーがなくなりました。"),
+            remote()["directory"].toString());
+        return;
+    }
+    end(RunState::Interrupted,
         QT_TR_NOOP(
             "実行先でジョブが終わりましたが、終了コードの記録がありません（スケジューラーによる停止など）。"),
         accounting.isEmpty() ? remote()["scheduler_state"].toString() : accounting);
 }
+
+int RemoteSupervisor::exec() {
+    // Only a destination of this user's Preferences, where it still leads: a record does not choose
+    // where to connect.
+    if (!registered || registered->host != connection.host.host || registered->port != connection.host.port) {
+        end(RunState::Failed,
+            QT_TR_NOOP("実行先が環境設定にないか、接続先が変わっています。「3 "
+                       "実行設定」で実行先を確認してください。"),
+            connection.host.name);
+        return 0;
+    }
+    if (connection.ssh.isEmpty() || connection.scp.isEmpty()) {
+        end(RunState::Failed, QT_TR_NOOP("このPCに ssh と scp が見つかりません。"));
+        return 0;
+    }
+    manifest["supervisor"] = executionProcessIdentity(QCoreApplication::applicationPid());
+    status = RunRecord(manifest).state();
+    cancelSent = remote().contains("cancelled");
+    timedOut = remote()["cancelled"].toString() == "time_limit";
+
+    watchTimer.setInterval(250);
+    waitTimer.setSingleShot(true);
+    cmdTimeout.setSingleShot(true);
+    QObject::connect(&watchTimer, &QTimer::timeout, &loop, [this] { onWatchTick(); });
+    QObject::connect(&waitTimer, &QTimer::timeout, &loop, [this] {
+        auto next = std::move(waitCallback);
+        if (next)
+            next();
+    });
+    QObject::connect(&cmdTimeout, &QTimer::timeout, &loop, [this] {
+        abortActiveProcess(false, QString("no answer in %1 s").arg(cmdTimeout.interval() / 1000));
+    });
+
+    const auto phase = remote()["phase"].toString();
+    if (phase.isEmpty() || phase == "prepared" || phase == "upload") {
+        QTimer::singleShot(0, &loop, [this] { startUpload(); });
+    } else if (phase == "submit") {
+        end(RunState::Interrupted, QT_TR_NOOP("ジョブの投入中に見張り役のプロセスが終了したため、投入"
+                                              "されたか分かりません。実行先で確認してください。"));
+        return 0;
+    } else {
+        const auto id = remote()["job"].toString();
+        if (!adapter->validateJobId(id) || !remotePath().match(remote()["directory"].toString()).hasMatch()) {
+            end(RunState::Failed, QT_TR_NOOP("実行記録にある実行先のジョブを読めません。"), id.left(200));
+            return 0;
+        }
+        save();
+        if (phase == "submitted")
+            QTimer::singleShot(0, &loop, [this] { startPollTick(); });
+        else
+            QTimer::singleShot(0, &loop, [this] { startRetrieve(); });
+    }
+    watchTimer.start();
+    return loop.exec();
+}
 } // namespace
+
 int remoteJobMain(const QString &directory, QJsonObject manifest) {
     const auto state = RunRecord(manifest).state();
     const auto phase = manifest["remote"].toObject()["phase"].toString();
@@ -630,28 +843,31 @@ int remoteJobMain(const QString &directory, QJsonObject manifest) {
             QString::fromLatin1(QCryptographicHash::hash(input, QCryptographicHash::Sha256).toHex());
     const bool resumed =
         runStateActive(state) && QStringList{"upload", "submit", "submitted", "retrieve"}.contains(phase);
-    // A supervisor that is still there keeps its job.
     const auto keeper = manifest["supervisor"].toObject();
     if ((!fresh && !resumed) ||
         (!keeper.isEmpty() &&
          (keeper["host"].toString() != QSysInfo::machineHostName() || !executionProcessGone(keeper))))
         return 2;
-    QLockFile lock(jobFile(directory, JobFile::supervisorLock));
-    lock.setStaleLockTime(0);
-    if (!lock.tryLock(0))
-        return 2;
+    // Note: supervisor.lock is already held by runJobMain() for the lifetime of this process.
 #ifdef Q_OS_UNIX
     // Logging out or shutting down ends only this supervisor: the job goes on there, and the next
     // supervisor takes it up. Only a stop request (stop.request) cancels it.
     for (const int signal : {SIGTERM, SIGINT, SIGHUP})
         std::signal(signal, remoteSignal);
 #endif
-    // The Preferences as they are when this supervisor takes the job up.
     RemoteSupervisor supervisor(directory, std::move(manifest), executionEnvironment());
     return supervisor.exec();
 }
+
 bool resumeRemoteRun(const QString &directory, const QString &program, qint64 *pid) {
     const auto job = QDir::cleanPath(QFileInfo(directory).absoluteFilePath());
+    const auto lockPath = jobFile(job, JobFile::supervisorLock);
+    if (QFileInfo(lockPath).isSymLink())
+        return false;
+    QLockFile lock(lockPath);
+    lock.setStaleLockTime(0);
+    if (!lock.tryLock(0))
+        return false; // Another supervisor is still active on this job folder.
     QJsonObject manifest;
     try {
         manifest = readRunRecord(job, RecordCheck::Json);
@@ -672,6 +888,8 @@ bool resumeRemoteRun(const QString &directory, const QString &program, qint64 *p
     } catch (const std::exception &) {
         return false;
     }
+    // Release supervisor.lock before spawning the replacement supervisor so it can acquire it cleanly.
+    lock.unlock();
     QProcess starter;
     starter.setProgram(program);
     starter.setArguments({"--run-job", job});

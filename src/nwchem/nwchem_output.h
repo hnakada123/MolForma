@@ -4,8 +4,9 @@
 #include <array>
 
 namespace mf {
-class NwchemInputBuilder;
-class NwchemTaskCursor;
+struct NwchemConfig;
+struct NwchemDeck;
+struct ResolvedCalculation;
 struct NwchemCubeGrid {
     std::array<double, 3> minimum{}, maximum{};
     std::array<int, 3> divisions{};
@@ -24,7 +25,7 @@ QString nwchemPermanentFile(const Document &document, const QString &name);
 NwchemCubeGrid nwchemCubeGrid(const Document &document);
 void validateNwchemOutput(const Document &document, NwchemValidation &validation);
 QStringList nwchemOutputFiles(const Document &document, const NwchemValidation &validation);
-// Writes the blocks of the CUBE/MOLDEN output with their tasks, the plan's next ones (phase Output).
-void nwchemOutputLines(NwchemInputBuilder &out, NwchemTaskCursor &tasks, const Document &document,
-                       const NwchemValidation &validation);
+// Appends the CUBE/MOLDEN blocks and Output-phase tasks to `deck` (single source of truth).
+void nwchemOutputDeck(NwchemDeck &deck, const Document &document, const NwchemConfig &config,
+                      const ResolvedCalculation &resolved, bool hasPriorProperties, bool planOnly = false);
 } // namespace mf

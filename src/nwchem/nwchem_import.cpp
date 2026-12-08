@@ -5,61 +5,19 @@
 #include "model/numbers.h"
 #include "model/units.h"
 #include "nwchem/nwchem.h"
-#include <QRegularExpression>
+#include "nwchem/nwchem_syntax.h"
+#include <QSet>
 #include <algorithm>
 #include <cmath>
 
 namespace mf {
 namespace {
-// Statements of an NWChem input: comments removed, ";" separated, "\" continuations joined.
-QStringList statements(const QString &text) {
-    QStringList result;
-    QString pending;
-    for (auto line : text.split('\n')) {
-        line.remove('\r');
-        bool quoted = false;
-        QString current;
-        for (int i = 0; i < line.size(); ++i) {
-            const QChar c = line[i];
-            if (c == '"')
-                quoted = !quoted;
-            if (!quoted && c == '#')
-                break;
-            if (!quoted && c == ';') {
-                result << (pending + current).trimmed();
-                pending.clear();
-                current.clear();
-                continue;
-            }
-            current += c;
-        }
-        if (current.trimmed().endsWith('\\')) {
-            pending += current.trimmed().chopped(1) + ' ';
-            continue;
-        }
-        result << (pending + current).trimmed();
-        pending.clear();
-    }
-    if (!pending.isEmpty())
-        result << pending.trimmed();
-    result.removeAll(QString());
-    return result;
-}
-QStringList words(const QString &line) {
-    // Quoted strings stay one word, without the quotes.
-    QStringList result;
-    static const QRegularExpression word(R"re("([^"]*)"|(\S+))re");
-    for (auto it = word.globalMatch(line); it.hasNext();) {
-        const auto m = it.next();
-        result << (m.capturedLength(1) || m.captured(0) == "\"\"" ? m.captured(1) : m.captured(2));
-    }
-    return result;
-}
 bool number(const QString &text, double &value) {
     const auto n = fortranNumber(text);
     value = n.value_or(0);
     return n.has_value();
 }
+
 // NWChem atom tags: the element symbol followed by any label ("C1", "H_a"), "bq" for ghosts.
 QString tagElement(QString tag, bool &ghost) {
     ghost = false;
@@ -85,21 +43,23 @@ QString tagElement(QString tag, bool &ghost) {
     const auto one = tag.left(1).toUpper();
     return valid(one) ? one : QString();
 }
-const QStringList blockNames{
-    "geometry",    "basis", "ecp",          "so",     "scf",    "dft",      "mp2",      "ccsd",  "tce",
-    "tddft",       "cosmo", "relativistic", "driver", "freq",   "vib",      "property", "esp",   "bsse",
-    "constraints", "dplot", "python",       "nwpw",   "qmmm",   "md",       "prepare",  "mepgs", "stepper",
-    "hessian",     "bq",    "smd",          "neb",    "string", "fragment", "rt_tddft", "raman"};
 } // namespace
+
 QStringList nwchemStatements(const QString &text) {
-    return statements(text);
+    QStringList out;
+    const auto stmts = parseNwchemStatements(text);
+    out.reserve(stmts.size());
+    for (const auto &stmt : stmts)
+        out << stmt.raw;
+    return out;
 }
+
 NwchemImport importNwchemInput(const QString &text) {
     NwchemImport result;
     auto &d = result.document;
     auto &notes = result.notes;
     auto settings = nwchemDefaults();
-    const auto lines = statements(text);
+    const auto parsed = parseNwchemInput(text);
     QStringList tasks;
     bool haveGeometry = false;
     int multiplicity = 0;
@@ -120,64 +80,67 @@ NwchemImport importNwchemInput(const QString &text) {
     };
     QVector<NebEndAtom> nebEnd; // The end of an NEB path ("geometry endgeom"), in Å.
     int tddftRoot = 0;          // The excited state of a TDDFT gradient ("grad; root n").
-    for (int i = 0; i < lines.size(); ++i) {
-        auto w = words(lines[i]);
-        const auto keyword = w.value(0).toLower();
-        // Collect a block (with nested sub-blocks of GEOMETRY) up to its END.
-        QStringList body;
-        if (blockNames.contains(keyword)) {
-            int depth = 1;
-            for (++i; i < lines.size(); ++i) {
-                const auto first = words(lines[i]).value(0).toLower();
-                if ((keyword == "geometry" &&
-                     (first == "zmatrix" || first == "zcoord" || first == "system")) ||
-                    (keyword == "tddft" && first == "grad"))
-                    ++depth;
-                if (first == "end" && --depth == 0)
-                    break;
-                body << lines[i];
-            }
-        }
+
+    for (const auto &node : parsed.nodes) {
+        const auto &header = node.isBlock ? node.block.header : node.statement;
+        const auto w = header.words();
+        const auto keyword = node.isBlock ? node.block.keyword : node.statement.keyword();
+        const auto &body = node.block.body;
+
         // The DFT block that turns UKS on for MolForma's spin–spin coupling task.
-        if (!tasks.isEmpty() && keyword == "dft" && body.size() == 1 &&
-            words(body[0]).value(0).toLower() == "odft")
+        if (node.isBlock && !tasks.isEmpty() && keyword == "dft" && body.size() == 1 &&
+            body[0].keyword() == "odft")
             continue;
         // Method blocks after the first task belong to later steps (e.g. a follow-up single point).
-        if (!tasks.isEmpty() &&
+        if (node.isBlock && !tasks.isEmpty() &&
             QStringList{"basis", "ecp", "scf", "dft", "mp2", "ccsd", "cosmo", "relativistic", "tddft"}
                 .contains(keyword)) {
             notes << tr("最初のtaskより後の計算条件（後続の計算）は取り込みません。");
             continue;
         }
-        if (keyword == "start" || keyword == "restart") {
-            if (w.size() > 1)
-                settings["start"] = w[1];
-        } else if (keyword == "title") {
-            settings["title"] = w.mid(1).join(' ').left(120);
-        } else if (keyword == "charge") {
-            double q;
-            if (number(w.value(1), q) && q == std::floor(q) && std::abs(q) <= 1000)
-                d.setCharge(int(q));
-        } else if (keyword == "memory") {
-            // memory [total] <n> <unit> [heap <n> <unit>] [stack ...] [global ...]: MolForma keeps the
-            // total in MB; without "total", heap + stack + global.
-            double total = 0, parts = 0;
-            for (int k = 1; k + 1 < w.size(); ++k) {
-                double n;
-                if (!number(w[k], n))
-                    continue;
-                const auto unit = w[k + 1].toLower();
-                const double mb = unit == "gb" ? n * 1024 : unit == "mb" ? n : unit == "kb" ? n / 1024 : -1;
-                if (mb <= 0)
-                    continue;
-                if (QStringList{"heap", "stack", "global"}.contains(w[k - 1].toLower()))
-                    parts += mb;
-                else
-                    total = mb;
+
+        if (!node.isBlock) {
+            if (keyword == "start" || keyword == "restart") {
+                if (w.size() > 1)
+                    settings["start"] = w[1];
+            } else if (keyword == "title") {
+                settings["title"] = w.mid(1).join(' ').left(120);
+            } else if (keyword == "charge") {
+                double q;
+                if (number(w.value(1), q) && q == std::floor(q) && std::abs(q) <= 1000)
+                    d.setCharge(int(q));
+            } else if (keyword == "memory") {
+                // memory [total] <n> <unit> [heap <n> <unit>] [stack ...] [global ...]: MolForma keeps the
+                // total in MB; without "total", heap + stack + global.
+                double total = 0, parts = 0;
+                for (int k = 1; k + 1 < w.size(); ++k) {
+                    double n;
+                    if (!number(w[k], n))
+                        continue;
+                    const auto unit = w[k + 1].toLower();
+                    const double mb = unit == "gb"   ? n * 1024
+                                      : unit == "mb" ? n
+                                      : unit == "kb" ? n / 1024
+                                                     : -1;
+                    if (mb <= 0)
+                        continue;
+                    if (QStringList{"heap", "stack", "global"}.contains(w[k - 1].toLower()))
+                        parts += mb;
+                    else
+                        total = mb;
+                }
+                if (total > 0 || parts > 0) // Out of range values stay out of range, as validation reports.
+                    settings["memory_mb"] = int(std::round(std::min(total > 0 ? total : parts, 1e9)));
+            } else if (keyword == "task") {
+                tasks << w.mid(1).join(' ').toLower();
+            } else if (!QStringList{"echo", "print", "noprint", "scratch_dir", "permanent_dir"}.contains(
+                           keyword)) {
+                notes << tr("取り込まない指示: %1").arg(header.raw.left(80));
             }
-            if (total > 0 || parts > 0) // Out of range values stay out of range, as validation reports.
-                settings["memory_mb"] = int(std::round(std::min(total > 0 ? total : parts, 1e9)));
-        } else if (keyword == "geometry" && w.value(1).toLower() == "endgeom") {
+            continue;
+        }
+
+        if (keyword == "geometry" && w.value(1).toLower() == "endgeom") {
             double scale = 1;
             for (int k = 1; k + 1 < w.size(); ++k)
                 if (w[k].toLower() == "units")
@@ -185,8 +148,8 @@ NwchemImport importNwchemInput(const QString &text) {
                                     w[k + 1].toLower() != "atomic"
                                 ? 1
                                 : BohrToAngstrom;
-            for (const auto &line : body) {
-                const auto row = words(line);
+            for (const auto &stmt : body) {
+                const auto row = stmt.words();
                 double x, y, z;
                 bool ghost = false;
                 if (row.size() >= 4 && number(row[1], x) && number(row[2], y) && number(row[3], z))
@@ -208,24 +171,16 @@ NwchemImport importNwchemInput(const QString &text) {
                                                                                      : BohrToAngstrom;
                 }
             settings["geometry_units"] = scale == BohrToAngstrom ? "bohr" : "angstrom";
-            int depth = 0;
+            for (const auto &child : node.block.children) {
+                if (child.keyword == "zmatrix")
+                    fail(tr("Z-matrix形式のGEOMETRYは取り込めません。Cartesian座標の入力を使ってください。"));
+                notes << tr("GEOMETRYの%1は取り込みません。").arg(child.keyword);
+            }
             int centers = 0; // NWChem numbers every center, including skipped point charges.
-            for (const auto &line : body) {
-                const auto row = words(line);
-                const auto first = row.value(0).toLower();
-                if (first == "zmatrix" || first == "zcoord" || first == "system") {
-                    if (first == "zmatrix")
-                        fail(tr(
-                            "Z-matrix形式のGEOMETRYは取り込めません。Cartesian座標の入力を使ってください。"));
-                    notes << tr("GEOMETRYの%1は取り込みません。").arg(first);
-                    ++depth;
-                    continue;
-                }
-                if (first == "end") {
-                    --depth;
-                    continue;
-                }
-                if (depth > 0 || first == "symmetry" || first == "load")
+            for (const auto &stmt : body) {
+                const auto row = stmt.words();
+                const auto first = stmt.keyword();
+                if (first == "symmetry" || first == "load")
                     continue;
                 double x, y, z;
                 if (row.size() < 4 || !number(row[1], x) || !number(row[2], y) || !number(row[3], z))
@@ -251,11 +206,16 @@ NwchemImport importNwchemInput(const QString &text) {
                 d.addAtom(std::move(a));
             }
         } else if (keyword == "basis") {
-            QString name =
-                w.size() > 1 &&
-                        !QStringList{"spherical", "cartesian", "print", "noprint"}.contains(w[1].toLower())
-                    ? w[1].toLower()
-                    : QString("ao basis");
+            static const QSet<QString> qualifiers{"spherical", "cartesian", "segment", "nosegment",
+                                                  "rel",       "print",     "noprint"};
+            QString name = "ao basis";
+            for (int k = 1; k < w.size(); ++k) {
+                const auto low = w[k].toLower();
+                if (!qualifiers.contains(low)) {
+                    name = low;
+                    break;
+                }
+            }
             if (name != "ao basis") {
                 if (name == "cd basis")
                     settings["ri_j"] = true;
@@ -276,8 +236,8 @@ NwchemImport importNwchemInput(const QString &text) {
             // element's.
             QStringList pasted;
             bool ghostShells = false;
-            for (const auto &line : body) {
-                const auto row = words(line);
+            for (const auto &stmt : body) {
+                const auto row = stmt.words();
                 if (row.value(1).toLower() == "library")
                     continue;
                 double n;
@@ -287,14 +247,14 @@ NwchemImport importNwchemInput(const QString &text) {
                     pasted << (number(row[0], n) ? "    " : "  ") + row.join(' ');
             }
             if (!pasted.isEmpty()) {
-                const auto text = pasted.join('\n') + '\n';
-                if (const auto read = nwchemPastedBasis(text, false); read.error.isEmpty())
-                    settings["basis_custom"] = text;
+                const auto pastedText = pasted.join('\n') + '\n';
+                if (const auto read = nwchemPastedBasis(pastedText, false); read.error.isEmpty())
+                    settings["basis_custom"] = pastedText;
                 else
                     notes << tr("基底の指定を取り込みません: %1").arg(read.error);
             }
-            for (const auto &line : body) {
-                const auto row = words(line);
+            for (const auto &stmt : body) {
+                const auto row = stmt.words();
                 if (row.size() < 3 || row[1].toLower() != "library")
                     continue;
                 const auto library = row.last().toLower();
@@ -315,9 +275,9 @@ NwchemImport importNwchemInput(const QString &text) {
                 }
             }
         } else if (keyword == "scf") {
-            for (const auto &line : body) {
-                const auto row = words(line);
-                const auto option = row.value(0).toLower();
+            for (const auto &stmt : body) {
+                const auto row = stmt.words();
+                const auto option = stmt.keyword();
                 const QStringList spins{"singlet", "doublet", "triplet", "quartet",
                                         "quintet", "sextet",  "septet",  "octet"};
                 if (option == "rhf" || option == "uhf" || option == "rohf")
@@ -333,9 +293,9 @@ NwchemImport importNwchemInput(const QString &text) {
             }
         } else if (keyword == "dft") {
             bool hasCam = false;
-            for (const auto &line : body) {
-                const auto row = words(line);
-                const auto option = row.value(0).toLower();
+            for (const auto &stmt : body) {
+                const auto row = stmt.words();
+                const auto option = stmt.keyword();
                 if (option == "xc") {
                     const auto xc = row.mid(1).join(' ').toLower().simplified();
                     QString match = "custom";
@@ -374,11 +334,11 @@ NwchemImport importNwchemInput(const QString &text) {
                     "CAM-B3LYPの交換項に対応するcamパラメータがありません。汎関数を確認してください。");
         } else if (keyword == "mp2" || keyword == "ccsd") {
             // "freeze atomic" (or "freeze core atomic") is the frozen-core choice; "freeze 0" is none.
-            for (const auto &line : body) {
-                const auto row = words(line);
-                if (keyword == "ccsd" && row.value(0).toLower() == "maxiter")
+            for (const auto &stmt : body) {
+                const auto row = stmt.words();
+                if (keyword == "ccsd" && stmt.keyword() == "maxiter")
                     settings["cc_maxiter"] = row.value(1).toInt();
-                if (row.value(0).toLower() != "freeze")
+                if (stmt.keyword() != "freeze")
                     continue;
                 double n;
                 if (row.mid(1).join(' ').toLower().contains("atomic"))
@@ -391,9 +351,9 @@ NwchemImport importNwchemInput(const QString &text) {
         } else if (keyword == "tddft") {
             settings["tddft"] = true;
             bool triplets = true;
-            for (const auto &line : body) {
-                const auto row = words(line);
-                const auto option = row.value(0).toLower();
+            for (const auto &stmt : body) {
+                const auto row = stmt.words();
+                const auto option = stmt.keyword();
                 if (option == "nroots")
                     settings["tddft_roots"] = row.value(1).toInt();
                 else if (option == "cdspectrum")
@@ -407,12 +367,19 @@ NwchemImport importNwchemInput(const QString &text) {
                 else if (option == "root" && row.value(1).toInt() > 0)
                     tddftRoot = row.value(1).toInt();
             }
+            for (const auto &child : node.block.children) {
+                if (child.keyword != "grad")
+                    continue;
+                for (const auto &stmt : child.body)
+                    if (stmt.keyword() == "root" && stmt.words().value(1).toInt() > 0)
+                        tddftRoot = stmt.words().value(1).toInt();
+            }
             settings["tddft_triplets"] = triplets;
         } else if (keyword == "cosmo") {
             settings["solvent"] = "cosmo";
-            for (const auto &line : body) {
-                const auto row = words(line);
-                const auto option = row.value(0).toLower();
+            for (const auto &stmt : body) {
+                const auto row = stmt.words();
+                const auto option = stmt.keyword();
                 double value;
                 if (option == "dielec" && number(row.value(1), value))
                     settings["dielectric"] = value;
@@ -423,9 +390,9 @@ NwchemImport importNwchemInput(const QString &text) {
             }
         } else if (keyword == "relativistic") {
             QString mode = "none";
-            for (const auto &line : body) {
-                const auto row = words(line);
-                const auto option = row.value(0).toLower();
+            for (const auto &stmt : body) {
+                const auto row = stmt.words();
+                const auto option = stmt.keyword();
                 QString kind;
                 if (option == "zora")
                     kind = "zora";
@@ -436,8 +403,8 @@ NwchemImport importNwchemInput(const QString &text) {
                 else
                     continue;
                 const auto rest = row.mid(1);
-                const bool disabled = std::any_of(rest.cbegin(), rest.cend(), [](const QString &w) {
-                    const auto low = w.toLower();
+                const bool disabled = std::any_of(rest.cbegin(), rest.cend(), [](const QString &tok) {
+                    const auto low = tok.toLower();
                     return low == "off" || low == "false";
                 });
                 if (disabled) {
@@ -448,51 +415,51 @@ NwchemImport importNwchemInput(const QString &text) {
             }
             settings["relativistic"] = mode;
         } else if (keyword == "driver") {
-            for (const auto &line : body) {
-                const auto row = words(line);
-                const auto option = row.value(0).toLower();
+            for (const auto &stmt : body) {
+                const auto row = stmt.words();
+                const auto option = stmt.keyword();
                 if (option == "maxiter")
                     settings["opt_maxiter"] = row.value(1).toInt();
                 else if (option == "tight" || option == "loose")
                     settings["opt_convergence"] = option;
             }
         } else if (keyword == "property") {
-            const auto propertyText = body.join('\n');
-            if (propertyText.contains(
-                    QRegularExpression("\\bgshift\\b", QRegularExpression::CaseInsensitiveOption)) &&
-                propertyText.contains(
-                    QRegularExpression("\\bhyperfine\\b", QRegularExpression::CaseInsensitiveOption)))
-                settings["prop_epr"] = true;
+            bool hasGshift = false, hasHyperfine = false;
             double blockFrequency = 0;
             QString gridKind;
             QStringList grid;
             bool giao = false;
-            for (const auto &line : body) {
-                const auto tokens = words(line);
-                const auto option = tokens.value(0).toLower();
+            for (const auto &stmt : body) {
+                const auto lower = stmt.lowerWords();
+                const auto option = stmt.keyword();
+                if (lower.contains("gshift"))
+                    hasGshift = true;
+                if (lower.contains("hyperfine"))
+                    hasHyperfine = true;
                 if (option == "giao")
                     giao = true;
                 if (option == "esp" || option == "efield")
                     gridKind = option;
                 if (option == "grid")
-                    grid = tokens;
+                    grid = lower;
                 if (option == "response" || option == "aoresponse")
-                    number(tokens.value(2), blockFrequency);
+                    number(lower.value(2), blockFrequency);
                 if (option == "spinspin") {
                     settings["prop_spinspin"] = true;
                     // A list of pairs is MolForma's H, F and P pairs; without one, every pair.
-                    settings["spinspin_pairs"] = tokens.size() > 1 ? "hfp" : "all";
+                    settings["spinspin_pairs"] = lower.size() > 1 ? "hfp" : "all";
                 }
                 if (option == "mulliken")
                     settings["prop_mulliken"] = true;
                 else if (option == "shielding")
                     settings["prop_nmr"] = true;
                 else if (option == "aoresponse" || option == "response") {
-                    const auto tokens = words(line);
-                    if (number(tokens.value(2), responseFrequency) && responseFrequency == 0)
+                    if (number(lower.value(2), responseFrequency) && responseFrequency == 0)
                         settings["prop_polarizability"] = true;
                 }
             }
+            if (hasGshift && hasHyperfine)
+                settings["prop_epr"] = true;
             if (giao && blockFrequency > 0)
                 ordWavelengths.append(45.5633525316 / blockFrequency);
             if (!gridKind.isEmpty() && !grid.isEmpty()) {
@@ -505,13 +472,13 @@ NwchemImport importNwchemInput(const QString &text) {
                     settings["property_grid_points"] = grid.value(ngrid + 1).toInt();
             }
         } else if (keyword == "raman") {
-            for (const auto &line : body)
-                if (words(line).value(0).toLower() == "resonance")
+            for (const auto &stmt : body)
+                if (stmt.keyword() == "resonance")
                     normalRaman = false;
         } else if (keyword == "constraints") {
-            for (const auto &line : body) {
-                const auto row = words(line);
-                if (row.value(0).toLower() == "fix" && row.value(1).toLower() == "atom") {
+            for (const auto &stmt : body) {
+                const auto row = stmt.words();
+                if (stmt.keyword() == "fix" && row.value(1).toLower() == "atom") {
                     for (const auto &item : row.mid(2)) {
                         // Atom numbers and ranges such as 1:5.
                         const int first = item.section(':', 0, 0).toInt(),
@@ -520,29 +487,30 @@ NwchemImport importNwchemInput(const QString &text) {
                              ++n, --fixedBudget)
                             fixedAtoms.insert(n);
                     }
-                } else if (!QStringList{"clear", ""}.contains(row.value(0).toLower()))
-                    notes << tr("constraintsの指示を取り込みません: %1").arg(line.left(60));
+                } else if (!QStringList{"clear", ""}.contains(stmt.keyword()))
+                    notes << tr("constraintsの指示を取り込みません: %1").arg(stmt.raw.left(60));
             }
         } else if (keyword == "bsse") {
             settings["bsse"] = true;
             notes << tr("BSSEの単量体はMolFormaが結合から決め直します。");
         } else if (keyword == "mepgs") {
-            for (const auto &line : body) {
-                const auto row = words(line);
+            for (const auto &stmt : body) {
+                const auto row = stmt.words();
+                const auto option = stmt.keyword();
                 double value;
-                if (row.value(0).toLower() == "maxmep")
+                if (option == "maxmep")
                     settings["irc_points"] = row.value(1).toInt();
-                else if (row.value(0).toLower() == "maxiter")
+                else if (option == "maxiter")
                     settings["opt_maxiter"] = row.value(1).toInt();
-                else if (row.value(0).toLower() == "stride" && number(row.value(1), value))
+                else if (option == "stride" && number(row.value(1), value))
                     settings["irc_stride"] = value;
-                else if (row.value(0).toLower() == "forward" || row.value(0).toLower() == "backward")
-                    settings["irc_direction"] = row.value(0).toLower();
+                else if (option == "forward" || option == "backward")
+                    settings["irc_direction"] = option;
             }
         } else if (keyword == "neb") {
-            for (const auto &line : body) {
-                const auto row = words(line);
-                const auto key = row.value(0).toLower();
+            for (const auto &stmt : body) {
+                const auto row = stmt.words();
+                const auto key = stmt.keyword();
                 double value;
                 if (!number(row.value(1), value))
                     continue;
@@ -555,27 +523,24 @@ NwchemImport importNwchemInput(const QString &text) {
                 else if (key == "stepsize")
                     settings["neb_stepsize"] = value;
             }
-        } else if (keyword == "task") {
-            tasks << w.mid(1).join(' ').toLower();
         } else if (keyword == "ecp") {
             // MolForma chooses the ECP that belongs to the library basis; ECPs written out are pasted ones.
             QStringList pasted;
-            for (const auto &line : body)
-                if (const auto row = words(line); !row.isEmpty() && row.value(1).toLower() != "library") {
+            for (const auto &stmt : body)
+                if (const auto row = stmt.words(); !row.isEmpty() && row.value(1).toLower() != "library") {
                     double n;
                     pasted << (number(row[0], n) ? "    " : "  ") + row.join(' ');
                 }
             if (!pasted.isEmpty()) {
-                const auto text = pasted.join('\n') + '\n';
-                if (const auto read = nwchemPastedBasis(text, true); read.error.isEmpty())
-                    settings["ecp_custom"] = text;
+                const auto pastedText = pasted.join('\n') + '\n';
+                if (const auto read = nwchemPastedBasis(pastedText, true); read.error.isEmpty())
+                    settings["ecp_custom"] = pastedText;
                 else
                     notes << tr("ECPの指定を取り込みません: %1").arg(read.error);
             }
-        } else if (blockNames.contains(keyword))
+        } else {
             notes << tr("%1ブロックは取り込みません。").arg(keyword);
-        else if (!QStringList{"echo", "print", "noprint", "scratch_dir", "permanent_dir"}.contains(keyword))
-            notes << tr("取り込まない指示: %1").arg(lines[i].left(80));
+        }
     }
     if (d.isEmpty())
         fail(tr("NWChem入力にCartesian座標のGEOMETRYがありません。"));

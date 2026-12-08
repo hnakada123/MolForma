@@ -16,7 +16,7 @@ struct NwchemOptimization {
     int task = -1;
     bool present = false, converged = false;
     QVector<ResultStep> steps;
-    QJsonObject thresholds;
+    ResultThresholds thresholds;
 };
 // The energy of a calculation, fed an NWChem log line by line: that of the last task with one; for
 // a frequency task the reference structure's (numerical Hessians print the energies of displaced
@@ -27,12 +27,10 @@ class NwchemEnergySummary {
     // Lines add() may use; others can be skipped without decoding them.
     static bool relevant(QByteArrayView line);
     void add(const QString &line);
-    // {"hartree", "method", "source": final|frequency_reference|bsse_corrected}; empty without one.
-    QJsonObject energy() const;
-    // The last counterpoise correction: {"error", "supermolecular", "corrected"} summed over all the
-    // monomers, with "nwchem_error" when NWChem printed another error and, when the monomer energies
-    // were found, "interaction" and "interaction_uncorrected" (Hartree); empty without one.
-    QJsonObject bsse() const;
+    // The energy of the calculation; std::nullopt without one.
+    std::optional<ResultFinalEnergy> energy() const;
+    // The last counterpoise correction summed over all the monomers; std::nullopt without one.
+    std::optional<ResultBsse> bsse() const;
     // Whether NWChem printed its closing line ("Total times  cpu: 1.2s  wall: 3.4s"), which only a
     // run that ended normally has, and the wall time of that line / s when it gives one.
     bool normalTermination() const {

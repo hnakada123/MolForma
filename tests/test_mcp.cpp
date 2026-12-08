@@ -14,6 +14,7 @@
 #include "model/settings.h"
 #include "nwchem/nwchem.h"
 #include "nwchem/nwchem_execution.h"
+#include "results/results.h"
 #include "ui/history_panel.h"
 #include "ui/main_window.h"
 #include "ui/mcp_gui.h"
@@ -1714,5 +1715,11 @@ class McpTest : public QObject {
 #endif
     }
 };
-QTEST_MAIN(McpTest)
+int main(int argc, char **argv) {
+    if (const int code = resultWorkerMain(argc, argv); code >= 0)
+        return code;
+    QApplication app(argc, argv);
+    McpTest test;
+    return QTest::qExec(&test, argc, argv);
+}
 #include "test_mcp.moc"

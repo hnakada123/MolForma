@@ -7,6 +7,7 @@
 #include "nwchem/run_record.h"
 #include "results/energy_profile.h"
 #include "results/result_bundle.h"
+#include "results/result_properties.h"
 #include "results/result_summary.h"
 #include "results/spectrum.h"
 #include <QDir>
@@ -281,8 +282,8 @@ QJsonObject resultsJson(const ResultData &r, const QJsonObject &args, QJsonObjec
     const auto kinds = resultModeKinds(r);
     const auto modeCounts = resultModeCounts(kinds);
     // Every pair of the bond-index matrix is in its own section; the properties list the bonds.
-    auto properties = r.properties;
-    const auto bondIndices = r.properties.value("bond_indices").toArray();
+    auto properties = resultPropertiesJson(r);
+    const auto &bondIndices = r.population.bondIndices;
     out["counts"] = QJsonObject{{"frames", r.frames.size()},
                                 {"energies", r.energies.size()},
                                 {"orbitals", r.orbitals.size()},
@@ -295,8 +296,8 @@ QJsonObject resultsJson(const ResultData &r, const QJsonObject &args, QJsonObjec
     if (properties.contains("bond_indices")) {
         QJsonArray notable;
         for (const auto &pair : bondIndices)
-            if (std::abs(pair.toObject()["value"].toDouble()) >= NotableBondIndex)
-                notable.append(pair);
+            if (std::abs(pair.value) >= NotableBondIndex)
+                notable.append(QJsonObject{{"a", pair.a}, {"b", pair.b}, {"value", pair.value}});
         properties["bond_indices"] = notable;
     }
     out["properties"] = properties;
@@ -392,11 +393,11 @@ QJsonObject resultsJson(const ResultData &r, const QJsonObject &args, QJsonObjec
                 row["contributions"] = contributions;
             }
             if (section == "bond_indices") {
-                const auto pair = bondIndices[i].toObject();
-                const int a = pair["a"].toInt(), b = pair["b"].toInt();
+                const auto &pair = bondIndices[i];
+                const int a = pair.a, b = pair.b;
                 row["a"] = a;
                 row["b"] = b;
-                row["value"] = pair["value"];
+                row["value"] = pair.value;
                 if (molecule && a >= 1 && b >= 1 && std::max(a, b) <= molecule->atomCount()) {
                     row["elements"] =
                         QJsonArray{molecule->atomAt(a - 1).element, molecule->atomAt(b - 1).element};

@@ -55,20 +55,38 @@ class NwchemRun : public QObject {
     friend class NwchemQueue;
     friend int runJobMain(int argc, char **argv);
     void startPrepared(const ExecutionPlan &plan);
-    QProcess process;
-    QTimer timer, killTimer;
-    QElapsedTimer elapsed;
+
+    // Child QProcess backend (local direct execution or inside runJobMain).
+    struct DirectBackend {
+        QProcess process;
+        QTimer tickTimer, killTimer;
+        QElapsedTimer elapsed;
+        bool timedOut = false;
+        qint64 groupId = 0;
+    };
+
+    // Detached supervisor backend (follows run.json and stop.request).
+    struct SupervisedBackend {
+        QTimer pollTimer;
+        bool active = false;
+        qint64 supervisorPid = 0;
+        int unreadable = 0; // Polls in a row that could not read run.json.
+        int resumed = 0;    // Supervisors started again for a remote run this object follows.
+    };
+
+    DirectBackend direct;
+    SupervisedBackend watched;
     ExecutionPlan current;
     RunState status = RunState::Idle;
     QString detail, supervisor;
-    bool timedOut = false, watching = false; // watching: the run is its supervisor's.
-    qint64 groupId = 0, duration = 0, supervisorPid = 0;
-    int unreadable = 0; // Polls in a row that could not read run.json.
-    int resumed = 0;    // Supervisors started again for a remote run this object follows.
-    void launch();
-    void poll();
-    void signalProcess(bool force);
-    void finish(int exitCode, QProcess::ExitStatus exitStatus, const QString &error = {});
+    qint64 duration = 0;
+
+    void startDirect();
+    void signalDirect(bool force);
+    void finishDirect(int exitCode, QProcess::ExitStatus exitStatus, const QString &error = {});
+    void startSupervised();
+    void pollSupervised();
+    void stopSupervised();
     void record();
 };
 } // namespace mf

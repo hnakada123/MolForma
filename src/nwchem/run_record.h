@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "model/setting_target.h"
+#include "nwchem/nwchem_config.h"
 #include "nwchem/run_state.h"
 #include <QDateTime>
 #include <QJsonObject>
@@ -65,14 +66,14 @@ struct RunRemote {
 class RunRecord {
   public:
     static constexpr const char *format = "molforma-nwchem-run";
-    static constexpr int version = 1;
+    static constexpr int version = 2;
     RunRecord() = default;
     explicit RunRecord(QJsonObject record) : data(std::move(record)) {}
     const QJsonObject &json() const {
         return data;
     }
     // A record of MolForma's runs, of any version (what the supervisor of a run asks), and of the
-    // version this code reads (what the history asks).
+    // versions this code reads (version 1 and 2; what the history asks).
     bool hasFormat() const;
     bool supported() const;
     RunState state() const; // Invalid for a record without a known state.
@@ -83,6 +84,9 @@ class RunRecord {
     QDateTime started() const;
     QDateTime finished() const;
     std::optional<int> exitCode() const; // None when no exit code is recorded.
+    std::optional<int> charge() const;
+    std::optional<int> multiplicity() const;
+    std::optional<CalculationSignature> signature() const;
     RunSummary summary() const;
     QVector<RunDiagnostic> diagnostics() const;
     std::optional<RunRemote> remote() const; // None for a run on this computer.
@@ -99,7 +103,7 @@ enum class RecordCheck {
     // A JSON object, whatever its size: the processes that start, follow and supervise a run read the
     // record of the job they were given (a record with a pasted basis can be larger than the history reads).
     Json,
-    // At most 256 KiB, of MolForma's format and version 1.
+    // At most 256 KiB, of MolForma's format and version 1 or 2.
     Supported,
     // As the history takes a job: besides, a regular file (no symbolic link), a known state, exit code 0
     // for a finished run and the files of the job under their names.

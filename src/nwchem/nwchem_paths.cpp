@@ -4,6 +4,7 @@
 #include "model/geometry.h"
 #include "model/topology.h"
 #include "nwchem/nwchem_advanced.h"
+#include "nwchem/nwchem_config.h"
 #include <QLocale>
 #include <algorithm>
 #include <cmath>
@@ -128,24 +129,12 @@ int monomerCharge(const Document &d, const QVector<int> &atoms) {
 using namespace nwchem_detail;
 QVector<NwchemFragment> nwchemFragments(const Document &d) {
     QVector<NwchemFragment> result;
-    const auto list = nwchemSettings(d)["fragment_guess"].toArray();
-    if (list.isEmpty())
-        return result;
-    for (const auto &value : list) {
-        const auto o = value.toObject();
-        NwchemFragment fragment;
-        for (const auto &id : idsFromJson(o["atoms"]))
-            if (const int idx = d.indexOf(d.resolveAtom(id)); idx >= 0)
-                fragment.atoms << idx;
-        std::sort(fragment.atoms.begin(), fragment.atoms.end());
-        fragment.charge = o["charge"].toInt();
-        fragment.multiplicity = o["multiplicity"].toInt(1);
-        result << fragment;
-    }
+    for (const auto &f : nwchemConfig(d).fragmentGuess)
+        result << NwchemFragment{f.atomIndices, f.charge, f.multiplicity};
     return result;
 }
 QVector<QPair<int, int>> nwchemSpinSpinPairs(const Document &d) {
-    const bool all = nwchemSettings(d)["spinspin_pairs"] == "all";
+    const bool all = nwchemConfig(d).properties.spinspinPairs == SpinSpinPairs::All;
     QVector<int> atoms;
     for (int i = 0; i < d.atomCount(); ++i)
         if (!d.atomAt(i).ghost &&
@@ -160,10 +149,9 @@ QVector<QPair<int, int>> nwchemSpinSpinPairs(const Document &d) {
     return pairs;
 }
 bool nwchemAutoz(const Document &d) {
-    const auto s = nwchemSettings(d);
+    const auto &cfg = nwchemConfig(d);
     const auto &atoms = d.atoms();
-    return NwchemCalculation(s).optimization() && s["constraints"].toArray().isEmpty() &&
-           !nwchemAdvanced(d)["driver_cartesian"].toBool() &&
+    return cfg.calculation().optimization() && cfg.constraints.isEmpty() && !cfg.advanced.driver.cartesian &&
            std::none_of(atoms.begin(), atoms.end(), [](const Atom &a) { return a.fixed || a.ghost; });
 }
 QString nwchemCoordinateLabel(const Document &d, const Ids &ids) {
@@ -182,21 +170,19 @@ QVector<QVector<int>> nwchemBsseMonomers(const Document &d) {
 }
 NwchemNebEnd nwchemNebEnd(const Document &d) {
     NwchemNebEnd result;
-    const auto stored = d.data()["nwchem"].toObject()["neb_end"].toObject();
-    if (stored.isEmpty()) {
+    const auto &neb = nwchemConfig(d).neb;
+    if (neb.rawEnd.isEmpty()) {
         result.problem = tr("NEBの終点の構造を「2 計算条件」の「IRC・スキャン・NEB」で設定してください。");
         return result;
     }
     Document end = d;
     int missing = 0;
     for (int i = 0; i < end.atomCount(); ++i) {
-        const auto value = stored.value(end.externalId(end.atomAt(i).id)).toArray();
-        const Vec position(value.at(0).toDouble(qQNaN()), value.at(1).toDouble(qQNaN()),
-                           value.at(2).toDouble(qQNaN()));
-        if (value.size() != 3 || !position.allFinite())
+        const auto it = neb.resolvedEndPositions.constFind(end.atomAt(i).id);
+        if (it == neb.resolvedEndPositions.cend())
             ++missing;
         else
-            end.setAtomPositionAt(i, position);
+            end.setAtomPositionAt(i, *it);
     }
     if (missing)
         result.problem = tr("NEBの終点に位置のない原子が %n 個あります（終点を設定した後に原子を加えた場合"

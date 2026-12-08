@@ -116,9 +116,9 @@ class ServicesTest : public QObject {
         QCOMPARE(queued.size(), 1);
         QVERIFY((queued[0].atomAt(1).position - moved.atomAt(1).position).norm() < 1e-9);
         QCOMPARE(queued[0].atomIds(), base.atomIds());
-        QVERIFY(!set.entries()[0].toObject().contains("job"));
-        QCOMPARE(set.entries()[1].toObject()["job"].toString(), "second-job");
-        QCOMPARE(set.entries()[1].toObject()["future_entry"].toString(), "keep");
+        QVERIFY(set.entries()[0].job.isEmpty());
+        QCOMPARE(set.entries()[1].job, QString("second-job"));
+        QCOMPARE(set.entries()[1].extra["future_entry"].toString(), QString("keep"));
         QCOMPARE(set.selectedXyz(), set.geometry(1).xyz().toUtf8());
     }
     void conformerResultsAndCancellation() {
@@ -139,8 +139,8 @@ class ServicesTest : public QObject {
         QTRY_VERIFY_WITH_TIMEOUT(!set.loading(), 15000);
         QCOMPARE(checked.size(), 5);
         QVERIFY(checked.contains(dir.filePath("output.out")));
-        QVERIFY2(!set.entries()[0].toObject()["result"].toObject().isEmpty(),
-                 qPrintable(set.entries()[0].toObject()["error"].toString()));
+        QVERIFY2(!set.entries()[0].result.isEmpty(), qPrintable(set.entries()[0].error));
+        QCOMPARE(set.entries()[0].state, std::optional<RunState>(RunState::Finished));
         const auto analysis = set.analyze();
         QCOMPARE(analysis.rows.size(), 1);
         QCOMPARE(analysis.rows[0].toObject()["entry"].toInt(), 0);
@@ -149,7 +149,7 @@ class ServicesTest : public QObject {
         // A refused path must invalidate previously cached results, without reading its files.
         set.refreshResults([](const QString &) { fail("denied"); });
         QTRY_VERIFY(!set.loading());
-        QCOMPARE(set.entries()[0].toObject()["error"].toString(), "denied");
+        QCOMPARE(set.entries()[0].error, QString("denied"));
         QVERIFY(set.analyze().rows.isEmpty());
         // Neither a cancelled worker nor a queued next read may change a newly loaded set.
         set.refreshResults();
@@ -208,9 +208,15 @@ class ServicesTest : public QObject {
         QCOMPARE(runRecordDigest(job),
                  QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()));
         QVERIFY(readHistoryEntry(job).valid);
+        // Version 1 records remain supported alongside version 2.
+        auto legacy = record;
+        legacy["version"] = 1;
+        writeRunRecord(job, legacy);
+        QVERIFY(RunRecord(legacy).supported());
+        QCOMPARE(readRunRecord(job, RecordCheck::Complete), legacy);
         // Another version is a record only for the processes of its own run.
         auto other = record;
-        other["version"] = 2;
+        other["version"] = RunRecord::version + 1;
         writeRunRecord(job, other);
         QCOMPARE(readRunRecord(job, RecordCheck::Json), other);
         QVERIFY(RunRecord(other).hasFormat() && !RunRecord(other).supported());
@@ -1032,6 +1038,97 @@ class ServicesTest : public QObject {
         recovery[0].discard();
         storage.autosave(d, false);
         QVERIFY(directory.entryList({"session-*.molforma.json"}).isEmpty());
+    }
+    void phase2ConformerSetV2Migration() {
+        auto base = Document::fromXyz("3\nwater\nO 0 0 0\nH .8 0 .6\nH -.8 0 .6\n");
+        auto moved = base;
+        moved.setAtomPosition(moved.atomAt(1).id, moved.atomAt(1).position + Vec(.2, 0, 0));
+
+        // 1. Version 1 conformer sets with translated state strings migrate cleanly to RunState & version 2.
+        const QJsonObject v1{{"format", "molforma-conformer-set"},
+                             {"version", 1},
+                             {"original", base.project()},
+                             {"entries",
+                              QJsonArray{
+                                  QJsonObject{{"name", "c1"},
+                                              {"selected", true},
+                                              {"geometry", base.xyz()},
+                                              {"state", "終了（コード0）"},
+                                              {"custom_tag", "keep1"}},
+                                  QJsonObject{{"name", "c2"},
+                                              {"selected", false},
+                                              {"geometry", moved.xyz()},
+                                              {"state", "Failed"},
+                                              {"custom_tag", "keep2"}},
+                                  QJsonObject{{"name", "c3"},
+                                              {"selected", true},
+                                              {"geometry", moved.xyz()},
+                                              {"state", "中断・プロセスなし（記録: running）"}},
+                              }},
+                             {"metric", "G"},
+                             {"temperature", 310.0},
+                             {"rmsd", 0.25},
+                             {"future_top", 42}};
+        ConformerSet set;
+        set.setSpecification(v1);
+        QCOMPARE(set.entries().size(), 3);
+        QCOMPARE(set.entries()[0].state, std::optional<RunState>(RunState::Finished));
+        QCOMPARE(set.entries()[1].state, std::optional<RunState>(RunState::Failed));
+        QCOMPARE(set.entries()[2].state, std::optional<RunState>(RunState::Running));
+        QCOMPARE(set.entries()[0].extra["custom_tag"].toString(), QString("keep1"));
+        const auto v2 = set.specification();
+        QCOMPARE(v2["version"].toInt(), 2);
+        QCOMPARE(v2["future_top"].toInt(), 42);
+        QCOMPARE(v2["entries"].toArray()[0].toObject()["state"].toString(), QString("finished"));
+        QCOMPARE(v2["entries"].toArray()[1].toObject()["state"].toString(), QString("failed"));
+        QCOMPARE(v2["entries"].toArray()[2].toObject()["state"].toString(), QString("running"));
+        // Version 2 round-trips losslessly.
+        set.setSpecification(v2);
+        QCOMPARE(set.specification(), v2);
+        // Unsupported future version is rejected without disturbing current state.
+        auto v3 = v2;
+        v3["version"] = 3;
+        QVERIFY_THROWS_EXCEPTION(std::runtime_error, set.setSpecification(v3));
+        QCOMPARE(set.specification(), v2);
+
+        // 2. Direct setOptions validation rejects invalid thermal/metric parameters cleanly.
+        ConformerOptions bad = set.options();
+        bad.thermal.scale = 2.0;
+        QVERIFY_THROWS_EXCEPTION(std::runtime_error, set.setOptions(bad));
+        bad = set.options();
+        bad.thermal.model = "bogus";
+        QVERIFY_THROWS_EXCEPTION(std::runtime_error, set.setOptions(bad));
+        bad = set.options();
+        bad.metric = "H";
+        QVERIFY_THROWS_EXCEPTION(std::runtime_error, set.setOptions(bad));
+
+        // 3. RunSession::enqueueGeometries clamps _conf%1 names to MaximumNwchemNameLength (64)
+        // while keeping unique suffixes.
+        Document longName = base;
+        setExecutionSetting(longName, "mode", "direct");
+        setExecutionSetting(longName, "executable", QCoreApplication::applicationFilePath());
+        setExecutionSetting(longName, "job_root", home.filePath("conf-long-jobs"));
+        setNwchemSetting(longName, "start", QString("a") + QString(63, 'b'));
+        RunSession session;
+        const auto dirs = session.enqueueGeometries(longName, home.path(), {base, moved}, false);
+        QCOMPARE(dirs.size(), 2);
+        const auto s0 = nwchemSettings(historyDocument(dirs[0]))["start"].toString();
+        const auto s1 = nwchemSettings(historyDocument(dirs[1]))["start"].toString();
+        QVERIFY(s0.size() <= MaximumNwchemNameLength);
+        QVERIFY(s1.size() <= MaximumNwchemNameLength);
+        QVERIFY(s0.endsWith("_conf1"));
+        QVERIFY(s1.endsWith("_conf2"));
+        QVERIFY(s0 != s1);
+        session.shutdown(false);
+
+        // 4. ExecutionConfig round-trip & ExecutionEnvironment::defaults network trust.
+        auto net = base;
+        setExecutionSetting(net, "remote", "");
+        setExecutionSetting(net, "job_root", "//server/share/typed-jobs");
+        ExecutionEnvironment typedTrust;
+        typedTrust.defaults.jobRoot = "//server/share/typed-jobs";
+        QVERIFY(untrustedNetworkPath(net, typedTrust).isEmpty());
+        QCOMPARE(untrustedNetworkPath(net, ExecutionEnvironment{}), QString("//server/share/typed-jobs"));
     }
 };
 

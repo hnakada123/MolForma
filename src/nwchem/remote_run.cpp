@@ -48,6 +48,8 @@ QString remoteRunText(const QJsonObject &manifest) {
                                                                  : tr("%1 · %2（%3）").arg(what, state, raw));
         }
     }
+    if (phase != "done" && r["log_skipped_bytes"].toDouble() > 0)
+        parts << tr("ログ一部省略（終了時に全量回収）");
     if (const auto message = r["message"].toString(); !message.isEmpty()) {
         const auto since = QDateTime::fromString(r["failing_since"].toString(), Qt::ISODateWithMs);
         parts

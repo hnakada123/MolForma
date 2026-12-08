@@ -42,8 +42,10 @@ QByteArray readJobFile(const QString &directory, const QString &name, qint64 lim
         fail(name + ": " + f.errorString());
     if (!tail && data.size() > limit)
         fail(tr("%1: 読込上限を超えています。").arg(name));
-    if (truncated)
-        data = tr("…末尾128 KiBを表示しています。\n").toUtf8() + data.mid(data.indexOf('\n') + 1);
+    if (truncated) {
+        const qint64 kib = std::max<qint64>(1, (limit + 1023) / 1024);
+        data = tr("…末尾%1 KiBを表示しています。\n").arg(kib).toUtf8() + data.mid(data.indexOf('\n') + 1);
+    }
     return data;
 }
 
@@ -51,7 +53,10 @@ bool RunRecord::hasFormat() const {
     return data["format"] == format;
 }
 bool RunRecord::supported() const {
-    return hasFormat() && data["version"].toDouble() == version;
+    if (!hasFormat() || !data["version"].isDouble())
+        return false;
+    const double v = data["version"].toDouble();
+    return v == 1.0 || v == double(version);
 }
 RunState RunRecord::state() const {
     return runStateFromKey(data["status"].toString());
@@ -72,6 +77,22 @@ std::optional<int> RunRecord::exitCode() const {
     if (!data.contains("exit_code"))
         return std::nullopt;
     return data["exit_code"].toInt();
+}
+std::optional<int> RunRecord::charge() const {
+    if (!data["charge"].isDouble())
+        return std::nullopt;
+    return data["charge"].toInt();
+}
+std::optional<int> RunRecord::multiplicity() const {
+    if (!data["multiplicity"].isDouble())
+        return std::nullopt;
+    return data["multiplicity"].toInt();
+}
+std::optional<CalculationSignature> RunRecord::signature() const {
+    const auto stored = data["signature"].toObject();
+    if (stored.isEmpty())
+        return std::nullopt;
+    return CalculationSignature::fromJson(stored);
 }
 RunSummary RunRecord::summary() const {
     const auto stored = data["summary"].toObject();
@@ -115,7 +136,10 @@ QJsonObject readRunRecord(const QString &directory, RecordCheck check) {
     if (check == RecordCheck::Complete)
         bytes = readJobFile(directory, JobFile::record, recordLimit);
     else {
-        QFile file(jobFile(directory, JobFile::record));
+        const auto recordPath = jobFile(directory, JobFile::record);
+        if (QFileInfo(recordPath).isSymLink())
+            fail(tr("通常のファイルを指定してください: %1").arg(QString(JobFile::record)));
+        QFile file(recordPath);
         if (!file.open(QIODevice::ReadOnly))
             fail(QString(JobFile::record) + ": " + file.errorString());
         if (file.size() > recordLimit)
@@ -125,7 +149,7 @@ QJsonObject readRunRecord(const QString &directory, RecordCheck check) {
     const RunRecord record(parseJson(bytes));
     const auto &m = record.json();
     if (!record.supported())
-        fail(tr("未対応の実行記録です（MolForma NWChem version 1が必要です）。"));
+        fail(tr("未対応の実行記録です（MolForma NWChem version 1〜2が必要です）。"));
     if (check != RecordCheck::Complete)
         return m;
     const auto state = record.state();

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include "nwchem/execution_environment.h"
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QMap>
@@ -25,7 +26,8 @@ class ExecutionForm : public QWidget {
     // <prefix>AddEnvironment and <prefix>RemoveEnvironment.
     ExecutionForm(Scope scope, const QString &prefix, QWidget *parent = nullptr);
     // Shows the settings without emitting changed().
-    void setSettings(const QJsonObject &settings);
+    void setSettings(const QJsonObject &settings,
+                     const ExecutionEnvironment &environment = executionEnvironment());
     // Emits the rows of the environment table if they were edited since they were shown.
     void commitEnvironment();
     // The control of a setting, the environment table for "environment".

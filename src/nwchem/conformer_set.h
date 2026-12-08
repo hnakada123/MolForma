@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "editing/chemistry.h"
+#include "nwchem/run_state.h"
 #include "results/energy_profile.h"
 #include "results/result_loader.h"
 #include <functional>
+#include <optional>
 
 namespace mf {
 struct ConformerOptions {
@@ -12,15 +14,31 @@ struct ConformerOptions {
     bool frequencies = false;
     ThermalOptions thermal;
 };
+struct ConformerEntry {
+    QString name;
+    bool selected = true;
+    Document geometry;
+    QString forceField;
+    std::optional<double> forceFieldKcal;
+    QString job;
+    std::optional<RunState> state;
+    QString error;
+    QJsonObject result;
+    QJsonObject spectra;
+    QJsonObject extra;
+};
 struct ConformerAnalysis {
     QJsonArray rows;    // Population rows with an "entry" index into the set.
     QJsonArray spectra; // Weighted members for averagedSpectrum.
 };
-// The version-1 conformer set, including its job associations and cancellable result reads.
-// No widgets: callers supply enqueueing and path access policy at the application boundary.
+// The conformer set (version-2 serialization with automatic v1 migration), including its job
+// associations and cancellable result reads. No widgets: callers supply enqueueing and path access
+// policy at the application boundary.
 class ConformerSet : public QObject {
     Q_OBJECT
   public:
+    static constexpr const char *format = "molforma-conformer-set";
+    static constexpr int version = 2;
     using Enqueue = std::function<QStringList(const QVector<Document> &, bool)>;
     using CheckPath = std::function<void(const QString &)>;
     explicit ConformerSet(QObject *parent = nullptr);
@@ -30,7 +48,7 @@ class ConformerSet : public QObject {
     const Document &original() const {
         return base;
     }
-    const QJsonArray &entries() const {
+    const QVector<ConformerEntry> &entries() const {
         return items;
     }
     const ConformerOptions &options() const {
@@ -54,7 +72,7 @@ class ConformerSet : public QObject {
   private:
     Document base, pendingOriginal;
     QJsonObject extra;
-    QJsonArray items;
+    QVector<ConformerEntry> items;
     ConformerOptions settings;
     ResultLoader loader;
     QVector<int> pending;

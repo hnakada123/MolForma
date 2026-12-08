@@ -7,11 +7,6 @@ namespace mf {
 // Portable, versioned JSON containing the NWChem output and optional NMR reference/display settings.
 // Embedded logs are data only: no paths are followed and no calculations are executed.
 ResultData readResultBundle(const QByteArray &bytes, const QString &source);
-struct NmrDisplay {
-    QJsonObject references, parameters;
-    QString referenceName;
-    bool automaticWidth = true;
-};
 std::optional<NmrDisplay> resultNmrDisplay(const ResultData &result);
 // Apply a saved NMR presentation, with explicit overrides (including a different nucleus).
 QJsonObject resultSpectrumParameters(const ResultData &result, const QJsonObject &overrides = {});

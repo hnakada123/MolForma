@@ -4,6 +4,7 @@
 #include "foundation/i18n.h"
 #include "nwchem/execution_settings.h"
 #include "nwchem/nwchem.h"
+#include "nwchem/nwchem_config.h"
 #include "nwchem/run_process.h"
 #include "nwchem/run_record.h"
 #include "results/nwchem_log.h"
@@ -12,6 +13,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QLockFile>
 #include <QRegularExpression>
 #include <cmath>
 
@@ -69,17 +71,35 @@ QString historyStatus(RunState state, bool owned, bool orphaned) {
         return runStateName(state);
     }
 }
-QString historyEnergyMethod(const QString &method) {
-    const QString bsse = "・BSSE補正"; // i18n-exempt (as stored in run.json)
-    return method.endsWith(bsse) ? tr("%1・BSSE補正").arg(method.chopped(bsse.size())) : method;
+QString historyEnergyMethod(const QString &method, const QString &source) {
+    const QString bsse = "・BSSE補正"; // i18n-exempt (legacy v1 run.json format)
+    if (method.endsWith(bsse))
+        return tr("%1・BSSE補正").arg(method.chopped(bsse.size()));
+    if (source == "bsse_corrected" && !method.isEmpty())
+        return tr("%1・BSSE補正").arg(method);
+    return method;
 }
 HistoryEntry readHistoryEntry(const QString &directory) {
     HistoryEntry e;
     e.directory = QDir::cleanPath(QFileInfo(directory).absoluteFilePath());
     e.name = QFileInfo(e.directory).fileName();
+    QJsonObject calculation;
+    std::optional<Document> loadedProject;
+    auto projectDocument = [&]() -> const Document * {
+        if (!loadedProject) {
+            try {
+                loadedProject = Document::fromProject(
+                    parseJson(readJobFile(e.directory, JobFile::project, projectLimit)));
+            } catch (const std::exception &) {
+                return nullptr;
+            }
+        }
+        return &*loadedProject;
+    };
     try {
         e.manifest = manifest(e.directory);
-        e.status = RunRecord(e.manifest).state();
+        const RunRecord rec(e.manifest);
+        e.status = rec.state();
         e.created = QDateTime::fromString(e.manifest["created_at"].toString(), Qt::ISODateWithMs);
         if (!e.created.isValid())
             e.warnings << tr("作成日時を読めません。");
@@ -88,14 +108,12 @@ HistoryEntry readHistoryEntry(const QString &directory) {
             e.seconds = qint64(seconds);
         e.valid = true;
         e.orphaned = runStateActive(e.status) && executionRunGone(e.manifest);
-        auto calculation = e.manifest["calculation"].toObject();
+        calculation = e.manifest["calculation"].toObject();
         if (calculation.isEmpty()) {
             const auto project = parseJson(readJobFile(e.directory, JobFile::project, projectLimit));
-            calculation = project["document"].toObject()["nwchem"].toObject();
-            auto defaults = nwchemDefaults();
-            for (auto i = calculation.begin(); i != calculation.end(); ++i)
-                defaults[i.key()] = i.value();
-            calculation = defaults;
+            calculation = nwchemConfigFromJson(project["document"].toObject()["nwchem"].toObject()).raw;
+        } else {
+            calculation = nwchemConfigFromJson(calculation).raw;
         }
         // The calculation name; under the default name, a title of the user's tells the jobs apart.
         const auto name = calculation["start"].toString(), title = calculation["title"].toString().trimmed();
@@ -121,6 +139,22 @@ HistoryEntry readHistoryEntry(const QString &directory) {
             e.formula =
                 Document::fromProject(parseJson(readJobFile(e.directory, JobFile::project, projectLimit)))
                     .formula();
+        e.charge = rec.charge();
+        e.multiplicity = rec.multiplicity();
+        if (auto sig = rec.signature()) {
+            e.signature = std::move(*sig);
+            if (!e.charge)
+                e.charge = e.signature->charge;
+            if (!e.multiplicity)
+                e.multiplicity = e.signature->multiplicity;
+        } else if (const auto *doc = projectDocument()) {
+            e.signature = calculationSignature(*doc);
+            e.charge = doc->charge();
+            e.multiplicity = doc->multiplicity();
+        } else if (!calculation.isEmpty()) {
+            e.signature = calculationSignatureFromSettings(calculation, e.formula, e.charge, e.multiplicity,
+                                                           false, false);
+        }
     } catch (const std::exception &error) {
         e.warnings << QString::fromUtf8(error.what());
     }
@@ -132,6 +166,7 @@ HistoryEntry readHistoryEntry(const QString &directory) {
     if (const auto summary = RunRecord(e.manifest).summary(); summary.energy) {
         e.energy = summary.energy;
         e.energyMethod = summary.energyMethod;
+        e.energySource = summary.energySource;
     } else if (QFileInfo::exists(jobFile(e.directory, JobFile::output))) {
         // Older records and unfinished runs: the last energy in the end of the log (whole lines only).
         try {
@@ -148,6 +183,8 @@ HistoryEntry readHistoryEntry(const QString &directory) {
             e.warnings << QString::fromUtf8(error.what());
         }
     }
+    if (e.signature)
+        e.signature->energyKind = canonicalEnergyKind(e.energyMethod, e.energySource);
     return e;
 }
 QJsonObject nwchemLogSummary(const QString &path, std::optional<double> *wallSeconds) {
@@ -173,17 +210,24 @@ QJsonObject nwchemLogSummary(const QString &path, std::optional<double> *wallSec
     if (wallSeconds)
         *wallSeconds = energy.wallSeconds();
     QJsonObject summary{{"normal_termination", energy.normalTermination()}};
-    if (const auto e = energy.energy(); !e.isEmpty()) {
-        summary["energy"] = e["hartree"];
-        // Stored in run.json and compared between jobs, so it stays the same in every language;
-        // the history translates it where it shows it.
-        summary["energy_method"] =
-            e["method"].toString() + (e["source"] == "bsse_corrected" ? "・BSSE補正" : ""); // i18n-exempt
-        summary["energy_source"] = e["source"];
+    if (const auto e = energy.energy()) {
+        summary["energy"] = e->hartree;
+        // Language-neutral energy method and source; display layers translate BSSE via historyEnergyMethod().
+        summary["energy_method"] = e->method;
+        summary["energy_source"] = resultEnergySourceName(e->source);
     }
     return summary;
 }
 void repairHistoryEntry(const QString &directory) {
+    const auto lockPath = jobFile(directory, JobFile::supervisorLock);
+    if (QFileInfo(lockPath).isSymLink())
+        fail(
+            tr("実行中の可能性がある記録は修復できません（このPCで記録され、プロセスが終了したものだけ）。"));
+    QLockFile lock(lockPath);
+    lock.setStaleLockTime(0);
+    if (!lock.tryLock(0))
+        fail(
+            tr("実行中の可能性がある記録は修復できません（このPCで記録され、プロセスが終了したものだけ）。"));
     auto m = manifest(directory);
     if (!runStateActive(RunRecord(m).state()) || !executionRunGone(m))
         fail(
@@ -310,7 +354,7 @@ QString historyCsv(const QVector<HistoryEntry> &entries) {
                            runStateKey(e.status),
                            e.seconds < 0 ? "" : QString::number(e.seconds),
                            e.energy ? QString::number(*e.energy, 'g', 16) : "",
-                           historyEnergyMethod(e.energyMethod),
+                           historyEnergyMethod(e.energyMethod, e.energySource),
                            e.directory,
                            e.formula,
                            e.memo};

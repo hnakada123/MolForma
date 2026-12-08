@@ -15,7 +15,7 @@ int integer(QStringView text, int minimum, int maximum);
 Vec point(const QStringList &words, int start, double scale = 1);
 QString symbol(int atomicNumber);
 Atom atom(QString tag, const Vec &position);
-void addFrame(ResultData &result, Document document, const QString &label);
+void addFrame(ResultData &result, Document document, const QString &label, bool inferNow = false);
 QByteArray boundedRead(const QString &path);
 // XYZ structures, also embedded in MOLDEN files.
 void xyz(ResultData &result, const QStringList &lines);

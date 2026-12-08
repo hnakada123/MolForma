@@ -2,8 +2,9 @@
 #include "nwchem/nwchem_output.h"
 #include "foundation/i18n.h"
 #include "model/geometry.h"
-#include "nwchem/input_builder.h"
 #include "nwchem/nwchem_advanced.h"
+#include "nwchem/nwchem_config.h"
+#include "nwchem/nwchem_deck.h"
 #include "nwchem/nwchem_plan.h"
 #include <QDir>
 #include <QLocale>
@@ -15,23 +16,29 @@ namespace {
 QString number(double value) {
     return QString::number(value, 'g', QLocale::FloatingPointShortest);
 }
+int orbitalForSpin(const NwchemConfig &cfg, int alpha, int beta) {
+    const auto &vis = cfg.advanced.visualization;
+    if (vis.cubeOrbital.value_or(QString()) == "index")
+        return vis.cubeIndex.value_or(0);
+    const int homo = vis.cubeSpin.value_or(QString()) == "beta" ? beta : alpha;
+    return homo + (vis.cubeOrbital.value_or(QString()) == "lumo" ? 1 : 0);
+}
 int orbital(const Document &d, const NwchemValidation &v) {
-    const auto a = nwchemAdvanced(d);
-    if (a["cube_orbital"] == "index")
-        return a["cube_index"].toInt();
-    const int homo = a["cube_spin"] == "beta" ? v.beta : v.alpha;
-    return homo + (a["cube_orbital"] == "lumo" ? 1 : 0);
+    return orbitalForSpin(nwchemConfig(d), v.alpha, v.beta);
+}
+QString cubeNameForSpin(const NwchemConfig &cfg, int alpha, int beta) {
+    const auto &vis = cfg.advanced.visualization;
+    if (vis.cubeFilename)
+        return *vis.cubeFilename;
+    QString suffix = vis.cubeType.value_or("density");
+    if (suffix == "orbital")
+        suffix = vis.cubeSpin.value_or("alpha") + "_mo" + QString::number(orbitalForSpin(cfg, alpha, beta));
+    else if (nwchemCubeExcited(suffix))
+        suffix = suffix.section('_', 0, 0) + "_root" + QString::number(vis.cubeRoot.value_or(1));
+    return cfg.start + '_' + suffix + ".cube";
 }
 QString cubeName(const Document &d, const NwchemValidation &v) {
-    const auto a = nwchemAdvanced(d);
-    if (a.contains("cube_filename"))
-        return a["cube_filename"].toString();
-    QString suffix = a["cube_type"].toString("density");
-    if (suffix == "orbital")
-        suffix = a["cube_spin"].toString("alpha") + "_mo" + QString::number(orbital(d, v));
-    else if (nwchemCubeExcited(suffix))
-        suffix = suffix.section('_', 0, 0) + "_root" + QString::number(nwchemCubeRoot(d));
-    return nwchemSettings(d)["start"].toString() + '_' + suffix + ".cube";
+    return cubeNameForSpin(nwchemConfig(d), v.alpha, v.beta);
 }
 // A file NWChem writes into permanent_dir, as DPLOT reads it (see the vectors in nwchemOutputLines).
 QString dplotFile(const Document &d, const QString &name) {
@@ -180,85 +187,140 @@ void validateNwchemOutput(const Document &d, NwchemValidation &v) {
                     tr("CUBE・MOLDENと出力movecsには別のファイル名を指定してください。"));
     v.errors.removeDuplicates();
 }
-void nwchemOutputLines(NwchemInputBuilder &out, NwchemTaskCursor &tasks, const Document &d,
-                       const NwchemValidation &v) {
-    const auto a = nwchemAdvanced(d), s = nwchemSettings(d);
-    if (!a["cube_output"].toBool() && !a["molden_output"].toBool())
+void nwchemOutputDeck(NwchemDeck &deck, const Document &d, const NwchemConfig &cfg,
+                      const ResolvedCalculation &resolved, bool hasPriorProperties, bool planOnly) {
+    const auto &vis = cfg.advanced.visualization;
+    if (!vis.cubeOutput && !vis.moldenOutput)
         return;
-    const NwchemCalculation calculation(s);
+    const auto calculation = cfg.calculation();
     const auto theory = calculation.dft() ? QString("dft") : QString("scf");
     // DPLOT resolves the same vector path repeatedly for orbital views. Explicit ./ or absolute
     // paths bypass that resolver, avoiding a repeated relative permanent_dir prefix (NWChem 7.3.1).
-    auto vectors = nwchemPermanentFile(d, a["vectors_output"].toString(s["start"].toString() + ".movecs"));
+    auto vectors = nwchemPermanentFile(d, cfg.advanced.files.vectorsOutput.value_or(cfg.start + ".movecs"));
     if (!QDir::isAbsolutePath(vectors))
         vectors.prepend("./");
-    out.append("\n# Visualization of the " + theory + " reference orbitals\n");
-    if (calculation.frequencies())
-        out.advancedTask(tasks, NwchemTaskPhase::Output, {"molden_output", "cube_output"}, "visualization");
-    // The property blocks of the tasks before these: MOLDEN output clears their requests first.
-    const bool properties = !tasks.plan.commands(NwchemTaskPhase::Properties).isEmpty() ||
-                            !tasks.plan.commands(NwchemTaskPhase::Grids).isEmpty();
-    if (a["molden_output"].toBool()) {
-        if (properties)
-            out.advancedBlock("unset", "\nunset prop:*\n", {"molden_output"}, "visualization");
-        NwchemInputBuilder body;
-        body.sourced(QString(properties ? "property\n" : "\nproperty\n") + "  vectors \"" + vectors +
-                         "\"\n  moldenfile\n",
-                     {"molden_output", "vectors_output"}, true);
-        body.sourced("  molden_norm " + a["molden_norm"].toString("nwchem") + "\n",
-                     {"molden_output", "molden_norm"}, true);
-        body.sourced("end\n", {"molden_output"}, true);
-        out.block("property", body.result, {}, "visualization");
-        out.advancedTask(tasks, NwchemTaskPhase::Output, {"molden_output"}, "visualization");
+
+    if (!planOnly) {
+        deck.items << DeckLine{""} << DeckLine{"# Visualization of the " + theory + " reference orbitals"};
     }
-    if (a["cube_output"].toBool()) {
-        NwchemInputBuilder body;
-        // A density matrix takes the place of the orbitals.
-        if (nwchemCubeGradient(d))
-            body.sourced("\ndplot\n", {"cube_output"}, true);
-        else
-            body.sourced("\ndplot\n  vectors \"" + vectors + "\"\n", {"cube_output", "vectors_output"}, true);
-        body.sourced("  limitxyz units angstrom\n", {"cube_output"}, true);
-        const auto grid = nwchemCubeGrid(d);
-        for (int axis = 0; axis < 3; ++axis) {
-            const auto key = QString("cube_%1").arg(QString("xyz")[axis]);
-            QStringList keys{"cube_output"};
-            if (a.contains(key))
-                keys << key;
-            else
-                keys << "cube_padding" << "cube_divisions";
-            body.sourced("    " + number(grid.minimum[axis]) + ' ' + number(grid.maximum[axis]) + ' ' +
-                             QString::number(grid.divisions[axis]) + '\n',
-                         keys, true);
+    if (calculation.frequencies()) {
+        deck.items << DeckTask{.phase = NwchemTaskPhase::Output,
+                               .command = "task " + theory + " energy",
+                               .advanced = true,
+                               .group = "visualization",
+                               .settingKeys = {"molden_output", "cube_output"}};
+    }
+    if (vis.moldenOutput) {
+        if (!planOnly) {
+            if (hasPriorProperties) {
+                deck.items << DeckBlock{.keyword = "unset",
+                                        .group = "visualization",
+                                        .lines = {DeckLine{"unset prop:*", true, false, {"molden_output"}}},
+                                        .leadingBlank = true};
+            }
+            DeckBlock prop;
+            prop.keyword = "property";
+            prop.group = "visualization";
+            prop.leadingBlank = !hasPriorProperties;
+            prop.lines << DeckLine{"property", true, false, {"molden_output", "vectors_output"}}
+                       << DeckLine{"  vectors \"" + vectors + "\"",
+                                   true,
+                                   false,
+                                   {"molden_output", "vectors_output"}}
+                       << DeckLine{"  moldenfile", true, false, {"molden_output", "vectors_output"}}
+                       << DeckLine{"  molden_norm " + vis.moldenNorm.value_or("nwchem"),
+                                   true,
+                                   false,
+                                   {"molden_output", "molden_norm"}}
+                       << DeckLine{"end", true, false, {"molden_output"}};
+            deck.items << std::move(prop);
         }
-        const auto type = a["cube_type"].toString("density");
-        const auto start = s["start"].toString();
-        // An excited state: the transition density from TDDFT's CI vectors (of the singlets of a closed
-        // shell), or the density matrices a TDDFT gradient wrote (start.dmat, start.diffdmat).
-        if (type == "transition_density")
-            body.sourced("  civecs \"" +
-                             dplotFile(d, start + (v.reference == "rhf" ? ".civecs_singlet" : ".civecs")) +
-                             "\"\n  root " + QString::number(nwchemCubeRoot(d)) + '\n',
-                         {"cube_output", "cube_type", "cube_root"}, true);
-        else if (type == "excited_density" || type == "difference_density")
-            body.sourced("  densmat \"" +
-                             dplotFile(d, start + (type == "excited_density" ? ".dmat" : ".diffdmat")) +
-                             "\"\n",
-                         {"cube_output", "cube_type", "cube_root"}, true);
-        const QMap<QString, QString> spins{
-            {"density", "total"},           {"alpha_density", "alpha"},      {"beta_density", "beta"},
-            {"spin_density", "spindens"},   {"transition_density", "total"}, {"excited_density", "total"},
-            {"difference_density", "total"}};
-        body.sourced("  spin " + (type == "orbital" ? a["cube_spin"].toString("alpha") : spins.value(type)) +
-                         '\n',
-                     {"cube_output", "cube_type", "cube_spin"}, true);
-        if (type == "orbital")
-            body.sourced("  orbitals view; 1; " + QString::number(orbital(d, v)) + '\n',
-                         {"cube_output", "cube_orbital", "cube_index"}, true);
-        body.sourced("  gaussian\n  output " + cubeName(d, v) + "\nend\n", {"cube_output", "cube_filename"},
-                     true);
-        out.block("dplot", body.result, {}, "visualization");
-        out.advancedTask(tasks, NwchemTaskPhase::Output, {"cube_output"}, "visualization");
+        deck.items << DeckTask{.phase = NwchemTaskPhase::Output,
+                               .command = "task " + theory + " property",
+                               .advanced = true,
+                               .group = "visualization",
+                               .settingKeys = {"molden_output"}};
+    }
+    if (vis.cubeOutput) {
+        if (!planOnly) {
+            const auto &a = cfg.advanced.rawOverrides;
+            DeckBlock dplot;
+            dplot.keyword = "dplot";
+            dplot.group = "visualization";
+            dplot.leadingBlank = true;
+            if (nwchemCubeGradient(d)) {
+                dplot.lines << DeckLine{"dplot", true, false, {"cube_output"}};
+            } else {
+                dplot.lines << DeckLine{"dplot", true, false, {"cube_output", "vectors_output"}}
+                            << DeckLine{"  vectors \"" + vectors + "\"",
+                                        true,
+                                        false,
+                                        {"cube_output", "vectors_output"}};
+            }
+            dplot.lines << DeckLine{"  limitxyz units angstrom", true, false, {"cube_output"}};
+            const auto grid = nwchemCubeGrid(d);
+            for (int axis = 0; axis < 3; ++axis) {
+                const auto key = QString("cube_%1").arg(QString("xyz")[axis]);
+                QStringList keys{"cube_output"};
+                if (a.contains(key))
+                    keys << key;
+                else
+                    keys << "cube_padding" << "cube_divisions";
+                dplot.lines << DeckLine{"    " + number(grid.minimum[axis]) + ' ' +
+                                            number(grid.maximum[axis]) + ' ' +
+                                            QString::number(grid.divisions[axis]),
+                                        true, false, keys};
+            }
+            const auto type = vis.cubeType.value_or("density");
+            const auto &start = cfg.start;
+            if (type == "transition_density") {
+                const QStringList keys{"cube_output", "cube_type", "cube_root"};
+                dplot.lines << DeckLine{"  civecs \"" +
+                                            dplotFile(d, start + (resolved.referenceKey == "rhf"
+                                                                      ? ".civecs_singlet"
+                                                                      : ".civecs")) +
+                                            "\"",
+                                        true, false, keys}
+                            << DeckLine{"  root " + QString::number(nwchemCubeRoot(d)), true, false, keys};
+            } else if (type == "excited_density" || type == "difference_density") {
+                dplot.lines << DeckLine{
+                    "  densmat \"" +
+                        dplotFile(d, start + (type == "excited_density" ? ".dmat" : ".diffdmat")) + "\"",
+                    true,
+                    false,
+                    {"cube_output", "cube_type", "cube_root"}};
+            }
+            const QMap<QString, QString> spins{
+                {"density", "total"},           {"alpha_density", "alpha"},      {"beta_density", "beta"},
+                {"spin_density", "spindens"},   {"transition_density", "total"}, {"excited_density", "total"},
+                {"difference_density", "total"}};
+            dplot.lines << DeckLine{
+                "  spin " + (type == "orbital" ? vis.cubeSpin.value_or("alpha") : spins.value(type)),
+                true,
+                false,
+                {"cube_output", "cube_type", "cube_spin"}};
+            if (type == "orbital") {
+                dplot.lines << DeckLine{
+                    "  orbitals view; 1; " +
+                        QString::number(orbitalForSpin(cfg, resolved.alphaElectrons, resolved.betaElectrons)),
+                    true,
+                    false,
+                    {"cube_output", "cube_orbital", "cube_index"}};
+            }
+            dplot.lines << DeckLine{"  gaussian", true, false, {"cube_output", "cube_filename"}}
+                        << DeckLine{"  output " +
+                                        cubeNameForSpin(cfg, resolved.alphaElectrons, resolved.betaElectrons),
+                                    true,
+                                    false,
+                                    {"cube_output", "cube_filename"}}
+                        << DeckLine{"end", true, false, {"cube_output", "cube_filename"}};
+            deck.items << std::move(dplot);
+        }
+        deck.items << DeckTask{.phase = NwchemTaskPhase::Output,
+                               .command = "task dplot",
+                               .advanced = true,
+                               .group = "visualization",
+                               .settingKeys = {"cube_output"}};
     }
 }
 } // namespace mf

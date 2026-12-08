@@ -33,4 +33,6 @@ QString stopRequest(const QString &directory);
 // run_process.cpp: ends the process group of a run (Unix), or the whole tree of its first process
 // (Windows).
 void signalGroup(qint64 group, bool force);
+// run_process.cpp: true when an active supervisor currently holds JobFile::supervisorLock.
+bool supervisorLockActive(const QString &directory);
 } // namespace mf::execution_detail

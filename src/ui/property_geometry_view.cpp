@@ -230,15 +230,21 @@ void PropertyGeometryView::refresh() {
         view->setSurface({});
         if (data.frames.isEmpty())
             return;
-        const auto d = resultDipole(data);
-        const auto p = data.properties["polarizability"].toObject();
-        if (dipole->isChecked() && tensor->isChecked() && d && !p.isEmpty() &&
-            d->geometry != p["geometry"].toString())
+        const auto &d = data.dipole;
+        const auto &p = data.polarizability;
+        const Document *dipoleGeom = resultDipoleGeometry(data);
+        const Document *polarGeom = resultPolarizabilityGeometry(data);
+        const auto sameGeometry = [](const Document *a, const Document *b) {
+            if (a == b)
+                return true;
+            if (!a || !b)
+                return !a && !b;
+            return a->xyz() == b->xyz();
+        };
+        if (dipole->isChecked() && tensor->isChecked() && d && p && !sameGeometry(dipoleGeom, polarGeom))
             fail(tr("双極子と分極率の座標が異なります。一方だけを選択してください。"));
-        const auto geometry = tensor->isChecked() && !p.isEmpty() ? p["geometry"].toString()
-                              : d                                 ? d->geometry
-                                                                  : QString();
-        const auto molecule = geometry.isEmpty() ? data.frames.last().molecule : Document::fromXyz(geometry);
+        const Document *chosen = tensor->isChecked() && p ? polarGeom : d ? dipoleGeom : nullptr;
+        const auto &molecule = chosen ? *chosen : data.frames.last().molecule;
         view->setDocument(molecule);
         Vec center = Vec::Zero();
         const auto &atoms = molecule.atoms();
@@ -252,8 +258,8 @@ void PropertyGeometryView::refresh() {
             arrows.append({center, vector * 2.541746473 * dipoleScale->value()});
             values << tr("双極子: %1 D").arg(vector.norm() * 2.541746473, 0, 'g', 7);
         }
-        if (tensor->isChecked() && !p.isEmpty()) {
-            const auto principal = polarizabilityAxes(p["tensor"].toArray());
+        if (tensor->isChecked() && p) {
+            const auto principal = polarizabilityAxes(p->tensor);
             const Vec radii = principal.values.cwiseSqrt() * tensorScale->value();
             for (int k = 0; k < 3; ++k) {
                 const Vec v = principal.axes.col(k) * radii[k];
@@ -272,7 +278,7 @@ void PropertyGeometryView::refresh() {
                           .arg(principal.values[0], 0, 'g', 6)
                           .arg(principal.values[1], 0, 'g', 6)
                           .arg(principal.values[2], 0, 'g', 6)
-                          .arg(p["frequency"].toDouble(), 0, 'g', 6);
+                          .arg(p->frequency.value_or(0), 0, 'g', 6);
         }
         view->setArrows(arrows);
         view->setOverlayLines(lines);

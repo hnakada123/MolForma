@@ -14,6 +14,20 @@
 
 namespace mf {
 using namespace result_detail;
+void ensureFrameBonds(ResultFrame &frame) {
+    if (frame.bondsInferred)
+        return;
+    if (frame.molecule.bonds().isEmpty() && !frame.molecule.isEmpty())
+        frame.molecule.inferBonds();
+    frame.bondsInferred = true;
+}
+Document frameWithBonds(const ResultFrame &frame) {
+    if (frame.bondsInferred || !frame.molecule.bonds().isEmpty() || frame.molecule.isEmpty())
+        return frame.molecule;
+    auto copy = frame.molecule;
+    copy.inferBonds();
+    return copy;
+}
 ResultData readResult(const QString &path, double iso, int dataset, int orbital, const QString &normalization,
                       int orbitalDivisions, const QString &cacheFolder) {
     if (!std::isfinite(iso) || iso <= 0 || iso > 1e6)
@@ -85,7 +99,7 @@ ResultData readResult(const QString &path, double iso, int dataset, int orbital,
         if (!text.contains("normal") || !text.contains("Raman Scattering Plot") ||
             !text.contains("S [Ang**4/amu]"))
             fail(tr("通常ラマンの出力ファイルを認識できません。"));
-        QJsonArray peaks;
+        QVector<ResultRaman> peaks;
         bool table = false;
         QSet<int> seen;
         for (const auto &line : lines) {
@@ -94,7 +108,7 @@ ResultData readResult(const QString &path, double iso, int dataset, int orbital,
                 continue;
             }
             if (line.contains("Excitation wavelength"))
-                r.properties["raman_wavelength_nm"] = logNumber(words(line).value(2));
+                r.ramanWavelengthNm = logNumber(words(line).value(2));
             const auto tokens = words(line);
             if (!table || tokens.isEmpty() || line.trimmed().startsWith('-'))
                 continue;
@@ -107,12 +121,11 @@ ResultData readResult(const QString &path, double iso, int dataset, int orbital,
                 peaks.size() >= 4096)
                 fail(tr("通常ラマンのピーク表が不正です。"));
             seen.insert(index);
-            peaks.append(
-                QJsonObject{{"raman_index", index}, {"frequency", *frequency}, {"activity", *activity}});
+            peaks.append(ResultRaman{index, *frequency, *activity, std::nullopt});
         }
         if (peaks.isEmpty())
             fail(tr("通常ラマンのピーク表がありません。"));
-        r.properties["raman"] = peaks;
+        r.raman = std::move(peaks);
     } else if (suffix == "xyz") {
         r.format = "XYZ";
         xyz(r, lines);

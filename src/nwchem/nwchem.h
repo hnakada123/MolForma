@@ -29,6 +29,9 @@ enum class NwchemTask {
 // The kind of calculation that settings describe, read once from their "method" and "task"; values
 // MolForma does not offer are Unknown and take part in nothing.
 struct NwchemCalculation {
+    NwchemCalculation() = default;
+    NwchemCalculation(NwchemMethod m, NwchemTask t, bool relaxed = false)
+        : method(m), task(t), relaxedScan(relaxed) {}
     explicit NwchemCalculation(const QJsonObject &settings);
     NwchemMethod method = NwchemMethod::Unknown;
     NwchemTask task = NwchemTask::Unknown;

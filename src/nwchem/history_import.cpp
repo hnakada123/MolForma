@@ -4,6 +4,7 @@
 #include "nwchem/execution_settings.h"
 #include "nwchem/history.h"
 #include "nwchem/nwchem.h"
+#include "nwchem/nwchem_config.h"
 #include "nwchem/nwchem_import.h"
 #include "nwchem/run_record.h"
 #include "results/nwchem_log.h"
@@ -104,6 +105,7 @@ Document firstStructure(const QString &path) {
     }
     if (result.frames.isEmpty())
         fail(tr("ログに構造がなく、NWChemの入力（同じ名前の .nw）も読めません。"));
+    ensureFrameBonds(result.frames.first());
     return result.frames.first().molecule;
 }
 QString importLog(const QString &path, const QString &root) {
@@ -180,6 +182,9 @@ QString importLog(const QString &path, const QString &root) {
                                {"project_directory", folder.absolutePath()},
                                {"calculation", nwchemSettings(d)},
                                {"formula", d.formula()},
+                               {"charge", d.charge()},
+                               {"multiplicity", d.multiplicity()},
+                               {"signature", calculationSignature(d).toJson()},
                                {"timeout_seconds", 0},
                                {"input_sha256", digest(inputBytes)},
                                {"project_sha256", digest(project)},

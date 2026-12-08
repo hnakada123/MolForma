@@ -5,9 +5,40 @@
 #include <QJsonObject>
 #include <QMap>
 #include <QVector>
+#include <cstdint>
 #include <optional>
 
 namespace mf {
+enum class ExecutionMode : uint8_t { Mpi, Direct, Unknown };
+enum class JobScriptKind : uint8_t { None, Shell, Slurm, Pbs, Unknown };
+
+struct EnvOverride {
+    bool enabled = true;
+    QString name, value;
+    QJsonObject extra;
+    bool operator==(const EnvOverride &) const = default;
+};
+
+// Typed view of the 14 per-document execution settings (nwchem_execution) and machine-wide defaults.
+struct ExecutionConfig {
+    QString executable = "nwchem";
+    ExecutionMode mode = ExecutionMode::Mpi;
+    QString launcher = "mpirun";
+    int mpiRanks = 2;
+    int ompThreads = 1;
+    int blasThreads = 1;
+    QString ompStacksize;
+    QString jobRoot;
+    QString referenceDirectory;
+    int timeoutSeconds = 0;
+    QVector<EnvOverride> environment;
+    JobScriptKind jobScript = JobScriptKind::None;
+    QString jobQueue;
+    QString remote;
+    QJsonObject unknown;
+    QJsonObject raw;
+    bool operator==(const ExecutionConfig &) const = default;
+};
 // The machine-wide part of running calculations has its one owner here: what this computer's
 // Preferences keep of it (model/settings.h names the keys), the functions that read and save each part,
 // and the snapshot of all of it that the checks and generators of a run are given. No other code of this
@@ -45,6 +76,8 @@ struct ExecutionEnvironment {
     // executionPreferences(): the network locations a document may name without the user having chosen
     // them elsewhere (untrustedNetworkPath).
     QJsonObject preferences;
+    // Typed form of preferences (machine-wide defaults for new documents).
+    ExecutionConfig defaults;
     // remoteHosts(): the destinations of remote runs.
     QVector<RemoteHost> remotes;
     // executionJobPrelude(): the lines of every job script before NWChem starts.

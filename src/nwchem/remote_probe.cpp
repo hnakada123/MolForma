@@ -29,7 +29,7 @@ void RemoteProbe::start(const RemoteHost &host, const QString &prelude, const QS
         return;
     }
     nonce = newNonce();
-    QString script = scriptStart(nonce);
+    QString script = localePreamble() + scriptStart(nonce);
     // As the job script prepares NWChem: the lines of Preferences, then those of the destination.
     if (!prelude.isEmpty())
         script += prelude + '\n';

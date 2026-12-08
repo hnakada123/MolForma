@@ -10,6 +10,7 @@
 #include "results/result_bundle.h"
 #include "results/result_files.h"
 #include "results/result_path.h"
+#include "results/result_properties.h"
 #include "results/result_summary.h"
 #include "results/spectrum.h"
 #include "ui/calculation_panel.h"
@@ -637,12 +638,12 @@ class ResultsTest : public QObject, ResultFiles {
                     // The stored title of an earlier point may be printed again later.
                     "MolForma scan 1/2 bond 1 2 = 1\n";
         auto r = readResult(save("scan.out", scan));
-        const auto points = r.properties["scan"].toArray();
+        const auto &points = r.scan;
         QCOMPARE(points.size(), 2);
-        QCOMPARE(points[1].toObject()["energy"].toDouble(), -76.12);
-        QCOMPARE(points[1].toObject()["value"].toDouble(), 1.1);
-        QCOMPARE(points[1].toObject()["coordinate"].toString(), QString("bond 1 2"));
-        QCOMPARE(points[1].toObject()["frame"].toInt(), 1);
+        QCOMPARE(points[1].energy, -76.12);
+        QCOMPARE(points[1].value, 1.1);
+        QCOMPARE(points[1].coordinate, QString("bond 1 2"));
+        QCOMPARE(points[1].frame.value_or(-1), 1);
         QVERIFY(r.frames[1].label.startsWith("スキャン 2"));
         // IRC: the transition state before the path, then forward and backward points.
         const QString irc =
@@ -653,14 +654,15 @@ class ResultsTest : public QObject, ResultFiles {
             "&    0     -92.79334658  0.14062  0.14062  0.00693  0.01296   -1.29D-03\n" +
             "      IRC Optimization converged\n";
         r = readResult(save("irc.out", irc));
-        const auto path = r.properties["irc"].toObject();
-        QCOMPARE(path["ts_energy"].toDouble(), -92.79195);
-        QCOMPARE(path["ts_frame"].toInt(), 0);
-        QVERIFY(path["complete"].toBool());
-        QCOMPARE(path["points"].toArray().size(), 2);
-        QCOMPARE(path["points"][1].toObject()["direction"].toString(), QString("backward"));
-        QCOMPARE(path["points"][1].toObject()["s"].toDouble(), 0.14062);
-        QCOMPARE(path["points"][1].toObject()["frame"].toInt(), 2);
+        QVERIFY(r.irc.has_value());
+        const auto &path = *r.irc;
+        QCOMPARE(path.tsEnergy.value_or(0), -92.79195);
+        QCOMPARE(path.tsFrame, 0);
+        QVERIFY(path.complete);
+        QCOMPARE(path.points.size(), 2);
+        QCOMPARE(path.points[1].direction, QString("backward"));
+        QCOMPARE(path.points[1].s, 0.14062);
+        QCOMPARE(path.points[1].frame, 2);
         // One direction ("backward" in MEPGS) is complete with its own convergence.
         const auto backward =
             readResult(save("irc-backward.out", "NWChem\n" + geometry() +
@@ -670,16 +672,13 @@ class ResultsTest : public QObject, ResultFiles {
                                                     "&    0     -92.79334658  0.14062  0.14062  "
                                                     "0.00693  0.01296   -1.29D-03\n"
                                                     "      IRC Optimization converged\n"))
-                .properties["irc"]
-                .toObject();
-        QVERIFY(backward["complete"].toBool());
-        QCOMPARE(backward["directions"].toArray(), QJsonArray{"backward"});
+                .irc;
+        QVERIFY(backward.has_value() && backward->complete);
+        QCOMPARE(backward->directions, QStringList{"backward"});
         // A side that stops before converging leaves the path incomplete.
         QVERIFY(!readResult(
                      save("irc-stopped.out", QString(irc).section("      IRC Optimization converged", 0, 0)))
-                     .properties["irc"]
-                     .toObject()["complete"]
-                     .toBool());
+                     .irc->complete);
         // Properties, BSSE and solvation in the layout of NWChem 7.3.1.
         const QString properties =
             "NWChem\n" + geometry() +
@@ -733,41 +732,40 @@ class ResultsTest : public QObject, ResultFiles {
                                             "  Supermolecular energy =    -152.829244137478\n"
                                             "       Corrected energy =    -152.828944137478\n"
                                             " Total times  cpu:        1.0s     wall:        1.0s\n"));
-        const auto bsse = counterpoise.properties["bsse"].toObject();
-        QVERIFY(std::abs(bsse["error"].toDouble() - 0.0005) < 1e-12);
-        QCOMPARE(bsse["nwchem_error"].toDouble(), 0.0003);
-        QVERIFY(std::abs(bsse["corrected"].toDouble() + 152.828744137478) < 1e-9);
-        QVERIFY(std::abs(counterpoise.properties["final_energy"].toObject()["hartree"].toDouble() +
-                         152.828744137478) < 1e-9);
+        QVERIFY(counterpoise.bsse.has_value());
+        const auto &bsse = *counterpoise.bsse;
+        QVERIFY(std::abs(bsse.error - 0.0005) < 1e-12);
+        QCOMPARE(bsse.nwchemError.value_or(0), 0.0003);
+        QVERIFY(std::abs(bsse.corrected + 152.828744137478) < 1e-9);
+        QVERIFY(std::abs(counterpoise.finalEnergy->hartree + 152.828744137478) < 1e-9);
         QVERIFY(counterpoise.warnings.join('\n').contains("一部の単量体"));
         // The interaction energy against the monomers in their own bases, with and without the correction.
-        QVERIFY(std::abs(bsse["interaction"].toDouble() - (-152.828744137478 + 152.81)) < 1e-9);
-        QVERIFY(std::abs(bsse["interaction_uncorrected"].toDouble() - (-152.829244137478 + 152.81)) < 1e-9);
+        QVERIFY(std::abs(bsse.interaction.value_or(0) - (-152.828744137478 + 152.81)) < 1e-9);
+        QVERIFY(std::abs(bsse.interactionUncorrected.value_or(0) - (-152.829244137478 + 152.81)) < 1e-9);
         MainWindow w;
         auto *panel = widget<ResultsPanel>(w, "resultsTab");
         QSignalSpy done(panel, &ResultsPanel::loaded);
         panel->openFile(files.filePath("bsse.out"));
         QTRY_COMPARE_WITH_TIMEOUT(done.count(), 1, 10000);
         QVERIFY(widget<QLabel>(w, "resultsPropertySummary")->text().contains("相互作用エネルギー"));
-        const auto mulliken = r.properties["mulliken"].toArray();
+        const auto &mulliken = r.population.mulliken;
         QCOMPARE(mulliken.size(), 3);
-        QVERIFY(std::abs(mulliken[0].toDouble() + 0.77813) < 1e-9);
-        QCOMPARE(r.properties["esp"].toArray()[2].toDouble(), 0.380623);
-        QCOMPARE(r.properties["resp"].toArray()[0].toDouble(), -0.759168);
-        QCOMPARE(r.properties["shielding"].toArray().size(), 2);
-        QCOMPARE(r.properties["shielding"][1].toObject()["anisotropy"].toDouble(), 18.049);
-        QCOMPARE(r.properties["polarizability"].toObject()["isotropic"].toDouble(), 5.1014307);
-        QCOMPARE(r.properties["polarizability"].toObject()["tensor"].toArray()[4].toDouble(), 7.1938924);
-        QCOMPARE(r.properties["bsse"].toObject()["error"].toDouble(), 0.000430051349);
-        QCOMPARE(r.properties["bsse"].toObject()["corrected"].toDouble(), -152.828814086129);
-        QCOMPARE(r.properties["solvation"].toObject()["smd_dg"].toDouble(), -0.0133501231);
-        QCOMPARE(loadResultData([&] {
+        QVERIFY(std::abs(mulliken[0] + 0.77813) < 1e-9);
+        QCOMPARE(r.population.esp[2], 0.380623);
+        QCOMPARE(r.population.resp[0], -0.759168);
+        QCOMPARE(r.shielding.size(), 2);
+        QCOMPARE(r.shielding[1].anisotropy.value_or(0), 18.049);
+        QCOMPARE(r.polarizability->isotropic, 5.1014307);
+        QCOMPARE(r.polarizability->tensor[4], 7.1938924);
+        QCOMPARE(r.bsse->error, 0.000430051349);
+        QCOMPARE(r.bsse->corrected, -152.828814086129);
+        QCOMPARE(r.solvation->smdDg.value_or(0), -0.0133501231);
+        QCOMPARE(resultPropertiesJson(loadResultData([&] {
                      const auto file = files.filePath("properties.bin");
                      saveResultData(file, r);
                      return file;
-                 }())
-                     .properties,
-                 r.properties);
+                 }())),
+                 resultPropertiesJson(r));
     }
     void viewerSpectraUseSharedCalculation() {
         MainWindow window;
@@ -808,10 +806,7 @@ class ResultsTest : public QObject, ResultFiles {
     }
     void nmrSpectrum() {
         ResultData r;
-        r.properties["shielding"] =
-            QJsonArray{QJsonObject{{"atom", 2}, {"element", "H"}, {"isotropic", 29.0}},
-                       QJsonObject{{"atom", 5}, {"element", "C"}, {"isotropic", 180.0}},
-                       QJsonObject{{"atom", 7}, {"element", "H"}, {"isotropic", 30.0}}};
+        r.shielding = {{2, "H", 29.0}, {5, "C", 180.0}, {7, "H", 30.0}};
         QJsonObject p{{"kind", "nmr"}, {"nucleus", "1H"}, {"reference_ppm", 31.0}, {"width", .1}};
         const auto s = calculateSpectrum(r, p);
         QCOMPARE(s.sticks.size(), 2);
@@ -835,8 +830,8 @@ class ResultsTest : public QObject, ResultFiles {
             "NWChem\nChemical Shielding Tensors (GIAO, in ppm)\nAtom: 2 H\nisotropic = 28.0\nanisotropy = "
             "1\nChemical Shielding Tensors (GIAO, in ppm)\nAtom: 3 H\nisotropic = 29.0\nanisotropy = 1\n");
         auto parsed = readResult(path);
-        QCOMPARE(parsed.properties["shielding"].toArray().size(), 1);
-        QCOMPARE(parsed.properties["shielding"][0].toObject()["atom"].toInt(), 3);
+        QCOMPARE(parsed.shielding.size(), 1);
+        QCOMPARE(parsed.shielding[0].atom, 3);
         TestUiServices services;
         SpectroscopyView view(services);
         view.setResult(parsed);
@@ -948,8 +943,7 @@ class ResultsTest : public QObject, ResultFiles {
         QFETCH(QPointF, range);
         QFETCH(bool, valid);
         ResultData r;
-        r.properties["shielding"] =
-            QJsonArray{QJsonObject{{"atom", 1}, {"element", "H"}, {"isotropic", 30.0}}};
+        r.shielding = {{1, "H", 30.0}};
         TestUiServices services;
         SpectroscopyView view(services);
         view.setResult(r);
@@ -999,11 +993,11 @@ class ResultsTest : public QObject, ResultFiles {
                        .arg(ib)
                        .arg(hz);
         const auto r = readResult(save("ch3f-spinspin.out", log));
-        const auto couplings = r.properties["spinspin"].toArray();
+        const auto &couplings = r.spinspin;
         QCOMPARE(couplings.size(), 10);
-        QCOMPARE(couplings[0].toObject()["isotope_b"].toString(), QString("19-F"));
-        QCOMPARE(couplings[4].toObject()["hz"].toDouble(), 48.81);
-        QCOMPARE(couplings[7].toObject()["a"].toInt(), 3);
+        QCOMPARE(couplings[0].isotopeB, QString("19-F"));
+        QCOMPARE(couplings[4].hz, 48.81);
+        QCOMPARE(couplings[7].a, 3);
         // ¹H: the three equivalent protons as one doublet (²J(H,F)); their own coupling does not show.
         QJsonObject p{{"kind", "nmr"}, {"nucleus", "1H"},  {"reference_ppm", 31.8},
                       {"width", .002}, {"coupling", true}, {"spectrometer_mhz", 400.}};
@@ -1026,7 +1020,7 @@ class ResultsTest : public QObject, ResultFiles {
         QVERIFY(std::abs(std::abs(s.sticks[1].x() - s.sticks[0].x()) - 184.14 / (400 * .25145020)) < 1e-6);
         // Without couplings in the log the option is refused; off, the spectrum is as before.
         auto plain = r;
-        plain.properties.remove("spinspin");
+        plain.spinspin.clear();
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, calculateSpectrum(plain, p));
         p["coupling"] = false;
         QCOMPARE(calculateSpectrum(r, p).peaks.size(), 1);
@@ -1050,16 +1044,15 @@ class ResultsTest : public QObject, ResultFiles {
                         .arg(k <= 2 ? 1.0 : 1.1)
                         .arg(k % 2 ? 100 : 110) +
                     geometry() + QString("         Total SCF energy =    -76.0%1\n").arg(k);
-        const auto plane = readResult(save("scan2.out", scan)).properties["scan"].toArray();
+        const auto plane = readResult(save("scan2.out", scan)).scan;
         QCOMPARE(plane.size(), 4);
-        QCOMPARE(plane[3].toObject()["value"].toDouble(), 1.1);
-        QCOMPARE(plane[3].toObject()["value2"].toDouble(), 110.);
-        QCOMPARE(plane[3].toObject()["coordinate2"].toString(), QString("angle 2 1 3"));
+        QCOMPARE(plane[3].value, 1.1);
+        QCOMPARE(plane[3].value2.value_or(0), 110.);
+        QCOMPARE(plane[3].coordinate2, QString("angle 2 1 3"));
         QVERIFY(!readResult(save("scan1.out", "NWChem\nMolForma scan 1/1 bond 1 2 = 1\n" + geometry() +
                                                   "         Total SCF energy =    -76.0\n"))
-                     .properties["scan"][0]
-                     .toObject()
-                     .contains("value2"));
+                     .scan[0]
+                     .value2.has_value());
     }
     void energyProfiles() {
         const auto record = [](const QString &id, double energy, double enthalpy) {
@@ -1468,23 +1461,21 @@ class ResultsTest : public QObject, ResultFiles {
     }
     void opticalActivity() {
         const auto ecd = readResult(QString(FIXTURE_DIR) + "/nwchem/peroxide_ecd.out");
-        const auto rows = ecd.properties["ecd"].toArray();
+        const auto &rows = ecd.ecd;
         QCOMPARE(rows.size(), 3);
         QCOMPARE(ecd.excitations.size(), 6);
-        QCOMPARE(rows[0].toObject()["strength"].toDouble(), -8.1592998);
-        QCOMPARE(rows[0].toObject()["excitation"].toInt(), 0);
+        QCOMPARE(rows[0].strength, -8.1592998);
+        QCOMPARE(rows[0].excitation, 0);
         auto spectrum = calculateSpectrum(ecd, {{"kind", "ecd"}, {"width", .2}});
         QVERIFY(std::any_of(spectrum.curve.begin(), spectrum.curve.end(), [](auto p) { return p.y() < 0; }));
         const auto ord = readResult(QString(FIXTURE_DIR) + "/nwchem/peroxide_ord.out");
-        QCOMPARE(ord.properties["ord"].toArray().size(), 2);
+        QCOMPARE(ord.ord.size(), 2);
         spectrum = calculateSpectrum(ord, {{"kind", "ord"}, {"width", 1.}});
         QCOMPARE(spectrum.curve.size(), 2);
         QVERIFY(std::abs(spectrum.curve[0].x() - 532.) < .001);
         QCOMPARE(spectrum.curve[0].y(), .03106);
         auto repeated = ord;
-        auto values = ord.properties["ord"].toArray();
-        values.append(values[0]);
-        repeated.properties["ord"] = values;
+        repeated.ord.append(ord.ord[0]);
         QVERIFY_THROWS_EXCEPTION(std::runtime_error,
                                  calculateSpectrum(repeated, {{"kind", "ord"}, {"width", 1.}}));
         MainWindow w;
@@ -1494,8 +1485,7 @@ class ResultsTest : public QObject, ResultFiles {
         view.setResult(ord);
         QCOMPARE(view.parameters()["kind"].toString(), "ord");
         ResultData nmr;
-        nmr.properties["shielding"] =
-            QJsonArray{QJsonObject{{"atom", 1}, {"element", "H"}, {"isotropic", 28.}}};
+        nmr.shielding = {{1, "H", 28.}};
         view.setResult(nmr);
         QCOMPARE(view.parameters()["kind"].toString(), "nmr");
     }
@@ -1527,10 +1517,10 @@ class ResultsTest : public QObject, ResultFiles {
     }
     void solutionEpr() {
         const auto r = readResult(QString(FIXTURE_DIR) + "/nwchem/methyl_epr.out");
-        QCOMPARE(r.properties["spin_multiplicity"].toInt(), 2);
-        QCOMPARE(r.properties["epr_gshift_ppt"].toArray().size(), 9);
-        QCOMPARE(r.properties["epr_hyperfine"].toArray().size(), 4);
-        QVERIFY(!r.properties.contains("shielding"));
+        QCOMPARE(int(r.spinMultiplicity.value_or(0)), 2);
+        QVERIFY(r.epr.gshiftPpt.has_value());
+        QCOMPARE(r.epr.hyperfine.size(), 4);
+        QVERIFY(r.shielding.isEmpty());
         const auto nuclei = eprNuclei(r);
         QCOMPARE(nuclei[0].toObject()["isotope"].toString(), "13C");
         QVERIFY(std::abs(nuclei[1].toObject()["isotropic_mhz"].toDouble() + 77.3) < .1);
@@ -1554,14 +1544,8 @@ class ResultsTest : public QObject, ResultFiles {
         const double spacing = s.peaks[1].toObject()["x"].toDouble() - s.peaks[0].toObject()["x"].toDouble();
         QVERIFY(std::abs(spacing - 77.283 / (2.002749 * 13.99624555)) < 1e-4);
         auto mixed = r; // A proton 1 MHz apart is not equivalent: 1:2:1 of two, split again by the third.
-        auto hyperfine = mixed.properties["epr_hyperfine"].toArray();
-        auto proton = hyperfine[3].toObject();
-        auto tensor = proton["tensor_mhz"].toArray();
         for (int i : {0, 4, 8})
-            tensor[i] = tensor[i].toDouble() + 1;
-        proton["tensor_mhz"] = tensor;
-        hyperfine[3] = proton;
-        mixed.properties["epr_hyperfine"] = hyperfine;
+            mixed.epr.hyperfine[3].tensorMhz[i] += 1;
         QCOMPARE(calculateSpectrum(mixed, p).peaks.size(), 6);
         auto carbon = p;
         auto withCarbon = selected;

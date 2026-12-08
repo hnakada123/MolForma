@@ -45,7 +45,7 @@ MoldenData moldenData(ResultData &r, const QStringList &lines) {
                 fail(tr("MOLDEN原子表の形式・番号が不正です。"));
             d.addAtom(atom(symbol(integer(row[2], 1, elements().last().number)), point(row, 3, scale)));
         }
-        addFrame(r, d, tr("MOLDEN原子座標"));
+        addFrame(r, d, tr("MOLDEN原子座標"), true);
         r.orbitalFrame = 0;
     }
     if (blocks.contains("GEOMETRIES")) {
@@ -130,7 +130,7 @@ MoldenData moldenData(ResultData &r, const QStringList &lines) {
                 fail(tr("MOLDENの振動基準座標が不正です。"));
             d.addAtom(atom(row[0], point(row, 1, BohrToAngstrom)));
         }
-        addFrame(r, d, tr("MOLDEN振動基準座標"));
+        addFrame(r, d, tr("MOLDEN振動基準座標"), true);
         r.vibrationGeometry = r.frames.last().molecule;
     }
     for (const auto &line : blocks["FREQ"]) {

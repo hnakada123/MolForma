@@ -3,9 +3,10 @@
 #include "editing/operations.h"
 #include "foundation/i18n.h"
 #include "model/units.h"
-#include "nwchem/input_builder.h"
 #include "nwchem/nwchem.h"
 #include "nwchem/nwchem_advanced.h"
+#include "nwchem/nwchem_config.h"
+#include "nwchem/nwchem_deck.h"
 #include "nwchem/nwchem_execution.h"
 #include "nwchem/nwchem_geometry.h"
 #include "nwchem/nwchem_import.h"
@@ -158,55 +159,70 @@ class NwchemTest : public QObject {
         QCOMPARE(plan.steps, user);
         QCOMPARE(plan.finished, 3);
     }
-    // The input writer takes the generated tasks of a plan in their order, each in the phase it expects:
-    // it cannot write a task the plan does not have, nor leave one of the plan's out.
-    void taskCursorFollowsPlan() {
+    // The deck IR is the single source of truth: projectTaskPlan and renderNwchemDeck always emit the
+    // exact same generated tasks, including restart continue skipping.
+    void deckPlanMatchesRenderedInput() {
         using Phase = NwchemTaskPhase;
         auto d = water();
         set(d, "task", "optimize");
         set(d, "prop_esp", true);
         set(d, "extra_input", "task scf energy");
         set(d, "extra_tasks", "task scf gradient");
-        NwchemTaskCursor tasks(nwchemTaskPlan(d));
-        QCOMPARE(tasks.plan.commands(),
+        const auto &cfg = nwchemConfig(d);
+        const auto deck = buildNwchemDeck(d, cfg, resolveCalculation(d, cfg), false);
+        const auto plan = projectTaskPlan(deck);
+        const auto rendered = renderNwchemDeck(deck);
+        QCOMPARE(plan.commands(),
                  QStringList({"task scf energy", "task scf optimize", "task esp", "task scf gradient"}));
-        QVERIFY(tasks.at(Phase::Main)); // The user's task before it is not the writer's.
-        QVERIFY(!tasks.at(Phase::Before));
-        QVERIFY(!tasks.at(Phase::Esp));
-        QVERIFY_THROWS_EXCEPTION(std::runtime_error, tasks.take(Phase::Esp));
-        QVERIFY_THROWS_EXCEPTION(std::runtime_error, tasks.finish());
-        QCOMPARE(tasks.take(Phase::Main).command, QString("task scf optimize"));
-        QVERIFY(!tasks.at(Phase::Main));
-        QCOMPARE(tasks.take(Phase::Esp).command, QString("task esp"));
-        QVERIFY(!tasks.at(Phase::After));
-        QVERIFY_THROWS_EXCEPTION(std::runtime_error, tasks.take(Phase::After));
-        tasks.finish();
-        // A skipped step is taken like the others: the writer leaves its task out, not its place.
+        QCOMPARE(nwchemTaskLines(rendered.text), plan.commands());
+        QCOMPARE(plan.commands(Phase::Before), QStringList{"task scf energy"});
+        QCOMPARE(plan.commands(Phase::Main), QStringList{"task scf optimize"});
+        QCOMPARE(plan.commands(Phase::Esp), QStringList{"task esp"});
+        QCOMPARE(plan.commands(Phase::After), QStringList{"task scf gradient"});
+        // Continued restart skips finished generated tasks in both projections identically.
         set(d, "restart",
             QJsonObject{{"mode", "continue"},
                         {"job", "/job"},
                         {"done", QJsonArray{"task scf energy", "task scf optimize"}},
                         {"geometry", nwchemRestartDigest(d, true)}});
-        NwchemTaskCursor left(nwchemTaskPlan(d));
-        QVERIFY(left.take(Phase::Main).skipped);
-        QVERIFY(!left.take(Phase::Esp).skipped);
-        left.finish();
+        const auto &cfgCont = nwchemConfig(d);
+        const auto contDeck = buildNwchemDeck(d, cfgCont, resolveCalculation(d, cfgCont), false);
+        const auto contPlan = projectTaskPlan(contDeck);
+        const auto contRendered = renderNwchemDeck(contDeck);
+        QCOMPARE(contPlan.finished, 1);
+        QVERIFY(contPlan.steps[1].skipped);
+        QVERIFY(!contPlan.steps[2].skipped);
+        QCOMPARE(nwchemTaskLines(contRendered.text),
+                 QStringList({"task scf energy", "task esp", "task scf gradient"}));
     }
     // The lines around a task that is left out read as if its line had been taken out of the complete
     // input: of two empty lines around it one goes, and the lines after it are counted without it.
     void skippedTaskLeavesNoGap() {
         using Phase = NwchemTaskPhase;
         const auto written = [](const QList<NwchemTaskStep> &steps, const QString &after) {
-            NwchemTaskPlan plan;
-            plan.steps = steps;
-            NwchemTaskCursor tasks(plan);
-            NwchemInputBuilder out;
-            out.append("charge 0\n\n");
+            NwchemDeck deck;
+            deck.items << DeckLine{"charge 0"} << DeckLine{""};
             for (const auto &step : steps)
-                out.task(tasks, step.phase, "task", {"numerical_frequencies"});
-            out.block("property", after, "prop_mulliken");
-            tasks.finish();
-            return out.result;
+                deck.items << DeckTask{.phase = step.phase,
+                                       .command = step.command,
+                                       .skipped = step.skipped,
+                                       .setting = "task",
+                                       .settingKeys = {"numerical_frequencies"}};
+            if (!after.isEmpty()) {
+                DeckBlock prop;
+                prop.keyword = "property";
+                prop.setting = "prop_mulliken";
+                prop.leadingBlank = after.startsWith('\n');
+                auto body = after;
+                while (body.startsWith('\n'))
+                    body.remove(0, 1);
+                if (body.endsWith('\n'))
+                    body.chop(1);
+                for (const auto &line : body.split('\n'))
+                    prop.lines << DeckLine{line};
+                deck.items << std::move(prop);
+            }
+            return renderNwchemDeck(deck);
         };
         const NwchemTaskStep optimize{Phase::Main, "task scf optimize", true},
             frequencies{Phase::Main, "task scf frequencies", true},
@@ -2268,6 +2284,120 @@ class NwchemTest : public QObject {
                                      {"done", QJsonArray{"task dft optimize"}}});
         const auto contReport = validateNwchem(d);
         QVERIFY2(contReport.errors.isEmpty(), qPrintable(contReport.errors.join('\n')));
+    }
+    void phase2SyntaxParserUnification() {
+        // 1. Windows CRLF is accepted in both pasted basis/ECP and extra_input / extra_tasks.
+        const auto pasted = nwchemPastedBasis("basis\r\n  H S\r\n    1.0 1.0\r\nend\r\n", false);
+        QVERIFY2(pasted.error.isEmpty(), qPrintable(pasted.error));
+        QCOMPARE(pasted.elements, QStringList{"H"});
+        auto d = water();
+        setNwchemSetting(d, "extra_input", "set scf:maxiter 40\r\nprint low\r\n");
+        QVERIFY2(validateNwchem(d).errors.isEmpty(), qPrintable(validateNwchem(d).errors.join('\n')));
+        // Illegal control characters are still rejected with accurate line numbers.
+        const auto badCtrl = nwchemPastedBasis("H S\n1.0 1.0\x07\n", false);
+        QVERIFY(badCtrl.error.contains("2行目") && badCtrl.error.contains("制御文字"));
+        // Mid-continuation comments cannot bypass shell/python blocking.
+        setNwchemSetting(d, "extra_input", "task \\\n# bypass attempt\nshell echo hi\n");
+        QVERIFY(errorContains(d, "task shell"));
+
+        // 2. nwchemTaskLines handles semicolons, continuations, comments, and ignores titles.
+        QCOMPARE(nwchemTaskLines("title \"task scf energy\"\n"
+                                 "set scf:maxiter 60; task scf energy # run\n"
+                                 "task \\\n# comment\ndft optimize; task dft frequencies\n"),
+                 (QStringList{"task scf energy", "task dft optimize", "task dft frequencies"}));
+
+        // 3. nwchem_import handles basis qualifiers (segment/nosegment/rel) and uppercase GRID PAD/NGRID.
+        const auto imp = importNwchemInput("geometry units angstroms\r\n"
+                                           "  O 0 0 0\r\n"
+                                           "  H 0 0.757 0.586\r\n"
+                                           "  H 0 -0.757 0.586\r\n"
+                                           "end\r\n"
+                                           "basis segment rel spherical\r\n"
+                                           "  * library def2-svp\r\n"
+                                           "end\r\n"
+                                           "property\r\n"
+                                           "  ESP\r\n"
+                                           "  GRID PAD 4.5 NGRID 60\r\n"
+                                           "end\r\n"
+                                           "task dft property\r\n");
+        const auto s = nwchemSettings(imp.document);
+        QCOMPARE(s["basis"].toString(), QString("def2-svp"));
+        QCOMPARE(s["basis_functions"].toString(), QString("spherical"));
+        QCOMPARE(s["prop_esp_grid"].toBool(), true);
+        QCOMPARE(s["property_grid_padding"].toDouble(), 4.5);
+        QCOMPARE(s["property_grid_points"].toInt(), 60);
+    }
+    void phase2ConfigAndDeckIr() {
+        // 1. BSSE + Raman and BSSE + ORD are rejected with bsse.combination (anyProperty() fix).
+        auto dimer = Document::fromXyz("6\nwater dimer\nO 0 0 0\nH 0.758 0 0.504\nH -0.758 0 0.504\n"
+                                       "O 0 0 4\nH 0.758 0 4.504\nH -0.758 0 4.504\n");
+        set(dimer, "method", "dft");
+        set(dimer, "bsse", true);
+        set(dimer, "prop_ord", true);
+        auto v = validateNwchem(dimer);
+        QVERIFY(std::any_of(v.diagnostics.begin(), v.diagnostics.end(),
+                            [](const Diagnostic &d) { return d.code == "bsse.combination"; }));
+        set(dimer, "prop_ord", false);
+        set(dimer, "prop_raman", true);
+        v = validateNwchem(dimer);
+        QVERIFY(std::any_of(v.diagnostics.begin(), v.diagnostics.end(),
+                            [](const Diagnostic &d) { return d.code == "bsse.combination"; }));
+
+        // 2. Unknown isotope mass is caught directly without throwaway nwchemGeometry() generation.
+        auto iso = water();
+        iso.updateAtomAt(0, [](Atom &a) { a.isotope = 999; });
+        const auto isoVal = validateNwchem(iso);
+        QVERIFY(std::any_of(isoVal.diagnostics.begin(), isoVal.diagnostics.end(),
+                            [](const Diagnostic &d) { return d.code == "geometry.invalid"; }));
+
+        // 3. SpinSpin outline blocks all start on their declared keyword (unset / dft / property).
+        auto ch3f =
+            Document::fromXyz("5\nCH3F\nC 0 0 0\nF 0 0 1.383\nH 1.0267 0 -0.363\nH -0.5134 -0.8892 -0.363\n"
+                              "H -0.5134 0.8892 -0.363\n");
+        set(ch3f, "method", "dft");
+        set(ch3f, "prop_spinspin", true);
+        const auto gen = generateNwchemInput(ch3f);
+        const auto lines = gen.text.split('\n');
+        for (const auto &block : gen.outline.blocks) {
+            if (block.keyword == "additional")
+                continue;
+            QVERIFY2(block.line >= 0 && block.line < lines.size(), qPrintable(block.keyword));
+            QVERIFY2(lines[block.line].trimmed().startsWith(block.keyword),
+                     qPrintable(QString("%1 != %2").arg(block.keyword, lines[block.line])));
+        }
+
+        // 4. projectTaskPlan matches rendered tasks across multi-phase calculations (followup + props +
+        // output + spinspin + extra + restart continue).
+        auto full = ch3f;
+        set(full, "method", "dft");
+        set(full, "task", "optimize_frequencies");
+        set(full, "followup", true);
+        set(full, "followup_method", "dft");
+        set(full, "followup_basis", "def2-tzvp");
+        set(full, "prop_mulliken", true);
+        set(full, "prop_esp", true);
+        set(full, "prop_esp_grid", true);
+        set(full, "prop_spinspin", true);
+        set(full, "extra_input", "set cphf:maxiter 40");
+        set(full, "extra_tasks", "task dft energy");
+        setNwchemAdvanced(full, "molden_output", true);
+        setNwchemAdvanced(full, "cube_output", true);
+        QVERIFY2(validateNwchem(full).errors.isEmpty(), qPrintable(validateNwchem(full).errors.join('\n')));
+        const auto fullPlan = nwchemTaskPlan(full);
+        const auto fullGen = generateNwchemInput(full);
+        QCOMPARE(nwchemTaskLines(fullGen.text), fullPlan.commands());
+        // Continued restart skipping the first 3 generated steps (optimize, frequencies, followup).
+        auto cont = full;
+        set(cont, "restart",
+            QJsonObject{{"mode", "continue"},
+                        {"job", "/prev"},
+                        {"geometry", nwchemRestartDigest(cont, true)},
+                        {"done", QJsonArray::fromStringList(fullPlan.commands().mid(0, 3))}});
+        QVERIFY2(validateNwchem(cont).errors.isEmpty(), qPrintable(validateNwchem(cont).errors.join('\n')));
+        const auto contPlan = nwchemTaskPlan(cont);
+        const auto contGen = generateNwchemInput(cont);
+        QCOMPARE(contPlan.finished, 3);
+        QCOMPARE(nwchemTaskLines(contGen.text), fullPlan.commands().mid(3));
     }
 };
 int main(int argc, char **argv) {

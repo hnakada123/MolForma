@@ -7,8 +7,12 @@
 #include "results/result_parsing.h"
 #include <QRegularExpression>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
+#include <limits>
+#include <memory>
+#include <vector>
 
 namespace mf {
 using namespace result_detail;
@@ -28,11 +32,13 @@ void readNwchemResult(ResultData &result, QByteArrayView bytes) {
     }
     log.finish();
 }
+
 // "Total SCF energy = -76.02" (DFT, MP2, CCSD, CCSD(T)): the method in upper case and the energy / Hartree.
 struct NwchemTotalEnergy {
     QString method;
     double hartree = 0;
 };
+
 namespace {
 // Whether a line has the word "energy", in any case of its letters (total energies are found so).
 bool hasEnergyWord(QByteArrayView line) {
@@ -46,6 +52,7 @@ bool hasEnergyWord(QByteArrayView line) {
     }
     return false;
 }
+
 // The total energy of a line that prints one with a number that reads; a line is matched once, for the
 // energy summary, the progress and the result.
 std::optional<NwchemTotalEnergy> totalEnergy(const QString &line) {
@@ -62,10 +69,12 @@ std::optional<NwchemTotalEnergy> totalEnergy(const QString &line) {
         return std::nullopt;
     return NwchemTotalEnergy{m.captured(1).toUpper(), *hartree};
 }
+
 // NWChem's last line, with the times of the run: "Total times  cpu:        1.2s     wall:        3.4s".
 bool closingLine(const QString &line) {
     return line.contains(u"Total times  cpu:");
 }
+
 std::optional<double> closingWallSeconds(const QString &line) {
     static const QRegularExpression times(R"(Total times\s+cpu:\s*[0-9.]+s\s+wall:\s*([0-9.]+)s)");
     const auto m = times.match(line);
@@ -73,16 +82,1415 @@ std::optional<double> closingWallSeconds(const QString &line) {
     const double seconds = m.hasMatch() ? m.captured(1).toDouble(&ok) : 0;
     return ok ? std::optional(seconds) : std::nullopt;
 }
+
 // The lines of a DRIVER optimization that the progress reads, besides those of the energy summary: its
 // heading, its steps ("@"), its thresholds and its verdict.
 bool optimizationLine(QByteArrayView line) {
     return line.startsWith('@') || line.contains("threshold") || line.contains("Optimization converged") ||
            line.contains("NWChem Geometry Optimization");
 }
+
+// Safely parses a finite integer without throwing or NaN->int UB.
+int safeInt(QStringView text, int fallback = 0) {
+    const auto n = resultNumber(text);
+    if (!n || !std::isfinite(*n) || *n < -1e9 || *n > 1e9)
+        return fallback;
+    return int(*n);
+}
+
+// Display text only; the outcome is stored separately from the translated status.
+const char *const IncompleteStatus = QT_TR_NOOP("正常終了マーカーなし（実行中・中断・不完全なログの可能性）"),
+                  *const ErrorStatus = QT_TR_NOOP("NWChemエラー: %1"),
+                  *const MessageStatus = QT_TR_NOOP("エラー・未収束メッセージあり（ログを確認）"),
+                  *const NormalStatus =
+                      QT_TR_NOOP("正常終了マーカーあり（各taskの結果は「概要」とログで確認）");
+
+// A DRIVER step ("@ 3 -76.02 -1.2D-05 0.0003 ..."), and the thresholds printed before the steps.
+const QRegularExpression &stepLine() {
+    static const QRegularExpression pattern(R"(^@\s+(\d+)((?:\s+\S+){7})\s*$)");
+    return pattern;
+}
+
+const QRegularExpression &thresholdLine() {
+    static const QRegularExpression pattern(
+        R"(^\s*(?:maximum|rms) (?:gradient|cartesian step) threshold\s+\((gmax|grms|xmax|xrms)\)\s*=\s*(\S+))");
+    return pattern;
+}
+
+ResultStep resultStep(const QRegularExpressionMatch &m) {
+    const auto columns = words(m.captured(2));
+    return {m.captured(1).toInt(), logNumber(columns[0]), logNumber(columns[1]), logNumber(columns[2]),
+            logNumber(columns[3]), logNumber(columns[4]), logNumber(columns[5]), logNumber(columns[6])};
+}
+
+// The largest amplitudes of an excited state, in the order they had.
+void keepLargest(QVector<ResultContribution> &list) {
+    if (list.size() <= ResultExcitation::maxContributions)
+        return;
+    QVector<double> sizes;
+    for (const auto &c : std::as_const(list))
+        sizes << std::abs(c.coefficient);
+    std::sort(sizes.begin(), sizes.end(), std::greater<>());
+    const double least = sizes[ResultExcitation::maxContributions - 1];
+    QVector<ResultContribution> kept;
+    for (const auto &c : std::as_const(list))
+        if (std::abs(c.coefficient) >= least && kept.size() < ResultExcitation::maxContributions)
+            kept << c;
+    list = kept;
+}
+
+// A whole number, as the first column of the tables of a log.
+bool wholeNumber(const QString &text) {
+    static const QRegularExpression index("^\\d+$");
+    return index.match(text).hasMatch();
+}
+
+// The bond indices of the Mulliken analysis. NWChem prints the whole matrix, eight columns at a time
+// with all the rows of each ("  1- 9   0.00972"). Rows and columns are counted here: the two digits
+// printed for them are "**" from the 100th atom on.
+class BondIndexTable {
+  public:
+    // A row of the matrix; false for any other line, which ends the table.
+    bool add(const QString &line) {
+        static const QRegularExpression entry(R"(\s*(\d+|\*+)-\s*(\d+|\*+)\s*(-?\d+\.\d+))");
+        QRegularExpressionMatch entries[8];
+        int count = 0;
+        qsizetype at = 0;
+        for (; count < 8; ++count) {
+            entries[count] = entry.match(line, at, QRegularExpression::NormalMatch,
+                                         QRegularExpression::AnchorAtOffsetMatchOption);
+            if (!entries[count].hasMatch())
+                break;
+            at = entries[count].capturedEnd();
+        }
+        if (count == 0 || !QStringView(line).mid(at).trimmed().isEmpty())
+            return false;
+        // The first row again: the next eight columns.
+        if (row > 0 && entries[0].capturedView(1) == u"1") {
+            if (columns != 8 || (atoms > 0 && row != atoms))
+                return valid = false;
+            atoms = row;
+            row = 0;
+            ++block;
+        }
+        if (++row == 1)
+            columns = count;
+        if (count != columns || row > maxAtoms || (atoms > 0 && (row > atoms || 8 * block + count > atoms)))
+            return valid = false;
+        const auto labelled = [](QStringView label, int number) {
+            return label.startsWith('*') || label == QString::number(number);
+        };
+        for (int k = 0; k < count; ++k) {
+            const int column = 8 * block + k + 1;
+            const auto value = fortranNumber(entries[k].captured(3));
+            if (!labelled(entries[k].capturedView(1), row) || !labelled(entries[k].capturedView(2), column) ||
+                !value)
+                return valid = false;
+            if (row >= column)
+                continue; // The matrix is symmetric, with zeros on its diagonal.
+            ++pairs;
+            const Pair pair{row, column, *value};
+            if (std::abs(*value) >= NotableBondIndex && notable.size() < maxBondIndices)
+                notable << pair;
+            if (!large && all.size() == maxBondIndices) {
+                large = true;
+                all = {};
+            }
+            if (!large)
+                all << pair;
+        }
+        return true;
+    }
+
+    // The table into the population, if all of it was read: every pair, or the notable ones of a
+    // large molecule. Returns the number of atoms, 0 for a table that is not complete.
+    int store(ResultPopulation &population) const {
+        const int count = atoms > 0 ? atoms : row;
+        if (!valid || count < 1 || row != count || 8 * block + columns != count ||
+            pairs != qint64(count) * (count - 1) / 2)
+            return 0;
+        auto list = large ? notable : all;
+        std::sort(list.begin(), list.end(),
+                  [](const Pair &p, const Pair &q) { return p.a != q.a ? p.a < q.a : p.b < q.b; });
+        population.bondIndices.clear();
+        if (count > 1) {
+            population.hasBondIndices = true;
+            population.bondIndices.reserve(list.size());
+            for (const auto &pair : std::as_const(list))
+                population.bondIndices << ResultBondIndex{pair.a, pair.b, pair.value};
+        } else
+            population.hasBondIndices = false; // An atom has no pairs.
+        population.bondIndicesOmitted = large ? (pairs - list.size()) : 0;
+        return count;
+    }
+
+  private:
+    struct Pair {
+        int a, b; // Atom numbers from 1, a < b.
+        double value;
+    };
+    QVector<Pair> all, notable; // `all` while the pairs are at most maxBondIndices.
+    bool valid = true, large = false;
+    int atoms = 0, row = 0, block = 0, columns = 0; // The row and the columns of the last line.
+    qint64 pairs = 0;
+};
+
+// Line-consuming protocol for multi-line NWChem log sections.
+enum class LineAction : uint8_t {
+    Ignored,          // Line is not part of this section; keep section active and continue dispatch.
+    Consumed,         // Line belongs to this section; keep section active and skip trigger dispatch.
+    FinishedConsumed, // Line ends and belongs to this section; erase section and skip trigger dispatch.
+    FinishedReplay    // Line ends this section without belonging to it; erase section and replay line.
+};
+
+class LogSection {
+  public:
+    virtual ~LogSection() = default;
+    virtual LineAction feed(const QString &line) = 0;
+    // Called only when the log ends while this section is still active.
+    virtual void finish() {}
+};
+
+using SectionList = std::vector<std::unique_ptr<LogSection>>;
+
+// --- 1. Error tracker: rolling 4-line context, errquit messages, fatal error lines ---
+class ErrorTracker {
+  public:
+    void feed(ResultData &r, const QString &line, int lineNumber) {
+        static const QRegularExpression error(
+            "failed to converge|convergence failure|not converged|MPI_ABORT|An error occurred|"
+            "error termination|task.*failed|failed.*task|Calculation failed|There is an error in|"
+            "This error has not yet been assigned|This type of error is most commonly associated|"
+            "Received an Error in Communication",
+            QRegularExpression::CaseInsensitiveOption);
+        static constexpr QStringView errorWords[] = {u"fail", u"error", u"converged", u"mpi_abort"};
+        static const QRegularExpression code(R"(\s+-?\d+\s*$)");
+        // errquit prints its message, framed by dashes, just above "current input line :".
+        if (QStringView(line).trimmed().startsWith(u"current input line") && abortMessage.isEmpty())
+            for (int j = recent.size() - 1; j >= 0; --j) {
+                const auto text = recent[j].trimmed();
+                if (text.isEmpty() || text.startsWith(u"----"))
+                    continue;
+                abortMessage = QString(text).remove(code).left(200);
+                fatalFlag = true;
+                warn(r, tr("行 %1: NWChemエラー: %2").arg(lineNumber - recent.size() + j).arg(abortMessage));
+                break;
+            }
+        // An NEB that reached its step limit ends normally ("@neb NEB calculation not converged"): told
+        // apart as the optimization of the path rather than an error.
+        const bool troubled =
+            !line.startsWith(u"@neb") &&
+            std::any_of(std::begin(errorWords), std::end(errorWords),
+                        [&](QStringView word) { return line.contains(word, Qt::CaseInsensitive); });
+        if (troubled && error.match(line).hasMatch()) {
+            fatalFlag = true;
+            if (r.warnings.size() < 30)
+                r.warnings << tr("行 %1: %2").arg(lineNumber).arg(line.trimmed().left(250));
+        }
+    }
+
+    void remember(const QString &line) {
+        recent << line;
+        if (recent.size() > 4)
+            recent.removeFirst();
+    }
+
+    bool fatal() const {
+        return fatalFlag;
+    }
+    const QString &abort() const {
+        return abortMessage;
+    }
+
+  private:
+    QStringList recent;
+    QString abortMessage;
+    bool fatalFlag = false;
+};
+
+// --- 2. Coordinate table section ---
+class CoordinateSection : public LogSection {
+  public:
+    CoordinateSection(ResultData &result, double scale, QString label, int startLine, int scanAt,
+                      std::function<void(int, int)> onFrame)
+        : r(result), scale(scale), label(std::move(label)), startLine(startLine), scanAt(scanAt),
+          onFrame(std::move(onFrame)) {}
+
+    LineAction feed(const QString &line) override {
+        if (heading < 10) {
+            if (++heading == 10 || line.contains(u"----"))
+                heading = 10;
+            return LineAction::Consumed;
+        }
+        const auto row = words(line);
+        if (row.size() == 6 && wholeNumber(row[0])) {
+            bool ok = false;
+            const int idx = row[0].toInt(&ok);
+            if (ok && idx == d.atomCount() + 1 && idx <= maxAtoms) {
+                try {
+                    d.addAtom(atom(row[1], point(row, 3, scale)));
+                    return LineAction::Consumed;
+                } catch (const std::exception &e) {
+                    warn(r, QString::fromUtf8(e.what()));
+                    d = Document();
+                    warn(r, tr("行 %1の不完全な座標表を読み飛ばしました。").arg(startLine));
+                    return LineAction::FinishedConsumed;
+                }
+            }
+        }
+        const bool blank = line.trimmed().isEmpty();
+        const bool complete = !d.isEmpty() && blank;
+        if (complete && (r.frames.isEmpty() || r.frames.first().molecule.atomCount() == d.atomCount())) {
+            addFrame(r, std::move(d), label);
+            if (onFrame)
+                onFrame(scanAt, int(r.frames.size()) - 1);
+        } else if (!complete)
+            warn(r, tr("行 %1の不完全な座標表を読み飛ばしました。").arg(startLine));
+        return blank ? LineAction::FinishedConsumed : LineAction::FinishedReplay;
+    }
+
+    void finish() override {
+        warn(r, tr("行 %1の不完全な座標表を読み飛ばしました。").arg(startLine));
+    }
+
+  private:
+    ResultData &r;
+    double scale = 1;
+    QString label;
+    int startLine = 0, scanAt = 0, heading = 0;
+    Document d;
+    std::function<void(int, int)> onFrame;
+};
+
+// --- 3. Normal modes & IR intensities ---
+class ModeTableSection : public LogSection {
+  public:
+    ModeTableSection(ResultData &result, QVector<ResultMode> modes) : r(result), modes(std::move(modes)) {}
+
+    LineAction feed(const QString &line) override {
+        const int count = 3 * r.vibrationGeometry.atomCount();
+        if (blank && line.trimmed().isEmpty())
+            return LineAction::Consumed;
+        blank = false;
+        const auto row = words(line);
+        if (row.size() == modes.size() + 1 && row[0] == QString::number(rows + 1)) {
+            for (int k = 0; k < modes.size(); ++k) {
+                const auto val = resultNumber(row[k + 1]);
+                if (!val) {
+                    warn(r, tr("未完の振動モード表を読み飛ばしました。"));
+                    return LineAction::FinishedConsumed;
+                }
+                modes[k].displacement[rows / 3][rows % 3] = *val;
+            }
+            if (++rows < count)
+                return LineAction::Consumed;
+            r.modes += modes;
+            return LineAction::FinishedConsumed;
+        }
+        warn(r, tr("未完の振動モード表を読み飛ばしました。"));
+        return LineAction::FinishedReplay;
+    }
+
+    void finish() override {
+        warn(r, tr("未完の振動モード表を読み飛ばしました。"));
+    }
+
+  private:
+    ResultData &r;
+    QVector<ResultMode> modes;
+    int rows = 0;
+    bool blank = true;
+};
+
+class IrIntensitySection : public LogSection {
+  public:
+    explicit IrIntensitySection(ResultData &result) : r(result) {}
+
+    LineAction feed(const QString &line) override {
+        ++after;
+        const auto row = words(line);
+        if (row.size() == 7 && row[2] == "||" && wholeNumber(row[0])) {
+            bool ok = false;
+            const int n = row[0].toInt(&ok) - 1;
+            const auto intensity = resultNumber(row[5]);
+            if (ok && n >= 0 && n < 6000 && n < r.modes.size() && intensity)
+                r.modes[n].intensity = *intensity;
+            return LineAction::Consumed;
+        }
+        return after <= 3 ? LineAction::Consumed : LineAction::FinishedReplay;
+    }
+
+  private:
+    ResultData &r;
+    int after = 0;
+};
+
+class ModeParser {
+  public:
+    void feed(const QString &line, ResultData &r, SectionList &sections) {
+        if (line.contains(u"(Projected Frequencies expressed")) {
+            r.modes.clear();
+            if (!r.frames.isEmpty())
+                r.vibrationGeometry = r.frames.last().molecule;
+            return;
+        }
+        if (QStringView(line).trimmed().startsWith(u"P.Frequency") && !r.vibrationGeometry.isEmpty()) {
+            const auto values = words(line).mid(1);
+            if (values.size() > 6 || r.modes.size() + values.size() > 3 * r.vibrationGeometry.atomCount()) {
+                warn(r, tr("未完の振動モード表を読み飛ばしました。"));
+                return;
+            }
+            QVector<ResultMode> modes;
+            modes.reserve(values.size());
+            for (const auto &f : values) {
+                const auto freq = resultNumber(f);
+                if (!freq) {
+                    warn(r, tr("未完の振動モード表を読み飛ばしました。"));
+                    return;
+                }
+                modes.append({*freq, std::numeric_limits<double>::quiet_NaN(),
+                              QVector<Vec>(r.vibrationGeometry.atomCount(), Vec::Zero())});
+            }
+            sections.push_back(std::make_unique<ModeTableSection>(r, std::move(modes)));
+            return;
+        }
+        if (line.contains(u"Projected Infra Red Intensities"))
+            sections.push_back(std::make_unique<IrIntensitySection>(r));
+    }
+};
+
+// --- 4. TDDFT excitations & ECD rotatory strength ---
+class ExcitationRootSection : public LogSection {
+  public:
+    ExcitationRootSection(ResultData &result, ResultExcitation state) : r(result), x(std::move(state)) {}
+
+    LineAction feed(const QString &line) override {
+        static const QRegularExpression root(
+            R"(^\s*Root\s+(\d+)\s+(?:(singlet|triplet)\s+)?(\S+)\s+(-?[\d.]+)\s+a\.u\.\s+(-?[\d.]+)\s+eV)");
+        static const QRegularExpression amplitude(
+            R"(^\s*Occ\.\s*(\d+)\s+(?:(alpha|beta)\s+)?\S{0,4}\s*---\s*Virt\.\s*(\d+)\s+(?:(alpha|beta)\s+)?)"
+            R"(\S{0,4}?\s*(-?\d*\.\d+)(?:\s+([XY]))?\s*$)");
+
+        if (block <= Within && line.contains(u"Virt.")) {
+            if (const auto m = amplitude.match(line); m.hasMatch()) {
+                block = Within;
+                if (const double coefficient = logNumber(m.captured(5)); std::isfinite(coefficient))
+                    x.contributions << ResultContribution{m.captured(1).toInt(), m.captured(3).toInt(),
+                                                          m.captured(2), coefficient, m.captured(6) == "Y"};
+                if (x.contributions.size() >= 8 * ResultExcitation::maxContributions)
+                    keepLargest(x.contributions);
+                return LineAction::Consumed;
+            }
+        }
+        if (block == Within || block == Closing) {
+            const auto after = QStringView(line).trimmed();
+            block = after.isEmpty() ? Closing : After;
+            if (after.startsWith(u"Occ.") || (block == After && QStringView(u"Occ.").startsWith(after)))
+                x.contributions.clear(); // An amplitude cut short.
+            if (block == Closing)
+                return LineAction::Consumed;
+            commit();
+            return LineAction::FinishedReplay;
+        }
+        if (--left < 0 || (line.contains(u"Root") && root.match(line).hasMatch())) {
+            commit();
+            return LineAction::FinishedReplay;
+        }
+        if (line.contains(u"Magnetic Transition Dipole (Length)")) {
+            gauge = "length";
+            return LineAction::Consumed;
+        }
+        if (line.contains(u"Rotatory Strength (1E-40 esu**2cm**2):")) {
+            rotation = logNumber(words(line).last());
+            return LineAction::Consumed;
+        }
+        if (line.contains(u"<S2> =")) {
+            x.s2 = logNumber(words(line).value(2));
+            return LineAction::Consumed;
+        }
+        if (line.contains(u"Dipole Oscillator Strength")) {
+            x.oscillator = logNumber(words(line).last());
+            return LineAction::Consumed;
+        }
+        // Leave other lines (e.g., Temperature/Multipole after a synthetic Root with no amplitudes) visible.
+        return LineAction::Ignored;
+    }
+
+    void finish() override {
+        if (block == Within || block == Closing)
+            x.contributions.clear(); // The log ends inside amplitudes.
+        commit();
+    }
+
+  private:
+    enum BlockState : uint8_t { Before, Within, Closing, After };
+
+    void commit() {
+        keepLargest(x.contributions);
+        if (std::isfinite(x.ev)) {
+            if (std::isfinite(rotation) && gauge == "length")
+                r.ecd.append(ResultEcd{x.root, x.spin, x.ev, rotation, "1e-40 esu^2 cm^2", gauge,
+                                       int(r.excitations.size())});
+            r.excitations << x;
+        }
+    }
+
+    ResultData &r;
+    ResultExcitation x;
+    double rotation = qQNaN();
+    QString gauge;
+    int left = 80;
+    BlockState block = Before;
+};
+
+class ExcitationParser {
+  public:
+    void feed(const QString &line, ResultData &r, SectionList &sections) {
+        static const QRegularExpression root(
+            R"(^\s*Root\s+(\d+)\s+(?:(singlet|triplet)\s+)?(\S+)\s+(-?[\d.]+)\s+a\.u\.\s+(-?[\d.]+)\s+eV)");
+        static const QRegularExpression electrons(R"(^\s*(Alpha|Beta) electrons\s*:\s*(\d+)\s*$)");
+        if (line.contains(u"electrons :")) {
+            if (const auto m = electrons.match(line); m.hasMatch())
+                (m.captured(1) == "Alpha" ? alphaElectrons : betaElectrons) = m.captured(2).toInt();
+        }
+        if (line.contains(u"Root") && r.excitations.size() < 2000) {
+            if (const auto m = root.match(line); m.hasMatch()) {
+                ResultExcitation x{m.captured(1).toInt(), m.captured(2), m.captured(3),
+                                   logNumber(m.captured(5))};
+                if (x.root == 1 &&
+                    std::any_of(r.excitations.begin(), r.excitations.end(),
+                                [&](const auto &e) { return e.root == 1 && e.spin == x.spin; })) {
+                    r.excitations.clear(); // A later TDDFT task replaces the earlier one.
+                    r.ecd.clear();
+                    r.tddft.reset();
+                }
+                if (alphaElectrons >= 0 && betaElectrons >= 0)
+                    r.tddft = ResultTddftInfo{alphaElectrons, betaElectrons};
+                sections.push_back(std::make_unique<ExcitationRootSection>(r, std::move(x)));
+            }
+        }
+    }
+
+  private:
+    int alphaElectrons = -1, betaElectrons = -1;
+};
+
+// --- 5. Charges & bond indices (Mulliken, BondIndexTable, Valency, ESP/RESP) ---
+class MullikenSection : public LogSection {
+  public:
+    explicit MullikenSection(ResultData &result) : r(result) {}
+
+    LineAction feed(const QString &line) override {
+        static const QRegularExpression atomRow(R"(^\s*(\d+)\s+([A-Za-z]{1,3}\w*)\s+(\S+)\s+(\S+)\s*$)");
+        if (--left >= 0) {
+            if (line.trimmed().isEmpty() && charges.isEmpty())
+                return LineAction::Consumed;
+            if (const auto m = atomRow.match(line);
+                m.hasMatch() && m.captured(1).toInt() == charges.size() + 1) {
+                charges << logNumber(m.captured(3)) - logNumber(m.captured(4));
+                return LineAction::Consumed;
+            }
+        }
+        finish();
+        return LineAction::FinishedReplay;
+    }
+
+    void finish() override {
+        if (!charges.isEmpty())
+            r.population.mulliken = charges;
+    }
+
+  private:
+    ResultData &r;
+    QVector<double> charges;
+    int left = 1 + maxAtoms;
+};
+
+class BondIndexSection : public LogSection {
+  public:
+    BondIndexSection(ResultData &result, int &bondAtomsOut) : r(result), bondAtoms(bondAtomsOut) {}
+
+    LineAction feed(const QString &line) override {
+        if ((!rows || blank == 0) && table.add(line)) {
+            rows = true;
+            blank = 0;
+            return LineAction::Consumed;
+        }
+        if (line.trimmed().isEmpty() && ++blank <= 2)
+            return LineAction::Consumed;
+        if (rows && line.contains(u"Large bond indices")) {
+            bondAtoms = table.store(r.population);
+            return LineAction::FinishedConsumed;
+        }
+        return LineAction::FinishedReplay;
+    }
+
+  private:
+    ResultData &r;
+    int &bondAtoms;
+    BondIndexTable table;
+    bool rows = false;
+    int blank = 0;
+};
+
+class ValencySection : public LogSection {
+  public:
+    ValencySection(ResultData &result, int expectedAtoms) : r(result), expected(expectedAtoms) {}
+
+    LineAction feed(const QString &line) override {
+        const auto row = words(line);
+        if ((row.size() != 6 && row.size() != 7) || !wholeNumber(row[0]) ||
+            row[0].toInt() != valency.size() + 1)
+            return LineAction::FinishedReplay;
+        const auto v = fortranNumber(row[row.size() - 5]), f = fortranNumber(row[row.size() - 4]);
+        if (!v || !f)
+            return LineAction::FinishedReplay;
+        valency << *v;
+        free << *f;
+        if (valency.size() < expected)
+            return LineAction::Consumed;
+        r.population.valency = valency;
+        r.population.freeElectrons = free;
+        return LineAction::FinishedConsumed;
+    }
+
+  private:
+    ResultData &r;
+    int expected = 0;
+    QVector<double> valency, free;
+};
+
+class EspSection : public LogSection {
+  public:
+    explicit EspSection(ResultData &result) : r(result) {}
+
+    LineAction feed(const QString &line) override {
+        const auto row = words(line);
+        if (row.size() < 6 || !wholeNumber(row[0])) {
+            if (esp.isEmpty() && --preamble >= 0)
+                return LineAction::Consumed;
+        } else if (row[0].toInt() == esp.size() + 1 && esp.size() < maxAtoms) {
+            esp << logNumber(row[5]);
+            if (row.size() >= 7)
+                resp << logNumber(row[6]);
+            return LineAction::Consumed;
+        }
+        finish();
+        return LineAction::FinishedReplay;
+    }
+
+    void finish() override {
+        if (!esp.isEmpty()) {
+            r.population.esp = esp;
+            if (resp.size() == esp.size())
+                r.population.resp = resp;
+            else
+                r.population.resp.clear();
+        }
+    }
+
+  private:
+    ResultData &r;
+    QVector<double> esp, resp;
+    int preamble = 7;
+};
+
+class PopulationParser {
+  public:
+    void feed(const QString &line, ResultData &r, SectionList &sections) {
+        if (line.contains(u"Total      gross population on atoms"))
+            sections.push_back(std::make_unique<MullikenSection>(r));
+        if (line.contains(u"----- Bond indices -----")) {
+            bondAtoms = 0;
+            sections.push_back(std::make_unique<BondIndexSection>(r, bondAtoms));
+        }
+        if (bondAtoms > 0 && line.contains(u"=Mulliken charge") && line.contains(u"Valency"))
+            sections.push_back(std::make_unique<ValencySection>(r, bondAtoms));
+        if (line.contains(u"Atom") && line.contains(u"Coordinates") && line.contains(u"Charge"))
+            sections.push_back(std::make_unique<EspSection>(r));
+    }
+
+  private:
+    int bondAtoms = 0;
+};
+
+// --- 6. EPR (ZORA hyperfine couplings & g-shift tensor; completely independent from NMR) ---
+class EprHyperfineSection : public LogSection {
+  public:
+    EprHyperfineSection(ResultData &result, int atom, QString element)
+        : r(result), atom(atom), element(std::move(element)) {}
+
+    LineAction feed(const QString &line) override {
+        if (--left < 0)
+            return LineAction::FinishedReplay;
+        const auto tokens = words(line);
+        if (tokens.size() != 6 || !fortranNumber(tokens[0]))
+            return LineAction::Consumed;
+        for (int k = 3; k < 6; ++k) {
+            const auto n = fortranNumber(tokens[k]);
+            if (!n)
+                return LineAction::FinishedReplay;
+            tensor[count++] = *n;
+        }
+        if (count < 9)
+            return LineAction::Consumed;
+        const ResultEprHyperfine row{atom, element, tensor};
+        bool replaced = false;
+        for (auto &existing : r.epr.hyperfine)
+            if (existing.atom == atom) {
+                existing = row;
+                replaced = true;
+                break;
+            }
+        if (!replaced && atom > 0 && r.epr.hyperfine.size() < 4096)
+            r.epr.hyperfine.append(row);
+        return LineAction::FinishedConsumed;
+    }
+
+  private:
+    ResultData &r;
+    int atom = 0;
+    QString element;
+    std::array<double, 9> tensor{};
+    int count = 0;
+    int left = 6;
+};
+
+class EprGshiftSection : public LogSection {
+  public:
+    explicit EprGshiftSection(ResultData &result) : r(result) {}
+
+    LineAction feed(const QString &line) override {
+        const auto tokens = words(line);
+        if (tokens.size() != 3)
+            return LineAction::FinishedReplay;
+        for (const auto &token : tokens) {
+            const auto n = fortranNumber(token);
+            if (!n)
+                return LineAction::FinishedReplay;
+            tensor[count++] = *n;
+        }
+        if (count < 9)
+            return LineAction::Consumed;
+        r.epr.gshiftPpt = tensor;
+        return LineAction::FinishedConsumed;
+    }
+
+  private:
+    ResultData &r;
+    std::array<double, 9> tensor{};
+    int count = 0;
+};
+
+class EprParser {
+  public:
+    // Returns true when this line was exclusively consumed by EPR (e.g., hyperfine Atom: lines).
+    bool feed(const QString &line, ResultData &r, SectionList &sections) {
+        if (line.contains(u"NWChem Input Module") || line.contains(u"Task  times") ||
+            line.contains(u"Chemical Shielding Tensors")) {
+            inHyperfine = false;
+            hyperfineAtom = 0;
+            hyperfineElement.clear();
+            return false;
+        }
+        if (line.contains(u"ZORA NMR Hyperfine")) {
+            inHyperfine = true;
+            hyperfineAtom = 0;
+            hyperfineElement.clear();
+            r.epr.hyperfine.clear();
+            return true;
+        }
+        if (inHyperfine) {
+            if (const auto t = QStringView(line).trimmed(); t.startsWith(u"Atom:")) {
+                const auto w = words(t);
+                hyperfineAtom = w.value(1).toInt();
+                hyperfineElement = w.value(2);
+                return true;
+            }
+            if (line.contains(u"Total hyperfine coupling tensor:")) {
+                sections.push_back(std::make_unique<EprHyperfineSection>(r, hyperfineAtom, hyperfineElement));
+                hyperfineAtom = 0;
+                hyperfineElement.clear();
+                return true;
+            }
+        }
+        if (line.contains(u"Total g shift Tensor")) {
+            inHyperfine = false;
+            hyperfineAtom = 0;
+            hyperfineElement.clear();
+            r.epr.gshiftPpt.reset();
+            sections.push_back(std::make_unique<EprGshiftSection>(r));
+            return true;
+        }
+        return false;
+    }
+
+  private:
+    bool inHyperfine = false;
+    int hyperfineAtom = 0;
+    QString hyperfineElement;
+};
+
+// --- 7. NMR (shielding & indirect spin-spin couplings; own private state only) ---
+class NmrParser {
+  public:
+    void feed(const QString &line) {
+        static const QRegularExpression spinPair(
+            R"(^\s*Atom\s+(\d+):\s+(\d+-[A-Za-z]+)\s+and\s+Atom\s+(\d+):\s+(\d+-[A-Za-z]+))");
+        if (line.contains(u"NWChem Input Module") || line.contains(u"Task  times") ||
+            line.contains(u"Total g shift Tensor") || line.contains(u"ZORA NMR Hyperfine")) {
+            shieldingAtom = 0;
+            shieldingElement.clear();
+        }
+        if (line.contains(u"Chemical Shielding Tensors")) {
+            shielding.clear();
+            shieldingAtom = 0;
+            shieldingElement.clear();
+        }
+        if (const auto t = QStringView(line).trimmed(); t.startsWith(u"Atom:")) {
+            const auto w = words(t);
+            shieldingAtom = w.value(1).toInt();
+            shieldingElement = w.value(2);
+        }
+        if (shieldingAtom > 0 && line.contains(u"isotropic =")) {
+            if (shieldingAtom == 1)
+                shielding.clear(); // A later NMR calculation replaces the earlier one.
+            if (shielding.size() < maxAtoms)
+                shielding << ResultShielding{shieldingAtom, shieldingElement,
+                                             logNumber(words(line.section('=', 1)).value(0))};
+        }
+        if (shieldingAtom > 0 && line.contains(u"anisotropy =") && !shielding.isEmpty()) {
+            shielding.last().anisotropy = logNumber(words(line.section('=', 1)).value(0));
+            shieldingAtom = 0;
+        }
+        if (line.contains(u"Indirect Spin-Spin Tensors")) {
+            spinspin.clear();
+            spinPairAtoms.clear();
+        }
+        if (line.contains(u" and Atom ")) {
+            if (const auto m = spinPair.match(line); m.hasMatch())
+                spinPairAtoms = {m.captured(1), m.captured(2), m.captured(3), m.captured(4)};
+        }
+        if (spinPairAtoms.size() == 4 && line.contains(u"Isotropic Spin-Spin Coupling =")) {
+            if (spinspin.size() < 20000)
+                spinspin << ResultSpinSpin{spinPairAtoms[0].toInt(), spinPairAtoms[2].toInt(),
+                                           spinPairAtoms[1], spinPairAtoms[3],
+                                           logNumber(words(line.section('=', 1)).value(0))};
+            spinPairAtoms.clear();
+        }
+    }
+
+    void finish(ResultData &r) const {
+        if (!shielding.isEmpty())
+            r.shielding = shielding;
+        if (!spinspin.isEmpty())
+            r.spinspin = spinspin;
+    }
+
+  private:
+    QVector<ResultShielding> shielding;
+    QVector<ResultSpinSpin> spinspin;
+    int shieldingAtom = 0;
+    QString shieldingElement;
+    QStringList spinPairAtoms;
+};
+
+// --- 8. Response properties (ORD & linear response polarizability) ---
+class OrdSection : public LogSection {
+  public:
+    OrdSection(ResultData &result, double frequency) : r(result), frequency(frequency) {}
+
+    LineAction feed(const QString &line) override {
+        if (--left < 0)
+            return LineAction::FinishedReplay;
+        const auto row = words(line);
+        if (row.size() == 4 && count < 9 && row[0].toInt() == count / 3 + 1) {
+            for (int k = 1; k < 4; ++k)
+                tensor[count++] = logNumber(row[k]);
+            return LineAction::Consumed;
+        }
+        if (count == 9 && line.trimmed().startsWith(u"average:")) {
+            const double iso = logNumber(row.value(1)), imaginary = logNumber(row.value(4));
+            if (std::isfinite(iso) && imaginary == 0 && r.ord.size() < 2000)
+                r.ord.append(ResultOrd{frequency, 45.5633525316 / frequency, iso, tensor, "au", "giao"});
+            return LineAction::FinishedConsumed;
+        }
+        return LineAction::Consumed;
+    }
+
+  private:
+    ResultData &r;
+    double frequency = 0;
+    std::array<double, 9> tensor{};
+    int count = 0;
+    int left = 15;
+};
+
+class PolarizabilitySection : public LogSection {
+  public:
+    PolarizabilitySection(ResultData &result, double &responseFrequency)
+        : r(result), responseFrequency(responseFrequency) {}
+
+    LineAction feed(const QString &line) override {
+        if (--left < 0) {
+            finish();
+            return LineAction::FinishedReplay;
+        }
+        const auto row = words(line);
+        if (row.size() == 4 && count <= 6 && (row[0] == "X" || row[0] == "Y" || row[0] == "Z")) {
+            for (int k = 1; k < 4; ++k)
+                polarizability.tensor[count++] = logNumber(row[k]);
+            return LineAction::Consumed;
+        }
+        if (line.contains(u"Isotropic   =")) {
+            polarizability.isotropic = logNumber(words(line.section('=', 1)).value(0));
+            hasIsotropic = true;
+            return LineAction::Consumed;
+        }
+        if (line.contains(u"Anisotropic =")) {
+            polarizability.anisotropy = logNumber(words(line.section('=', 1)).value(0));
+            if (count == 9 && hasIsotropic) {
+                finish();
+                return LineAction::FinishedConsumed;
+            }
+            return LineAction::Consumed;
+        }
+        if (line.contains(u"Frequency  =")) {
+            const double freq = logNumber(words(line.section('=', 1)).value(0));
+            polarizability.frequency = freq;
+            responseFrequency = freq;
+            return LineAction::Consumed;
+        }
+        // Leave unrelated lines visible to other parsers (e.g., BSSE right after polarizability).
+        return LineAction::Ignored;
+    }
+
+    void finish() override {
+        if (count == 9 && hasIsotropic) {
+            if (!r.frames.isEmpty())
+                polarizability.frameIndex = int(r.frames.size()) - 1;
+            r.polarizability = polarizability;
+        }
+    }
+
+  private:
+    ResultData &r;
+    double &responseFrequency;
+    ResultPolarizability polarizability;
+    int count = 0;
+    bool hasIsotropic = false;
+    int left = 15;
+};
+
+class ResponseParser {
+  public:
+    void feed(const QString &line, ResultData &r, SectionList &sections) {
+        if (line.contains(u"NWChem Input Module")) {
+            gauge.clear();
+            frequency = 0;
+        }
+        if (line.contains(u"Using GIAO formalism for OptRot"))
+            gauge = "giao";
+        if (line.trimmed().startsWith(u"Frequency  ="))
+            frequency = logNumber(words(line.section('=', 1)).value(0));
+        if (line.contains(u"Optical rotation tensor Beta") && gauge == "giao" && frequency > 0)
+            sections.push_back(std::make_unique<OrdSection>(r, frequency));
+        if (line.contains(u"Linear Response polarizability / au"))
+            sections.push_back(std::make_unique<PolarizabilitySection>(r, frequency));
+    }
+
+  private:
+    QString gauge;
+    double frequency = 0;
+};
+
+// --- 9. Dipole moment section ---
+class DipoleSection : public LogSection {
+  public:
+    explicit DipoleSection(ResultData &result) : r(result) {}
+
+    LineAction feed(const QString &line) override {
+        if (--left < 0) {
+            finish();
+            return LineAction::FinishedReplay;
+        }
+        const auto row = words(line);
+        if (row.size() >= 5 && row[0] == "1") {
+            const auto code = row.mid(1, 3).join("");
+            if (code == "100") {
+                dipole.au.x() = logNumber(row[4]);
+                hasX = true;
+            } else if (code == "010") {
+                dipole.au.y() = logNumber(row[4]);
+                hasY = true;
+            } else if (code == "001") {
+                dipole.au.z() = logNumber(row[4]);
+                hasZ = true;
+            }
+            if (hasX && hasY && hasZ) {
+                finish();
+                return LineAction::FinishedConsumed;
+            }
+            return LineAction::Consumed;
+        }
+        return LineAction::Ignored;
+    }
+
+    void finish() override {
+        if (hasX && hasY && hasZ) {
+            const double au = std::hypot(dipole.au.x(), dipole.au.y(), dipole.au.z());
+            dipole.debye = au * 2.541746473;
+            if (!r.frames.isEmpty())
+                dipole.frameIndex = int(r.frames.size()) - 1;
+            dipole.origin = "nwchem_multipole_origin";
+            r.dipole = dipole;
+        }
+    }
+
+  private:
+    ResultData &r;
+    ResultDipole dipole;
+    bool hasX = false, hasY = false, hasZ = false;
+    int left = 11;
+};
+
+// --- 10. Thermochemistry, orbitals, Raman, solvation ---
+class ThermochemistrySection : public LogSection {
+  public:
+    ThermochemistrySection(QVector<ResultThermochemistry> &target, double temperature) : out(target) {
+        t.temperature = temperature;
+    }
+
+    LineAction feed(const QString &line) override {
+        if (--left < 0 || (QStringView(line).trimmed().startsWith(u"Temperature") && line.contains('=') &&
+                           QStringView(line).trimmed().endsWith('K'))) {
+            finish();
+            return LineAction::FinishedReplay;
+        }
+        bool matched = false;
+        const auto field = [&](const char *label, std::optional<double> &dest) {
+            if (line.contains(label)) {
+                dest = logNumber(words(line.section('=', 1)).value(0));
+                matched = true;
+            }
+        };
+        field("Zero-Point correction to Energy", t.zpeKcal);
+        field("Thermal correction to Energy", t.energyKcal);
+        field("Thermal correction to Enthalpy", t.enthalpyKcal);
+        field("Total Entropy", t.entropyCal);
+        field("Cv (constant volume heat capacity)", t.cvCal);
+        field("frequency scaling parameter", t.frequencyScale);
+        if (!t.cvCal) {
+            field("- Translational", t.entropyTranslationalCal);
+            field("- Rotational", t.entropyRotationalCal);
+            field("- Vibrational", t.entropyVibrationalCal);
+        }
+        if (line.contains(u"symmetry #")) {
+            t.symmetryNumber = logNumber(line.section('=', -1).remove(')').trimmed());
+            matched = true;
+        }
+        return matched ? LineAction::Consumed : LineAction::Ignored;
+    }
+
+    void finish() override {
+        if (t.enthalpyKcal && t.entropyCal && out.size() < 20)
+            out << t;
+    }
+
+  private:
+    QVector<ResultThermochemistry> &out;
+    ResultThermochemistry t;
+    int left = 15;
+};
+
+class OrbitalParser {
+  public:
+    void feed(const QString &line, ResultData &r) {
+        static const QRegularExpression orbitalHeader(R"(Final (Alpha |Beta )?Molecular Orbital Analysis)");
+        static const QRegularExpression vector(
+            R"(^\s*Vector\s+(\d+)\s+Occ=\s*(\S+)\s+E=\s*(\S+)(?:\s+Symmetry=\s*(\S+))?)");
+        if (line.contains(u"Spin multiplicity:"))
+            r.spinMultiplicity = logNumber(words(line.section(':', 1)).value(0));
+        if (line.contains(u"Molecular Orbital Analysis")) {
+            if (const auto m = orbitalHeader.match(line); m.hasMatch()) {
+                orbitalSpin = m.captured(1).trimmed() == "Beta" ? "Beta" : "Alpha";
+                if (orbitalSpin == "Alpha")
+                    orbitals.clear();
+            }
+        }
+        if (!orbitalSpin.isEmpty() && line.contains(u"Vector") && orbitals.size() < 20000) {
+            if (const auto m = vector.match(line); m.hasMatch())
+                orbitals << ResultOrbital{m.captured(4), orbitalSpin, logNumber(m.captured(3)),
+                                          logNumber(m.captured(2)), m.captured(1).toInt()};
+        }
+    }
+
+    void finish(ResultData &r) const {
+        if (r.orbitals.isEmpty())
+            r.orbitals = orbitals;
+    }
+
+  private:
+    QString orbitalSpin;
+    QVector<ResultOrbital> orbitals;
+};
+
+class RamanParser {
+  public:
+    void feed(const QString &line, ResultData &r) {
+        if (line.contains(u"Showing rminfo:"))
+            r.raman.clear();
+        if (line.trimmed().startsWith(u"rminfo(")) {
+            static const QRegularExpression raman(
+                R"(^\s*rminfo\(\s*(\d+)\)\s*=\(\s*([^,]+),[^,]+,[^,]+,([^\)]+)\))");
+            if (const auto match = raman.match(line); match.hasMatch() && r.raman.size() < 4096)
+                r.raman.append(ResultRaman{match.captured(1).toInt(), logNumber(match.captured(2)),
+                                           logNumber(match.captured(3))});
+        }
+    }
+
+    void finish(ResultData &r) const {
+        if (r.raman.isEmpty())
+            return;
+        QSet<int> matched;
+        const auto rigid = resultRigidModes(r);
+        for (auto &row : r.raman) {
+            int best = -1;
+            double distance = .02; // Printed Raman/mode frequencies are rounded to 0.01 cm⁻¹.
+            for (int j = 0; j < r.modes.size(); ++j) {
+                const auto delta = std::abs(r.modes[j].frequency - row.frequency);
+                if (!rigid.value(j) && !matched.contains(j) && delta < distance) {
+                    best = j;
+                    distance = delta;
+                }
+            }
+            if (best >= 0) {
+                row.mode = best;
+                matched.insert(best);
+            }
+        }
+    }
+};
+
+class SolvationParser {
+  public:
+    void feed(const QString &line) {
+        const auto field = [&](const char *label) {
+            return logNumber(words(line.section(label, 1).section('=', 1)).value(0));
+        };
+        if (line.contains(u"gas phase energy ="))
+            solvation.gas = field("energy");
+        else if (line.contains(u"sol phase energy ="))
+            solvation.solution = field("energy");
+        if (line.contains(u"fixed-concentration free energy of solvation ="))
+            solvation.smdDg = field("solvation");
+        if (line.contains(u"total free energy in solvent including G(SMD-CDS) ="))
+            solvation.smdTotal = field("G(SMD-CDS)");
+    }
+
+    void finish(ResultData &r) const {
+        if (!solvation.isEmpty())
+            r.solvation = solvation;
+    }
+
+  private:
+    ResultSolvation solvation;
+};
+
+// --- 11. Reaction paths (Scan, NEB, IRC) ---
+class NebPathEnergiesSection : public LogSection {
+  public:
+    NebPathEnergiesSection(int iteration, QVector<double> &target, int &targetIteration)
+        : iteration(iteration), out(target), outIteration(targetIteration) {}
+
+    LineAction feed(const QString &line) override {
+        const auto row = words(line);
+        if (row.size() == 3 && row[0] == "neb:" && row[1] == QString::number(energies.size() + 1)) {
+            if (const auto e = resultNumber(row[2]); e && energies.size() < 1000) {
+                energies << *e;
+                return LineAction::Consumed;
+            }
+        } else if (energies.isEmpty() && row.size() == 2 && row[1].startsWith(u"---"))
+            return LineAction::Consumed;
+        finish();
+        return LineAction::FinishedReplay;
+    }
+
+    void finish() override {
+        if (!energies.isEmpty()) {
+            out = energies;
+            outIteration = iteration;
+        }
+    }
+
+  private:
+    int iteration = 0;
+    QVector<double> energies;
+    QVector<double> &out;
+    int &outIteration;
+};
+
+class NebBeadListSection : public LogSection {
+  public:
+    NebBeadListSection(int iteration, QVector<Document> &pathOut, QVector<double> &energiesOut,
+                       int &iterationOut)
+        : iteration(iteration), pathOut(pathOut), energiesOut(energiesOut), iterationOut(iterationOut) {}
+
+    LineAction feed(const QString &line) override {
+        const auto row = words(line);
+        if (heading && row.size() == 1 && row[0].startsWith(u"---")) {
+            heading = false;
+            return LineAction::Consumed;
+        }
+        heading = false;
+        try {
+            if (atoms < 0) {
+                if (row.size() != 1 || path.size() >= 1000) {
+                    finish();
+                    return LineAction::FinishedReplay;
+                }
+                atoms = integer(row[0], 1, maxAtoms);
+                bead = Document();
+                energy = qQNaN();
+            } else if (!std::isfinite(energy)) {
+                if (!line.trimmed().startsWith(u"energy=")) {
+                    finish();
+                    return LineAction::FinishedReplay;
+                }
+                energy = number(line.section('=', 1).trimmed());
+            } else {
+                if (row.size() != 4) {
+                    finish();
+                    return LineAction::FinishedReplay;
+                }
+                bead.addAtom(atom(row[0], point(row, 1)));
+                if (bead.atomCount() == atoms) {
+                    if (!path.isEmpty() && path.first().atomCount() != atoms) {
+                        finish();
+                        return LineAction::FinishedReplay;
+                    }
+                    path << std::move(bead);
+                    energies << energy;
+                    atoms = -1;
+                }
+            }
+        } catch (const std::exception &) {
+            finish();
+            return LineAction::FinishedReplay;
+        }
+        return LineAction::Consumed;
+    }
+
+    void finish() override {
+        if (!path.isEmpty() && path.size() == energies.size()) {
+            pathOut = path;
+            energiesOut = energies;
+            iterationOut = iteration;
+        }
+    }
+
+  private:
+    int iteration = 0;
+    QVector<Document> path;
+    QVector<double> energies;
+    Document bead;
+    int atoms = -1;
+    double energy = qQNaN();
+    bool heading = true;
+    QVector<Document> &pathOut;
+    QVector<double> &energiesOut;
+    int &iterationOut;
+};
+
+class PathTracker {
+  public:
+    int currentScanPoint() const {
+        return scanPoint;
+    }
+
+    void recordScanEnergy(double hartree) {
+        if (scanPoint > 0 && scan.contains(scanPoint)) {
+            scan[scanPoint].data.energy = hartree;
+            scan[scanPoint].hasEnergy = true;
+        }
+    }
+
+    void recordScanFrame(int scanAt, int frameIndex) {
+        if (scanAt > 0 && scan.contains(scanAt))
+            scan[scanAt].data.frame = frameIndex;
+    }
+
+    void feed(const QString &line, ResultData &r, SectionList &sections) {
+        readScan(line);
+        readNeb(line, sections);
+        readIrc(line, r);
+    }
+
+    void finish(ResultData &r) {
+        finishScan(r);
+        finishNeb(r);
+        finishIrc(r);
+    }
+
+  private:
+    struct PendingScanPoint {
+        ResultScanPoint data;
+        bool hasEnergy = false;
+    };
+
+    void readScan(const QString &line) {
+        static const QRegularExpression scanMark(
+            R"(MolForma scan (\d+)/(\d+) ([a-z]+(?: \d+)+) = ([-+.0-9eE]+)(?: and ([a-z]+(?: \d+)+) = ([-+.0-9eE]+))?)");
+        if (!line.contains(u"MolForma scan"))
+            return;
+        if (const auto m = scanMark.match(line); m.hasMatch() && m.captured(1).toInt() > scanPoint) {
+            scanPoint = m.captured(1).toInt();
+            if (scan.size() < 1000) {
+                PendingScanPoint pt;
+                pt.data.point = scanPoint;
+                pt.data.points = m.captured(2).toInt();
+                pt.data.coordinate = m.captured(3);
+                pt.data.value = logNumber(m.captured(4));
+                if (m.hasCaptured(5)) {
+                    pt.data.coordinate2 = m.captured(5);
+                    pt.data.value2 = logNumber(m.captured(6));
+                }
+                scan[scanPoint] = std::move(pt);
+            }
+        }
+    }
+
+    void readNeb(const QString &line, SectionList &sections) {
+        if (!line.contains(u"neb") && !line.contains(u"XYZ FILE for bead_list"))
+            return;
+        const auto tokens = words(line);
+        if (tokens.size() == 4 && tokens[0] == "neb:" && tokens[1] == "iteration" && tokens[2] == "#")
+            nebIteration = safeInt(tokens[3], nebIteration);
+        if (line.contains(u"neb: Initial Path Energy") || line.contains(u"neb: Path Energy #")) {
+            const int iteration = line.contains(u"Initial") ? 0 : safeInt(tokens.value(4), 0);
+            sections.push_back(
+                std::make_unique<NebPathEnergiesSection>(iteration, nebEnergies, nebEnergiesIteration));
+        }
+        if (line.contains(u"XYZ FILE for bead_list"))
+            sections.push_back(std::make_unique<NebBeadListSection>(nebIteration, nebPath, nebPathEnergies,
+                                                                    nebPathIteration));
+        if (line.startsWith(u"@neb")) {
+            static const QRegularExpression step(R"(^@neb\s+(\d+)((?:\s+\S+){9})\s*$)");
+            static const QRegularExpression tolerance(R"(^@neb (Gmax|Grms|Xmax|Xrms) tolerance\s*=\s*(\S+))");
+            if (const auto m = step.match(line); m.hasMatch() && nebSteps.size() < 20000) {
+                const auto columns = words(m.captured(2));
+                nebSteps << ResultNebStep{
+                    m.captured(1).toInt(), logNumber(columns[0]), logNumber(columns[1]),
+                    logNumber(columns[2]), logNumber(columns[3]), logNumber(columns[4]),
+                    logNumber(columns[5]), logNumber(columns[6]), logNumber(columns[7])};
+            } else if (const auto t = tolerance.match(line); t.hasMatch())
+                nebThresholds.set(t.captured(1).toLower(), logNumber(t.captured(2)));
+            else if (line.contains(u"NEB calculation not converged"))
+                nebConverged = 0;
+            else if (line.contains(u"NEB calculation converged"))
+                nebConverged = 1;
+        }
+    }
+
+    void readIrc(const QString &line, const ResultData &r) {
+        static const QRegularExpression ircPoint(R"(^&\s+(\d+)((?:\s+\S+){6})\s*$)");
+        if (line.contains(u"Forward IRC optimization") || line.contains(u"Backward IRC optimization")) {
+            if (ircDirection.isEmpty()) {
+                if (!r.energies.isEmpty())
+                    irc.tsEnergy = r.energies.last().hartree;
+                irc.tsFrame = int(r.frames.size()) - 1;
+            }
+            ircDirection = line.contains(u"Forward") ? "forward" : "backward";
+        }
+        ircConverged += line.contains(u"IRC Optimization converged");
+        if (line.startsWith('&') && !ircDirection.isEmpty() && ircPoints.size() < 5000) {
+            if (const auto m = ircPoint.match(line); m.hasMatch()) {
+                const auto columns = words(m.captured(2));
+                ircPoints << ResultIrcPoint{ircDirection, m.captured(1).toInt(), logNumber(columns[0]),
+                                            logNumber(columns[2]), int(r.frames.size()) - 1};
+            }
+        }
+    }
+
+    void finishScan(ResultData &r) const {
+        if (scan.isEmpty())
+            return;
+        r.scan.clear();
+        for (const auto &point : std::as_const(scan))
+            if (point.hasEnergy)
+                r.scan << point.data;
+    }
+
+    void finishNeb(ResultData &r) const {
+        if (nebPath.isEmpty() && nebEnergies.isEmpty())
+            return;
+        ResultNeb neb;
+        if (!nebPath.isEmpty()) {
+            const bool precise =
+                nebEnergiesIteration == nebPathIteration && nebEnergies.size() == nebPath.size();
+            double distance = 0;
+            for (int k = 0; k < nebPath.size(); ++k) {
+                if (k > 0) {
+                    double squares = 0;
+                    for (int i = 0; i < nebPath[k].atomCount(); ++i)
+                        squares +=
+                            (nebPath[k].atomAt(i).position - nebPath[k - 1].atomAt(i).position).squaredNorm();
+                    distance += std::sqrt(squares);
+                }
+                addFrame(r, nebPath[k], tr("NEB 像 %1").arg(k + 1));
+                neb.points << ResultNebPoint{k + 1, precise ? nebEnergies[k] : nebPathEnergies[k],
+                                             int(r.frames.size()) - 1, distance};
+            }
+            neb.iteration = nebPathIteration;
+        } else {
+            for (int k = 0; k < nebEnergies.size(); ++k)
+                neb.points << ResultNebPoint{k + 1, nebEnergies[k]};
+            neb.iteration = nebEnergiesIteration;
+            warn(r, tr("NEBの経路の構造はログにありません（入力のnebブロックにprint_shiftを指定すると出力"
+                       "されます）。"));
+        }
+        neb.steps = nebSteps;
+        neb.thresholds = nebThresholds;
+        if (nebConverged >= 0)
+            neb.converged = nebConverged == 1;
+        if (nebConverged == 0)
+            warn(r, tr("NEBの経路は最大ステップ数までに収束していません。最高点の構造は遷移状態の目安として"
+                       "遷移状態探索に使ってください。"));
+        r.neb = std::move(neb);
+    }
+
+    void finishIrc(ResultData &r) {
+        if (ircPoints.isEmpty())
+            return;
+        irc.points = ircPoints;
+        QStringList directions;
+        for (const auto *direction : {"forward", "backward"})
+            if (std::any_of(ircPoints.begin(), ircPoints.end(),
+                            [&](const ResultIrcPoint &p) { return p.direction == direction; }))
+                directions << QString::fromLatin1(direction);
+        irc.directions = directions;
+        irc.complete = ircConverged >= directions.size();
+        r.irc = irc;
+    }
+
+    QMap<int, PendingScanPoint> scan;
+    int scanPoint = 0;
+    int nebIteration = 0, nebEnergiesIteration = -1, nebPathIteration = -1, nebConverged = -1;
+    QVector<double> nebEnergies, nebPathEnergies;
+    QVector<Document> nebPath;
+    QVector<ResultNebStep> nebSteps;
+    ResultThresholds nebThresholds;
+    QString ircDirection;
+    int ircConverged = 0;
+    QVector<ResultIrcPoint> ircPoints;
+    ResultIrc irc;
+};
 } // namespace
+
 bool nwchemOutputStart(QByteArrayView head) {
     return head.contains("Northwest Computational Chemistry Package") || head.contains("NWChem Input Module");
 }
+
 bool nwchemLineReports(const QString &line, NwchemFailure failure) {
     static const auto pattern = [](const char *expression) {
         return QRegularExpression(QString::fromLatin1(expression), QRegularExpression::CaseInsensitiveOption);
@@ -107,15 +1515,18 @@ bool nwchemLineReports(const QString &line, NwchemFailure failure) {
     }
     return false;
 }
+
 bool NwchemEnergySummary::relevant(QByteArrayView line) {
     return hasEnergyWord(line) || line.contains("NWChem Input Module") ||
            line.contains("Frequency Analysis") || line.contains("Raman Analysis") ||
            line.contains("Total times") || line.contains("number of monomers") || line.contains("BSSE error");
 }
+
 void NwchemEnergySummary::add(const QString &line) {
     const auto total = totalEnergy(line);
     add(line, total ? &*total : nullptr);
 }
+
 void NwchemEnergySummary::add(const QString &line, const NwchemTotalEnergy *total) {
     static const QRegularExpression corrected(R"(^\s*Corrected energy\s*=\s*([-+0-9.eEdD]+)\s*$)");
     static const QRegularExpression supermolecular(R"(^\s*Supermolecular energy\s*=\s*([-+0-9.eEdD]+)\s*$)");
@@ -187,167 +1598,36 @@ void NwchemEnergySummary::add(const QString &line, const NwchemTotalEnergy *tota
         task.since.clear();
     }
 }
-QJsonObject NwchemEnergySummary::energy() const {
+
+std::optional<ResultFinalEnergy> NwchemEnergySummary::energy() const {
     for (auto it = tasks.crbegin(); it != tasks.crend(); ++it) {
         if (!it->energy || (it->raman && !it->frequency))
             continue;
         if (it->bsse)
-            return {{"hartree", it->corrected}, {"method", it->lastMethod}, {"source", "bsse_corrected"}};
+            return ResultFinalEnergy{it->corrected, it->lastMethod, ResultEnergySource::BsseCorrected};
         if (it->frequency)
-            return {{"hartree", it->first}, {"method", it->firstMethod}, {"source", "frequency_reference"}};
-        return {{"hartree", it->last}, {"method", it->lastMethod}, {"source", "final"}};
+            return ResultFinalEnergy{it->first, it->firstMethod, ResultEnergySource::FrequencyReference};
+        return ResultFinalEnergy{it->last, it->lastMethod, ResultEnergySource::Final};
     }
-    return {};
+    return std::nullopt;
 }
-QJsonObject NwchemEnergySummary::bsse() const {
+
+std::optional<ResultBsse> NwchemEnergySummary::bsse() const {
     for (auto it = tasks.crbegin(); it != tasks.crend(); ++it) {
         if (!it->bsse)
             continue;
-        QJsonObject o{
-            {"error", it->error}, {"supermolecular", it->supermolecular}, {"corrected", it->corrected}};
+        ResultBsse o{it->error, it->supermolecular, it->corrected};
         if (std::abs(it->error - it->nwchemError) > 1e-9)
-            o["nwchem_error"] = it->nwchemError;
+            o.nwchemError = it->nwchemError;
         if (std::isfinite(it->monomerSum)) {
-            o["interaction"] = it->corrected - it->monomerSum;
-            o["interaction_uncorrected"] = it->supermolecular - it->monomerSum;
+            o.interaction = it->corrected - it->monomerSum;
+            o.interactionUncorrected = it->supermolecular - it->monomerSum;
         }
         return o;
     }
-    return {};
+    return std::nullopt;
 }
-namespace {
-// Display text only; the outcome is stored separately from the translated status.
-const char *const IncompleteStatus = QT_TR_NOOP("正常終了マーカーなし（実行中・中断・不完全なログの可能性）"),
-                  *const ErrorStatus = QT_TR_NOOP("NWChemエラー: %1"),
-                  *const MessageStatus = QT_TR_NOOP("エラー・未収束メッセージあり（ログを確認）"),
-                  *const NormalStatus =
-                      QT_TR_NOOP("正常終了マーカーあり（各taskの結果は「概要」とログで確認）");
-// A DRIVER step ("@ 3 -76.02 -1.2D-05 0.0003 ..."), and the thresholds printed before the steps.
-const QRegularExpression &stepLine() {
-    static const QRegularExpression pattern(R"(^@\s+(\d+)((?:\s+\S+){7})\s*$)");
-    return pattern;
-}
-const QRegularExpression &thresholdLine() {
-    static const QRegularExpression pattern(
-        R"(^\s*(?:maximum|rms) (?:gradient|cartesian step) threshold\s+\((gmax|grms|xmax|xrms)\)\s*=\s*(\S+))");
-    return pattern;
-}
-ResultStep resultStep(const QRegularExpressionMatch &m) {
-    const auto columns = words(m.captured(2));
-    return {m.captured(1).toInt(), logNumber(columns[0]), logNumber(columns[1]), logNumber(columns[2]),
-            logNumber(columns[3]), logNumber(columns[4]), logNumber(columns[5]), logNumber(columns[6])};
-}
-// The largest amplitudes of an excited state, in the order they had.
-void keepLargest(QVector<ResultContribution> &list) {
-    if (list.size() <= ResultExcitation::maxContributions)
-        return;
-    QVector<double> sizes;
-    for (const auto &c : std::as_const(list))
-        sizes << std::abs(c.coefficient);
-    std::sort(sizes.begin(), sizes.end(), std::greater<>());
-    const double least = sizes[ResultExcitation::maxContributions - 1];
-    QVector<ResultContribution> kept;
-    for (const auto &c : std::as_const(list))
-        if (std::abs(c.coefficient) >= least && kept.size() < ResultExcitation::maxContributions)
-            kept << c;
-    list = kept;
-}
-// The bond indices of the Mulliken analysis. NWChem prints the whole matrix, eight columns at a time
-// with all the rows of each ("  1- 9   0.00972"). Rows and columns are counted here: the two digits
-// printed for them are "**" from the 100th atom on.
-class BondIndexTable {
-  public:
-    // A row of the matrix; false for any other line, which ends the table.
-    bool add(const QString &line) {
-        static const QRegularExpression entry(R"(\s*(\d+|\*+)-\s*(\d+|\*+)\s*(-?\d+\.\d+))");
-        QRegularExpressionMatch entries[8];
-        int count = 0;
-        qsizetype at = 0;
-        for (; count < 8; ++count) {
-            entries[count] = entry.match(line, at, QRegularExpression::NormalMatch,
-                                         QRegularExpression::AnchorAtOffsetMatchOption);
-            if (!entries[count].hasMatch())
-                break;
-            at = entries[count].capturedEnd();
-        }
-        if (count == 0 || !QStringView(line).mid(at).trimmed().isEmpty())
-            return false;
-        // The first row again: the next eight columns.
-        if (row > 0 && entries[0].capturedView(1) == u"1") {
-            if (columns != 8 || (atoms > 0 && row != atoms))
-                return valid = false;
-            atoms = row;
-            row = 0;
-            ++block;
-        }
-        if (++row == 1)
-            columns = count;
-        if (count != columns || row > maxAtoms || (atoms > 0 && (row > atoms || 8 * block + count > atoms)))
-            return valid = false;
-        const auto labelled = [](QStringView label, int number) {
-            return label.startsWith('*') || label == QString::number(number);
-        };
-        for (int k = 0; k < count; ++k) {
-            const int column = 8 * block + k + 1;
-            const auto value = fortranNumber(entries[k].captured(3));
-            if (!labelled(entries[k].capturedView(1), row) || !labelled(entries[k].capturedView(2), column) ||
-                !value)
-                return valid = false;
-            if (row >= column)
-                continue; // The matrix is symmetric, with zeros on its diagonal.
-            ++pairs;
-            const Pair pair{row, column, *value};
-            if (std::abs(*value) >= NotableBondIndex && notable.size() < maxBondIndices)
-                notable << pair;
-            if (!large && all.size() == maxBondIndices) {
-                large = true;
-                all = {};
-            }
-            if (!large)
-                all << pair;
-        }
-        return true;
-    }
-    // The table into the properties, if all of it was read: every pair, or the notable ones of a
-    // large molecule. Returns the number of atoms, 0 for a table that is not complete.
-    int store(QJsonObject &properties) const {
-        const int count = atoms > 0 ? atoms : row;
-        if (!valid || count < 1 || row != count || 8 * block + columns != count ||
-            pairs != qint64(count) * (count - 1) / 2)
-            return 0;
-        auto list = large ? notable : all;
-        std::sort(list.begin(), list.end(),
-                  [](const Pair &p, const Pair &q) { return p.a != q.a ? p.a < q.a : p.b < q.b; });
-        QJsonArray indices;
-        for (const auto &pair : std::as_const(list))
-            indices << QJsonObject{{"a", pair.a}, {"b", pair.b}, {"value", pair.value}};
-        if (count > 1)
-            properties["bond_indices"] = indices;
-        else
-            properties.remove("bond_indices"); // An atom has no pairs.
-        if (large)
-            properties["bond_indices_omitted"] = double(pairs - list.size());
-        else
-            properties.remove("bond_indices_omitted");
-        return count;
-    }
 
-  private:
-    struct Pair {
-        int a, b; // Atom numbers from 1, a < b.
-        double value;
-    };
-    QVector<Pair> all, notable; // `all` while the pairs are at most maxBondIndices.
-    bool valid = true, large = false;
-    int atoms = 0, row = 0, block = 0, columns = 0; // The row and the columns of the last line.
-    qint64 pairs = 0;
-};
-// A whole number, as the first column of the tables of a log.
-bool wholeNumber(const QString &text) {
-    static const QRegularExpression index("^\\d+$");
-    return index.match(text).hasMatch();
-}
-} // namespace
 // The state of one reading; NwchemLog only holds it.
 class NwchemLog::Reader {
   public:
@@ -357,10 +1637,12 @@ class NwchemLog::Reader {
             result->outcome = ResultOutcome::Incomplete;
         }
     }
+
     void add(const QString &line);
     void addBytes(QByteArrayView line);
     void finish();
-    ResultData *result;
+
+    ResultData *result = nullptr;
     NwchemEnergySummary energySummary;
     NwchemOptimization driver;
     int started = 0;
@@ -369,65 +1651,32 @@ class NwchemLog::Reader {
 
   private:
     int lineNumber = 0;
-    bool busy = false; // The current task has printed something since its input banner.
-    bool recognized = false, fatal = false;
-    // Which of the warnings is the note of a converged optimization (-1: none), to take it back when
-    // the last optimization of the log did not converge.
-    int convergenceNote = -1;
-    QString abort, orbitalSpin, ircDirection, shieldingElement;
-    QString responseGauge;
-    double responseFrequency = 0;
-    int alphaElectrons = -1, betaElectrons = -1; // As last printed (-1: not yet).
-    int bondAtoms = 0;  // The atoms of the bond-index matrix just read, for the valencies after it.
-    QStringList recent; // The lines before this one, for the message that precedes an error.
-    QVector<ResultOrbital> orbitals;
-    QJsonArray thermochemistry, ircPoints, shielding, spinspin;
-    QStringList spinPairAtoms; // The atoms and isotopes of the spin–spin coupling being read.
-    QJsonObject irc, solvation;
-    QMap<int, QJsonObject> scan;
-    int scanPoint = 0, shieldingAtom = 0, ircConverged = 0;
-    // NEB: the step being computed; the path energies of a step, and the path structures and their
-    // energies of a step (printed with print_shift); the "@neb" steps, the thresholds and whether
-    // NWChem said the path converged (-1: not said).
-    int nebIteration = 0, nebEnergiesIteration = -1, nebPathIteration = -1, nebConverged = -1;
-    QVector<double> nebEnergies, nebPathEnergies;
-    QVector<Document> nebPath;
-    QJsonArray nebSteps;
-    QJsonObject nebThresholds;
-    // The sections being read: each takes the following lines until it returns false, and nullptr
-    // once the log ends.
-    QVector<std::function<bool(const QString *line)>> sections;
-    // What a running job shows: the tasks begun, the DRIVER optimization and the last energy.
+    bool busy = false;
+    bool recognized = false;
+
+    ErrorTracker errorTracker;
+    EprParser eprParser;
+    NmrParser nmrParser;
+    RamanParser ramanParser;
+    PathTracker pathTracker;
+    SolvationParser solvationParser;
+    PopulationParser populationParser;
+    ResponseParser responseParser;
+    OrbitalParser orbitalParser;
+    ModeParser modeParser;
+    ExcitationParser excitationParser;
+    QVector<ResultThermochemistry> thermochemistry;
+    SectionList sections;
+
     void progress(const QString &line, const NwchemTotalEnergy *total);
     void beginOptimization();
-    // What the result holds, one reader for each kind of it; each sees every line.
     void read(const QString &line, const NwchemTotalEnergy *total);
-    void readErrors(const QString &line);
-    void readScan(const QString &line);
-    void readNeb(const QString &line);
-    void readIrc(const QString &line);
-    void readSolvation(const QString &line);
-    void readCharges(const QString &line);
-    void readEpr(const QString &line);
-    void readNmr(const QString &line);
-    void readResponse(const QString &line);
-    void readOrbitals(const QString &line);
-    void readDipole(const QString &line);
-    void readThermochemistry(const QString &line);
-    void readRaman(const QString &line);
-    void readEnergy(const QString &line, const NwchemTotalEnergy *total);
-    void readCoordinates(const QString &line);
-    void readModes(const QString &line);
-    void readExcitations(const QString &line);
-    // The end of the log: what was gathered goes into the result.
+    void dispatchTriggers(const QString &line);
     void finishOptimization();
-    void finishScan();
-    void finishNeb();
-    void finishIrc();
-    void finishRaman();
     void finishOutcome();
     void finishEnergy();
 };
+
 NwchemLog::NwchemLog(ResultData *data) : reader(std::make_unique<Reader>(data)) {}
 NwchemLog::~NwchemLog() = default;
 NwchemLog::NwchemLog(NwchemLog &&) noexcept = default;
@@ -459,24 +1708,18 @@ QString NwchemLog::energyMethod() const {
 bool NwchemLog::ended() const {
     return reader->energySummary.normalTermination();
 }
+
 void NwchemLog::Reader::add(const QString &line) {
     ++lineNumber;
-    // Sections begun by earlier lines see this one first: it may end them.
-    for (int i = 0; i < sections.size();)
-        if (sections[i](&line))
-            ++i;
-        else
-            sections.removeAt(i);
     const auto printed = totalEnergy(line);
     const auto *total = printed ? &*printed : nullptr;
     energySummary.add(line, total);
     progress(line, total);
     if (result)
         read(line, total);
-    recent << line;
-    if (recent.size() > 4)
-        recent.removeFirst();
+    errorTracker.remember(line);
 }
+
 void NwchemLog::Reader::addBytes(QByteArrayView line) {
     // Without a result, only the lines of the energy summary and of the progress are decoded.
     if (!result && !NwchemEnergySummary::relevant(line) && !optimizationLine(line)) {
@@ -485,6 +1728,7 @@ void NwchemLog::Reader::addBytes(QByteArrayView line) {
     }
     add(QString::fromUtf8(line));
 }
+
 void NwchemLog::Reader::beginOptimization() {
     if (!driver.present || driver.task != started - 1) {
         driver = {};
@@ -492,6 +1736,7 @@ void NwchemLog::Reader::beginOptimization() {
         driver.present = true;
     }
 }
+
 void NwchemLog::Reader::progress(const QString &line, const NwchemTotalEnergy *total) {
     if (line.contains(u"NWChem Input Module")) {
         // NWChem reads the input again before each task; repeated banners start no new task.
@@ -521,7 +1766,7 @@ void NwchemLog::Reader::progress(const QString &line, const NwchemTotalEnergy *t
                    line.contains(u"threshold") ? thresholdLine().match(line) : QRegularExpressionMatch();
                t.hasMatch()) {
         beginOptimization();
-        driver.thresholds[t.captured(1)] = logNumber(t.captured(2));
+        driver.thresholds.set(t.captured(1), logNumber(t.captured(2)));
         busy = true;
     } else if (line.contains(u"Optimization converged")) {
         beginOptimization();
@@ -534,772 +1779,79 @@ void NwchemLog::Reader::progress(const QString &line, const NwchemTotalEnergy *t
     } else if (line.contains(u"Frequency Analysis"))
         busy = true;
 }
+
 void NwchemLog::Reader::read(const QString &line, const NwchemTotalEnergy *total) {
-    recognized |= line.contains(u"NWChem");
-    readEpr(line);
-    readRaman(line);
-    readErrors(line);
-    readScan(line);
-    readNeb(line);
-    readIrc(line);
-    readSolvation(line);
-    readCharges(line);
-    readNmr(line);
-    readResponse(line);
-    readOrbitals(line);
-    readDipole(line);
-    readThermochemistry(line);
-    readEnergy(line, total);
-    readCoordinates(line);
-    readModes(line);
-    readExcitations(line);
-}
-// The ZORA hyperfine couplings and the g shift of an EPR calculation.
-void NwchemLog::Reader::readEpr(const QString &line) {
     auto &r = *result;
-    if (line.contains(u"ZORA NMR Hyperfine"))
-        r.properties["epr_hyperfine"] = QJsonArray();
-    if (line.contains(u"Total hyperfine coupling tensor:")) {
-        const int atom = shieldingAtom;
-        const auto element = shieldingElement;
-        shieldingAtom = 0;
-        sections << [&r, atom, element, tensor = QJsonArray(), left = 6](const QString *text) mutable {
-            if (!text || --left < 0)
-                return false;
-            const auto tokens = words(*text);
-            if (tokens.size() != 6 || !fortranNumber(tokens[0]))
-                return true;
-            for (int k = 3; k < 6; ++k) {
-                const auto n = fortranNumber(tokens[k]);
-                if (!n)
-                    return false;
-                tensor.append(*n);
-            }
-            if (tensor.size() < 9)
-                return true;
-            auto rows = r.properties["epr_hyperfine"].toArray();
-            const QJsonObject row{{"atom", atom}, {"element", element}, {"tensor_mhz", tensor}};
-            bool replaced = false;
-            for (int i = 0; i < rows.size(); ++i)
-                if (rows[i].toObject()["atom"] == atom) {
-                    rows[i] = row;
-                    replaced = true;
-                    break;
-                }
-            if (!replaced && atom > 0 && rows.size() < 4096)
-                rows.append(row);
-            r.properties["epr_hyperfine"] = rows;
-            return false;
-        };
+    if (!recognized)
+        recognized = line.contains(u"NWChem");
+    errorTracker.feed(r, line, lineNumber);
+    if (total) {
+        if (r.energies.size() >= 20000)
+            fail(tr("エネルギーの記録数が2万件を超えています。"));
+        r.energies << ResultEnergy{total->method, total->hartree, lineNumber};
+        pathTracker.recordScanEnergy(total->hartree);
     }
-    if (line.contains(u"Total g shift Tensor")) {
-        shieldingAtom = 0; // This isotropic value belongs to g, never to the previous atom's shielding.
-        r.properties.remove("epr_gshift_ppt");
-        sections << [&r, tensor = QJsonArray()](const QString *text) mutable {
-            if (!text)
-                return false;
-            const auto tokens = words(*text);
-            if (tokens.size() != 3)
-                return false;
-            for (const auto &token : tokens) {
-                const auto n = fortranNumber(token);
-                if (!n)
-                    return false;
-                tensor.append(*n);
-            }
-            if (tensor.size() < 9)
-                return true;
-            r.properties["epr_gshift_ppt"] = tensor;
-            return false;
-        };
-    }
-}
-// The Raman activities of the modes ("rminfo").
-void NwchemLog::Reader::readRaman(const QString &line) {
-    auto &r = *result;
-    if (line.contains(u"Showing rminfo:"))
-        r.properties["raman"] = QJsonArray();
-    if (line.trimmed().startsWith(u"rminfo(")) {
-        static const QRegularExpression raman(
-            R"(^\s*rminfo\(\s*(\d+)\)\s*=\(\s*([^,]+),[^,]+,[^,]+,([^\)]+)\))");
-        const auto match = raman.match(line);
-        if (match.hasMatch()) {
-            auto rows = r.properties["raman"].toArray();
-            if (rows.size() < 4096)
-                rows.append(QJsonObject{{"raman_index", match.captured(1).toInt()},
-                                        {"frequency", logNumber(match.captured(2))},
-                                        {"activity", logNumber(match.captured(3))}});
-            r.properties["raman"] = rows;
-        }
-    }
-}
-// The messages of a run that failed: what errquit printed, and the lines that tell of an error.
-void NwchemLog::Reader::readErrors(const QString &line) {
-    auto &r = *result;
-    static const QRegularExpression error(
-        "failed to converge|convergence failure|not converged|MPI_ABORT|An error occurred|"
-        "error termination|task.*failed|failed.*task|Calculation failed|There is an error in|"
-        "This error has not yet been assigned|This type of error is most commonly associated|"
-        "Received an Error in Communication",
-        QRegularExpression::CaseInsensitiveOption);
-    // Every message of `error` contains one of these words.
-    static constexpr QStringView errorWords[] = {u"fail", u"error", u"converged", u"mpi_abort"};
-    static const QRegularExpression code(R"(\s+-?\d+\s*$)");
-    const int i = lineNumber;
-    // errquit prints its message, framed by dashes, just above "current input line :".
-    if (QStringView(line).trimmed().startsWith(u"current input line") && abort.isEmpty())
-        for (int j = recent.size() - 1; j >= 0; --j) {
-            const auto text = recent[j].trimmed();
-            if (text.isEmpty() || text.startsWith(u"----"))
-                continue;
-            abort = QString(text).remove(code).left(200);
-            fatal = true;
-            warn(r, tr("行 %1: NWChemエラー: %2").arg(i - recent.size() + j).arg(abort));
+    bool consumed = false;
+    for (std::size_t i = 0; i < sections.size();) {
+        const auto action = sections[i]->feed(line);
+        if (action == LineAction::Consumed) {
+            consumed = true;
             break;
         }
-    // An NEB that reached its step limit ends normally ("@neb NEB calculation not converged"): told apart
-    // below, as the optimization of the path rather than an error.
-    const bool troubled = !line.startsWith(u"@neb") &&
-                          std::any_of(std::begin(errorWords), std::end(errorWords), [&](QStringView word) {
-                              return line.contains(word, Qt::CaseInsensitive);
-                          });
-    if (troubled && error.match(line).hasMatch()) {
-        fatal = true;
-        if (r.warnings.size() < 30)
-            r.warnings << tr("行 %1: %2").arg(i).arg(line.trimmed().left(250));
-    }
-}
-// The points of a scan, by the markers of MolForma's scan input (the "title" of each point). A point of a
-// two-dimensional scan names both coordinates: "… = 1.5 and torsion 1 2 3 4 = 60".
-void NwchemLog::Reader::readScan(const QString &line) {
-    static const QRegularExpression scanMark(
-        R"(MolForma scan (\d+)/(\d+) ([a-z]+(?: \d+)+) = ([-+.0-9eE]+)(?: and ([a-z]+(?: \d+)+) = ([-+.0-9eE]+))?)");
-    if (auto m = line.contains(u"MolForma scan") ? scanMark.match(line) : QRegularExpressionMatch();
-        m.hasMatch() && m.captured(1).toInt() > scanPoint) {
-        scanPoint = m.captured(1).toInt();
-        if (scan.size() < 1000)
-            scan[scanPoint] = QJsonObject{{"point", scanPoint},
-                                          {"points", m.captured(2).toInt()},
-                                          {"coordinate", m.captured(3)},
-                                          {"value", logNumber(m.captured(4))}};
-        if (scan.contains(scanPoint) && m.hasCaptured(5)) {
-            scan[scanPoint]["coordinate2"] = m.captured(5);
-            scan[scanPoint]["value2"] = logNumber(m.captured(6));
+        if (action == LineAction::FinishedConsumed) {
+            sections.erase(sections.begin() + std::ptrdiff_t(i));
+            consumed = true;
+            break;
         }
+        if (action == LineAction::FinishedReplay) {
+            sections.erase(sections.begin() + std::ptrdiff_t(i));
+            continue;
+        }
+        ++i;
     }
+    if (!consumed)
+        dispatchTriggers(line);
 }
-// NWChem's NEB: the step, the energies of the path after each step, the path itself when the
-// input asks to print it (print_shift), the "@neb" table and the verdict.
-void NwchemLog::Reader::readNeb(const QString &line) {
-    if (!line.contains(u"neb") && !line.contains(u"XYZ FILE for bead_list"))
+
+void NwchemLog::Reader::dispatchTriggers(const QString &line) {
+    auto &r = *result;
+    if (eprParser.feed(line, r, sections))
         return;
-    const auto tokens = words(line);
-    if (tokens.size() == 4 && tokens[0] == "neb:" && tokens[1] == "iteration" && tokens[2] == "#")
-        nebIteration = int(logNumber(tokens[3]));
-    if (line.contains(u"neb: Initial Path Energy") || line.contains(u"neb: Path Energy #")) {
-        const int iteration = line.contains(u"Initial") ? 0 : int(logNumber(tokens.value(4)));
-        sections << [this, iteration, energies = QVector<double>()](const QString *text) mutable {
-            const auto row = text ? words(*text) : QStringList();
-            if (row.size() == 3 && row[0] == "neb:" && row[1] == QString::number(energies.size() + 1)) {
-                if (const auto e = resultNumber(row[2]); e && energies.size() < 1000) {
-                    energies << *e;
-                    return true;
-                }
-            } else if (energies.isEmpty() && row.size() == 2 && row[1].startsWith(u"---"))
-                return true;
-            if (!energies.isEmpty()) {
-                nebEnergies = energies;
-                nebEnergiesIteration = iteration;
-            }
-            return false;
-        };
-    }
-    if (line.contains(u"XYZ FILE for bead_list"))
-        sections << [this, iteration = nebIteration, path = QVector<Document>(), energies = QVector<double>(),
-                     bead = Document(), atoms = -1, energy = qQNaN(),
-                     heading = true](const QString *text) mutable {
-            const auto finish = [&] {
-                if (!path.isEmpty() && path.size() == energies.size()) {
-                    nebPath = path;
-                    nebPathEnergies = energies;
-                    nebPathIteration = iteration;
-                }
-                return false;
-            };
-            if (!text)
-                return finish();
-            const auto row = words(*text);
-            if (heading && row.size() == 1 && row[0].startsWith(u"---")) {
-                heading = false;
-                return true;
-            }
-            heading = false;
-            try {
-                if (atoms < 0) { // The number of atoms of the next bead, or the end of the path.
-                    if (row.size() != 1 || path.size() >= 1000)
-                        return finish();
-                    atoms = integer(row[0], 1, maxAtoms);
-                    bead = Document();
-                    energy = qQNaN();
-                } else if (!std::isfinite(energy)) {
-                    if (!text->trimmed().startsWith(u"energy="))
-                        return finish();
-                    energy = number(text->section('=', 1).trimmed());
-                } else {
-                    if (row.size() != 4)
-                        return finish();
-                    bead.addAtom(atom(row[0], point(row, 1)));
-                    if (bead.atomCount() == atoms) {
-                        if (!path.isEmpty() && path.first().atomCount() != atoms)
-                            return finish();
-                        path << bead;
-                        energies << energy;
-                        atoms = -1;
-                    }
-                }
-            } catch (const std::exception &) {
-                return finish();
-            }
-            return true;
-        };
-    if (line.startsWith(u"@neb")) {
-        static const QRegularExpression step(R"(^@neb\s+(\d+)((?:\s+\S+){9})\s*$)");
-        static const QRegularExpression tolerance(R"(^@neb (Gmax|Grms|Xmax|Xrms) tolerance\s*=\s*(\S+))");
-        if (const auto m = step.match(line); m.hasMatch() && nebSteps.size() < 20000) {
-            const auto columns = words(m.captured(2));
-            nebSteps << QJsonObject{{"step", m.captured(1).toInt()},     {"energy", logNumber(columns[0])},
-                                    {"midpoint", logNumber(columns[1])}, {"minimum", logNumber(columns[2])},
-                                    {"maximum", logNumber(columns[3])},  {"gmax", logNumber(columns[4])},
-                                    {"grms", logNumber(columns[5])},     {"xrms", logNumber(columns[6])},
-                                    {"xmax", logNumber(columns[7])}};
-        } else if (const auto t = tolerance.match(line); t.hasMatch())
-            nebThresholds[t.captured(1).toLower()] = logNumber(t.captured(2));
-        else if (line.contains(u"NEB calculation not converged"))
-            nebConverged = 0;
-        else if (line.contains(u"NEB calculation converged"))
-            nebConverged = 1;
-    }
-}
-// The points of an IRC path ("&" lines), in the direction being traced.
-void NwchemLog::Reader::readIrc(const QString &line) {
-    auto &r = *result;
-    static const QRegularExpression ircPoint(R"(^&\s+(\d+)((?:\s+\S+){6})\s*$)");
-    if (line.contains(u"Forward IRC optimization") || line.contains(u"Backward IRC optimization")) {
-        if (ircDirection.isEmpty()) {
-            // The transition state: its energy and structure were computed before the path.
-            if (!r.energies.isEmpty())
-                irc["ts_energy"] = r.energies.last().hartree;
-            irc["ts_frame"] = r.frames.size() - 1;
-        }
-        ircDirection = line.contains(u"Forward") ? "forward" : "backward";
-    }
-    ircConverged += line.contains(u"IRC Optimization converged");
-    if (auto m = line.startsWith('&') ? ircPoint.match(line) : QRegularExpressionMatch();
-        m.hasMatch() && !ircDirection.isEmpty() && ircPoints.size() < 5000) {
-        const auto columns = words(m.captured(2));
-        ircPoints << QJsonObject{{"direction", ircDirection},
-                                 {"point", m.captured(1).toInt()},
-                                 {"energy", logNumber(columns[0])},
-                                 {"s", logNumber(columns[2])},
-                                 {"frame", r.frames.size() - 1}};
-    }
-}
-// The energies of COSMO and SMD.
-void NwchemLog::Reader::readSolvation(const QString &line) {
-    const auto field = [&](const char *label) {
-        return logNumber(words(line.section(label, 1).section('=', 1)).value(0));
-    };
-    if (line.contains(u"gas phase energy =") || line.contains(u"sol phase energy ="))
-        solvation[line.contains(u"gas phase") ? "gas" : "solution"] = field("energy");
-    if (line.contains(u"fixed-concentration free energy of solvation ="))
-        solvation["smd_dg"] = field("solvation");
-    if (line.contains(u"total free energy in solvent including G(SMD-CDS) ="))
-        solvation["smd_total"] = field("G(SMD-CDS)");
-}
-// Charges and bond indices: the Mulliken analysis of the PROPERTY module, and the ESP module.
-void NwchemLog::Reader::readCharges(const QString &line) {
-    auto &r = *result;
-    static const QRegularExpression atomRow(R"(^\s*(\d+)\s+([A-Za-z]{1,3}\w*)\s+(\S+)\s+(\S+)\s*$)");
-    // Mulliken charges of the PROPERTY module (nuclear charge minus gross population).
-    if (line.contains(u"Total      gross population on atoms"))
-        sections << [&r, charges = QJsonArray(), left = 1 + maxAtoms](const QString *row) mutable {
-            const auto m = row ? atomRow.match(*row) : QRegularExpressionMatch();
-            if (row && --left >= 0) {
-                if (row->trimmed().isEmpty() && charges.isEmpty())
-                    return true;
-                if (m.hasMatch() && m.captured(1).toInt() == charges.size() + 1) {
-                    charges << logNumber(m.captured(3)) - logNumber(m.captured(4));
-                    return true;
-                }
-            }
-            if (!charges.isEmpty())
-                r.properties["mulliken"] = charges;
-            return false;
-        };
-    // Bond indices of the same analysis: the last complete matrix of the log counts, as for the charges.
-    // A log may end anywhere (that of a running job even within a line), so that only a matrix with
-    // the list of the large indices after it is complete.
-    if (line.contains(u"----- Bond indices -----")) {
-        bondAtoms = 0;
-        sections << [this, table = BondIndexTable(), rows = false, blank = 0](const QString *text) mutable {
-            if (!text)
-                return false;
-            if ((!rows || blank == 0) && table.add(*text)) {
-                rows = true;
-                blank = 0;
-                return true;
-            }
-            if (text->trimmed().isEmpty() && ++blank <= 2)
-                return true;
-            if (rows && text->contains(u"Large bond indices"))
-                bondAtoms = table.store(result->properties);
-            return false;
-        };
-    }
-    // Its valencies and numbers of free electrons, under the heading that ends
-    // "=Mulliken charge     = Net spin population": complete with a row for each atom of the matrix.
-    if (bondAtoms > 0 && line.contains(u"=Mulliken charge") && line.contains(u"Valency"))
-        sections << [this, valency = QJsonArray(), free = QJsonArray()](const QString *text) mutable {
-            // Number, element, valency, free electrons, sum of bond indices, population and spin.
-            const auto row = text ? words(*text) : QStringList();
-            if ((row.size() != 6 && row.size() != 7) || !wholeNumber(row[0]) ||
-                row[0].toInt() != valency.size() + 1)
-                return false;
-            const auto v = fortranNumber(row[row.size() - 5]), f = fortranNumber(row[row.size() - 4]);
-            if (!v || !f)
-                return false;
-            valency << *v;
-            free << *f;
-            if (valency.size() < bondAtoms)
-                return true;
-            result->properties["valency"] = valency;
-            result->properties["free_electrons"] = free;
-            return false;
-        };
-    // ESP (and RESP with "restrain") charges of the ESP module.
-    if (line.contains(u"Atom") && line.contains(u"Coordinates") && line.contains(u"Charge"))
-        // The rows start within seven lines of the heading; a log repeating the heading must not keep
-        // thousands of sections waiting for them.
-        sections << [&r, esp = QJsonArray(), resp = QJsonArray(), preamble = 7](const QString *text) mutable {
-            if (text) {
-                const auto row = words(*text);
-                if (row.size() < 6 || !wholeNumber(row[0])) {
-                    if (esp.isEmpty() && --preamble >= 0)
-                        return true;
-                } else if (row[0].toInt() == esp.size() + 1 && esp.size() < maxAtoms) {
-                    esp << logNumber(row[5]);
-                    if (row.size() >= 7)
-                        resp << logNumber(row[6]);
-                    return true;
-                }
-            }
-            if (!esp.isEmpty()) {
-                r.properties["esp"] = esp;
-                if (resp.size() == esp.size())
-                    r.properties["resp"] = resp;
-                else
-                    r.properties.remove("resp");
-            }
-            return false;
-        };
-}
-// NMR: the shieldings and the indirect spin–spin couplings of the last calculation.
-void NwchemLog::Reader::readNmr(const QString &line) {
-    static const QRegularExpression spinPair(
-        R"(^\s*Atom\s+(\d+):\s+(\d+-[A-Za-z]+)\s+and\s+Atom\s+(\d+):\s+(\d+-[A-Za-z]+))");
-    // GIAO shielding tensors: "Atom:  n  X" followed by "isotropic =" and "anisotropy =".
-    if (line.contains(u"Chemical Shielding Tensors")) {
-        shielding = {};
-        shieldingAtom = 0;
-    }
-    if (const auto t = QStringView(line).trimmed(); t.startsWith(u"Atom:")) {
-        const auto w = words(t);
-        shieldingAtom = w.value(1).toInt();
-        shieldingElement = w.value(2);
-    }
-    if (shieldingAtom > 0 && line.contains(u"isotropic =")) {
-        if (shieldingAtom == 1)
-            shielding = {};              // A later NMR calculation replaces the earlier one.
-        if (shielding.size() < maxAtoms) // One per atom.
-            shielding << QJsonObject{{"atom", shieldingAtom},
-                                     {"element", shieldingElement},
-                                     {"isotropic", logNumber(words(line.section('=', 1)).value(0))}};
-    }
-    if (shieldingAtom > 0 && line.contains(u"anisotropy =") && !shielding.isEmpty()) {
-        auto last = shielding.last().toObject();
-        last["anisotropy"] = logNumber(words(line.section('=', 1)).value(0));
-        shielding[shielding.size() - 1] = last;
-        shieldingAtom = 0;
-    }
-    // Indirect spin–spin couplings: "Atom 1: 13-C and Atom 2: 19-F", then the total isotropic coupling.
-    if (line.contains(u"Indirect Spin-Spin Tensors")) {
-        spinspin = {};
-        spinPairAtoms = {};
-    }
-    if (line.contains(u" and Atom ")) {
-        if (const auto m = spinPair.match(line); m.hasMatch())
-            spinPairAtoms = {m.captured(1), m.captured(2), m.captured(3), m.captured(4)};
-    }
-    if (spinPairAtoms.size() == 4 && line.contains(u"Isotropic Spin-Spin Coupling =")) {
-        if (spinspin.size() < 20000)
-            spinspin << QJsonObject{{"a", spinPairAtoms[0].toInt()},
-                                    {"b", spinPairAtoms[2].toInt()},
-                                    {"isotope_a", spinPairAtoms[1]},
-                                    {"isotope_b", spinPairAtoms[3]},
-                                    {"hz", logNumber(words(line.section('=', 1)).value(0))}};
-        spinPairAtoms = {};
-    }
-}
-// Response properties: optical rotation and the polarizability, of the frequency last printed.
-void NwchemLog::Reader::readResponse(const QString &line) {
-    auto &r = *result;
-    if (line.contains(u"NWChem Input Module")) {
-        responseGauge.clear();
-        responseFrequency = 0;
-    }
-    if (line.contains(u"Using GIAO formalism for OptRot"))
-        responseGauge = "giao";
-    if (line.trimmed().startsWith("Frequency  ="))
-        responseFrequency = logNumber(words(line.section('=', 1)).value(0));
-    if (line.contains(u"Optical rotation tensor Beta") && responseGauge == "giao" && responseFrequency > 0)
-        sections << [&r, frequency = responseFrequency, tensor = QJsonArray(),
-                     left = 15](const QString *text) mutable {
-            if (!text || --left < 0)
-                return false;
-            const auto row = words(*text);
-            if (row.size() == 4 && row[0].toInt() == tensor.size() / 3 + 1)
-                for (int k = 1; k < 4; ++k)
-                    tensor.append(logNumber(row[k]));
-            if (tensor.size() == 9 && text->trimmed().startsWith("average:")) {
-                const double iso = logNumber(row.value(1)), imaginary = logNumber(row.value(4));
-                if (std::isfinite(iso) && imaginary == 0) {
-                    auto rows = r.properties["ord"].toArray();
-                    if (rows.size() < 2000)
-                        rows.append(QJsonObject{{"frequency_au", frequency},
-                                                {"wavelength_nm", 45.5633525316 / frequency},
-                                                {"isotropic", iso},
-                                                {"tensor", tensor},
-                                                {"unit", "au"},
-                                                {"gauge", "giao"}});
-                    r.properties["ord"] = rows;
-                }
-                return false;
-            }
-            return true;
-        };
-    if (line.contains(u"Linear Response polarizability / au"))
-        sections << [&r, tensor = QJsonArray(), polarizability = QJsonObject(),
-                     left = 15](const QString *text) mutable {
-            if (text && --left >= 0) {
-                const auto row = words(*text);
-                if (row.size() == 4 && QStringList{"X", "Y", "Z"}.contains(row[0]))
-                    for (int k = 1; k < 4; ++k)
-                        tensor << logNumber(row[k]);
-                if (text->contains("Isotropic   ="))
-                    polarizability["isotropic"] = logNumber(words(text->section('=', 1)).value(0));
-                if (text->contains("Anisotropic ="))
-                    polarizability["anisotropy"] = logNumber(words(text->section('=', 1)).value(0));
-                if (text->contains("Frequency  ="))
-                    polarizability["frequency"] = logNumber(words(text->section('=', 1)).value(0));
-                return true;
-            }
-            if (tensor.size() == 9 && polarizability.contains(u"isotropic")) {
-                polarizability["tensor"] = tensor;
-                if (!r.frames.isEmpty())
-                    polarizability["geometry"] = r.frames.last().molecule.xyz();
-                r.properties["polarizability"] = polarizability;
-            }
-            return false;
-        };
-}
-// The wavefunction: its spin multiplicity and the orbital energies of the last analysis.
-void NwchemLog::Reader::readOrbitals(const QString &line) {
-    auto &r = *result;
-    static const QRegularExpression orbitalHeader(R"(Final (Alpha |Beta )?Molecular Orbital Analysis)");
-    static const QRegularExpression vector(
-        R"(^\s*Vector\s+(\d+)\s+Occ=\s*(\S+)\s+E=\s*(\S+)(?:\s+Symmetry=\s*(\S+))?)");
-    if (line.contains(u"Spin multiplicity:"))
-        r.properties["spin_multiplicity"] = logNumber(words(line.section(':', 1)).value(0));
-    if (auto m = line.contains(u"Molecular Orbital Analysis") ? orbitalHeader.match(line)
-                                                              : QRegularExpressionMatch();
-        m.hasMatch()) {
-        orbitalSpin = m.captured(1).trimmed() == "Beta" ? "Beta" : "Alpha";
-        if (orbitalSpin == "Alpha")
-            orbitals.clear(); // Keep the last analysis (after optimization steps etc.).
-    }
-    if (auto m = line.contains(u"Vector") ? vector.match(line) : QRegularExpressionMatch();
-        m.hasMatch() && !orbitalSpin.isEmpty() && orbitals.size() < 20000)
-        orbitals << ResultOrbital{m.captured(4), orbitalSpin, logNumber(m.captured(3)),
-                                  logNumber(m.captured(2)), m.captured(1).toInt()};
-}
-// The dipole moment of the multipole analysis, with the structure it belongs to.
-void NwchemLog::Reader::readDipole(const QString &line) {
-    auto &r = *result;
+    nmrParser.feed(line);
+    ramanParser.feed(line, r);
+    pathTracker.feed(line, r, sections);
+    solvationParser.feed(line);
+    populationParser.feed(line, r, sections);
+    responseParser.feed(line, r, sections);
+    orbitalParser.feed(line, r);
     if (line.contains(u"Multipole analysis of the density"))
-        sections << [&r, dipole = QJsonObject(), left = 11](const QString *text) mutable {
-            if (text && --left >= 0) {
-                const auto row = words(*text);
-                if (row.size() >= 5 && row[0] == "1" &&
-                    QStringList{"100", "010", "001"}.contains(row.mid(1, 3).join("")))
-                    dipole[row[1] == "1" ? "x" : row[2] == "1" ? "y" : "z"] = logNumber(row[4]);
-                return true;
-            }
-            if (dipole.size() == 3) {
-                const double au =
-                    std::hypot(dipole["x"].toDouble(), dipole["y"].toDouble(), dipole["z"].toDouble());
-                dipole["debye"] = au * 2.541746473;
-                if (!r.frames.isEmpty())
-                    dipole["geometry"] = r.frames.last().molecule.xyz();
-                dipole["origin"] = "nwchem_multipole_origin";
-                r.properties["dipole"] = dipole;
-            }
-            return false;
-        };
-}
-// The thermochemistry of a frequency calculation, at each temperature.
-void NwchemLog::Reader::readThermochemistry(const QString &line) {
+        sections.push_back(std::make_unique<DipoleSection>(r));
     if (QStringView(line).trimmed().startsWith(u"Temperature") && line.contains('=') &&
-        QStringView(line).trimmed().endsWith('K'))
-        sections << [this,
-                     t = QJsonObject{{"temperature", logNumber(line.section('=', 1).trimmed().chopped(1))}},
-                     left = 15](const QString *text) mutable {
-            if (text && --left >= 0) {
-                const auto field = [&](const char *label, const char *key) {
-                    if (text->contains(label))
-                        t[key] = logNumber(words(text->section('=', 1)).value(0));
-                };
-                field("Zero-Point correction to Energy", "zpe_kcal");     // kcal/mol
-                field("Thermal correction to Energy", "energy_kcal");     // kcal/mol
-                field("Thermal correction to Enthalpy", "enthalpy_kcal"); // kcal/mol
-                field("Total Entropy", "entropy_cal");                    // cal/(mol K)
-                field("Cv (constant volume heat capacity)", "cv_cal");    // cal/(mol K)
-                // NWChem's own scale factor (vib:scalefreq), and the parts of the entropy: the heat
-                // capacity, which follows them, repeats their labels.
-                field("frequency scaling parameter", "nwchem_frequency_scale");
-                if (!t.contains(u"cv_cal")) {
-                    field("- Translational", "entropy_translational_cal");
-                    field("- Rotational", "entropy_rotational_cal");
-                    field("- Vibrational", "entropy_vibrational_cal");
-                }
-                if (text->contains("symmetry #"))
-                    t["symmetry_number"] = logNumber(text->section('=', -1).remove(')').trimmed());
-                return true;
-            }
-            if (t.contains(u"enthalpy_kcal") && t.contains(u"entropy_cal") && thermochemistry.size() < 20)
-                thermochemistry << t;
-            return false;
-        };
-}
-// Every total energy of the log, in its order.
-void NwchemLog::Reader::readEnergy(const QString &line, const NwchemTotalEnergy *total) {
-    auto &r = *result;
-    // An optimization converged: noted where the log says so, and taken back at its end unless that
-    // optimization is the last one (finishOptimization).
-    if (convergenceNote < 0 && line.contains(u"Optimization converged")) {
-        const auto before = r.warnings.size();
-        warn(r, tr("最適化の収束メッセージを検出しました。"));
-        if (r.warnings.size() > before)
-            convergenceNote = int(before);
+        QStringView(line).trimmed().endsWith('K')) {
+        const double temp = logNumber(line.section('=', 1).trimmed().chopped(1));
+        sections.push_back(std::make_unique<ThermochemistrySection>(thermochemistry, temp));
     }
-    if (!total)
-        return;
-    if (r.energies.size() >= 20000)
-        fail(tr("エネルギーの記録数が2万件を超えています。"));
-    r.energies << ResultEnergy{total->method, total->hartree, lineNumber};
-    if (scanPoint > 0 && scan.contains(scanPoint))
-        scan[scanPoint]["energy"] = total->hartree;
-}
-void NwchemLog::Reader::readCoordinates(const QString &line) {
-    auto &r = *result;
-    const int i = lineNumber;
-    static const QRegularExpression index("^\\d+$");
     if (line.contains(u"Output coordinates in ")) {
         const double scale = line.contains(u"angstroms") ? 1 : line.contains(u"a.u.") ? BohrToAngstrom : 0;
-        if (!scale) {
+        if (!scale)
             warn(r, tr("未対応の座標単位を読み飛ばしました。"));
-            return;
+        else {
+            const int scanAt = pathTracker.currentScanPoint();
+            const auto label = scanAt > 0 ? tr("スキャン %1・ログ 行 %2").arg(scanAt).arg(lineNumber)
+                                          : tr("ログ 行 %1").arg(lineNumber);
+            sections.push_back(std::make_unique<CoordinateSection>(
+                r, scale, label, lineNumber, scanAt, [this](int scanIndex, int frameIndex) {
+                    pathTracker.recordScanFrame(scanIndex, frameIndex);
+                }));
         }
-        // The table starts after the dashes under its heading (or nine lines on); a blank line ends
-        // it. Only a terminated table counts, never a partial last row at the end of the log.
-        const auto label =
-            scanPoint > 0 ? tr("スキャン %1・ログ 行 %2").arg(scanPoint).arg(i) : tr("ログ 行 %1").arg(i);
-        sections << [this, scale, label, i, scanAt = scanPoint, heading = 0,
-                     d = Document()](const QString *text) mutable {
-            auto &r = *result;
-            if (text && heading < 10) {
-                if (++heading == 10 || text->contains("----"))
-                    heading = 10;
-                return true;
-            }
-            if (text) {
-                const auto row = words(*text);
-                if (row.size() == 6 && index.match(row[0]).hasMatch() &&
-                    integer(row[0], 1, maxAtoms) == d.atomCount() + 1) {
-                    try {
-                        d.addAtom(atom(row[1], point(row, 3, scale)));
-                        return true;
-                    } catch (const std::exception &e) {
-                        warn(r, QString::fromUtf8(e.what()));
-                        d = Document();
-                    }
-                }
-            }
-            // A complete table of another size is another geometry, such as a monomer of a
-            // counterpoise correction.
-            const bool complete = !d.isEmpty() && text && text->trimmed().isEmpty();
-            if (complete && (r.frames.isEmpty() || r.frames.first().molecule.atomCount() == d.atomCount())) {
-                addFrame(r, d, label);
-                if (scanAt > 0 && scan.contains(scanAt))
-                    scan[scanAt]["frame"] = r.frames.size() - 1;
-            } else if (!complete)
-                warn(r, tr("行 %1の不完全な座標表を読み飛ばしました。").arg(i));
-            return false;
-        };
     }
+    modeParser.feed(line, r, sections);
+    excitationParser.feed(line, r, sections);
 }
-void NwchemLog::Reader::readModes(const QString &line) {
-    auto &r = *result;
-    static const QRegularExpression index("^\\d+$");
-    if (line.contains(u"(Projected Frequencies expressed")) {
-        r.modes.clear();
-        if (!r.frames.isEmpty())
-            r.vibrationGeometry = r.frames.last().molecule;
-    }
-    if (QStringView(line).trimmed().startsWith(u"P.Frequency") && !r.vibrationGeometry.isEmpty()) {
-        const auto values = words(line).mid(1);
-        // NWChem prints six modes per table and 3N in all: a longer line is not one of its tables.
-        if (values.size() > 6 || r.modes.size() + values.size() > 3 * r.vibrationGeometry.atomCount()) {
-            warn(r, tr("未完の振動モード表を読み飛ばしました。"));
-            return;
-        }
-        QVector<ResultMode> modes;
-        for (const auto &f : values)
-            modes.append({number(f), std::numeric_limits<double>::quiet_NaN(),
-                          QVector<Vec>(r.vibrationGeometry.atomCount(), Vec::Zero())});
-        // Blank lines, then one row per Cartesian coordinate.
-        sections << [&r, modes, rows = 0, blank = true](const QString *text) mutable {
-            const int count = 3 * r.vibrationGeometry.atomCount();
-            if (text && blank && text->trimmed().isEmpty())
-                return true;
-            blank = false;
-            if (text) {
-                const auto row = words(*text);
-                if (row.size() == modes.size() + 1 && row[0] == QString::number(rows + 1)) {
-                    for (int k = 0; k < modes.size(); ++k)
-                        modes[k].displacement[rows / 3][rows % 3] = number(row[k + 1]);
-                    if (++rows < count)
-                        return true;
-                }
-            }
-            if (rows == count)
-                r.modes += modes;
-            else
-                warn(r, tr("未完の振動モード表を読み飛ばしました。"));
-            return false;
-        };
-    }
-    if (line.contains(u"Projected Infra Red Intensities"))
-        sections << [&r, after = 0](const QString *text) mutable {
-            if (!text)
-                return false;
-            ++after;
-            auto row = words(*text);
-            if (row.size() == 7 && row[2] == "||" && index.match(row[0]).hasMatch()) {
-                const int n = integer(row[0], 1, 6000) - 1;
-                if (n < r.modes.size())
-                    r.modes[n].intensity = number(row[5]);
-                return true;
-            }
-            return after <= 3;
-        };
-}
-void NwchemLog::Reader::readExcitations(const QString &line) {
-    auto &r = *result;
-    static const QRegularExpression root(
-        R"(^\s*Root\s+(\d+)\s+(?:(singlet|triplet)\s+)?(\S+)\s+(-?[\d.]+)\s+a\.u\.\s+(-?[\d.]+)\s+eV)");
-    // "Occ.    5  a   ---  Virt.    6  a   -1.00014 X" (or Y; neither for Tamm–Dancoff states), with
-    // "alpha" / "beta" after the numbers of unrestricted states. An irreducible representation of four
-    // characters is not separated from a negative amplitude.
-    static const QRegularExpression amplitude(
-        R"(^\s*Occ\.\s*(\d+)\s+(?:(alpha|beta)\s+)?\S{0,4}\s*---\s*Virt\.\s*(\d+)\s+(?:(alpha|beta)\s+)?)"
-        R"(\S{0,4}?\s*(-?\d*\.\d+)(?:\s+([XY]))?\s*$)");
-    static const QRegularExpression electrons(R"(^\s*(Alpha|Beta) electrons\s*:\s*(\d+)\s*$)");
-    // The electrons of each spin, as the DFT and TDDFT modules print them before the excited states.
-    if (auto m = line.contains(u"electrons :") ? electrons.match(line) : QRegularExpressionMatch();
-        m.hasMatch())
-        (m.captured(1) == "Alpha" ? alphaElectrons : betaElectrons) = m.captured(2).toInt();
-    if (auto m = line.contains(u"Root") ? root.match(line) : QRegularExpressionMatch();
-        m.hasMatch() && r.excitations.size() < 2000) {
-        ResultExcitation x{m.captured(1).toInt(), m.captured(2), m.captured(3), logNumber(m.captured(5))};
-        if (x.root == 1 && std::any_of(r.excitations.begin(), r.excitations.end(),
-                                       [&](const auto &e) { return e.root == 1 && e.spin == x.spin; })) {
-            r.excitations.clear(); // A later TDDFT task replaces the earlier one.
-            r.properties.remove("ecd");
-            r.properties.remove("tddft");
-        }
-        if (alphaElectrons >= 0 && betaElectrons >= 0)
-            r.properties["tddft"] =
-                QJsonObject{{"alpha_electrons", alphaElectrons}, {"beta_electrons", betaElectrons}};
-        // Its <S2> and oscillator strength follow, before the next root, and then its amplitudes in one
-        // block, which are not counted among the lines (a large molecule has many). A log may end
-        // anywhere (that of a running job even within a line): the block is complete once a line with
-        // other text follows it, after blank ones or not.
-        enum { Before, Within, Closing, After };
-        sections << [&r, x, rotation = qQNaN(), gauge = QString(), left = 80,
-                     block = int(Before)](const QString *text) mutable {
-            if (const auto m = text && block <= Within && text->contains(u"Virt.")
-                                   ? amplitude.match(*text)
-                                   : QRegularExpressionMatch();
-                m.hasMatch()) {
-                block = Within;
-                if (const double coefficient = logNumber(m.captured(5)); std::isfinite(coefficient))
-                    x.contributions << ResultContribution{m.captured(1).toInt(), m.captured(3).toInt(),
-                                                          m.captured(2), coefficient, m.captured(6) == "Y"};
-                if (x.contributions.size() >= 8 * ResultExcitation::maxContributions)
-                    keepLargest(x.contributions);
-                return true;
-            }
-            if (text && (block == Within || block == Closing)) {
-                const auto after = QStringView(*text).trimmed();
-                block = after.isEmpty() ? Closing : After;
-                if (after.startsWith(u"Occ.") || (block == After && QStringView(u"Occ.").startsWith(after)))
-                    x.contributions.clear(); // An amplitude cut short.
-            }
-            if (text && --left >= 0 && !root.match(*text).hasMatch()) {
-                if (text->contains("Magnetic Transition Dipole (Length)"))
-                    gauge = "length";
-                if (text->contains("Rotatory Strength (1E-40 esu**2cm**2):"))
-                    rotation = logNumber(words(*text).last());
-                if (text->contains("<S2> ="))
-                    x.s2 = logNumber(words(*text).value(2));
-                if (text->contains("Dipole Oscillator Strength"))
-                    x.oscillator = logNumber(words(*text).last());
-                return true;
-            }
-            if (block == Within || block == Closing)
-                x.contributions.clear(); // The log ends in them.
-            keepLargest(x.contributions);
-            if (std::isfinite(x.ev)) {
-                if (std::isfinite(rotation) && gauge == "length") {
-                    auto rows = r.properties["ecd"].toArray();
-                    rows.append(QJsonObject{{"root", x.root},
-                                            {"spin", x.spin},
-                                            {"ev", x.ev},
-                                            {"strength", rotation},
-                                            {"unit", "1e-40 esu^2 cm^2"},
-                                            {"gauge", gauge},
-                                            {"excitation", int(r.excitations.size())}});
-                    r.properties["ecd"] = rows;
-                }
-                r.excitations << x;
-            }
-            return false;
-        };
-    }
-}
+
 void NwchemLog::Reader::finish() {
     for (auto &section : sections)
-        section(nullptr);
+        section->finish();
     sections.clear();
     if (!result)
         return;
@@ -1307,161 +1859,67 @@ void NwchemLog::Reader::finish() {
     if (!recognized)
         fail(tr("NWChemの出力ログを認識できません。"));
     finishOptimization();
-    if (r.orbitals.isEmpty())
-        r.orbitals = orbitals; // Energies only: shapes need MOLDEN (or a CUBE) for the basis.
+    orbitalParser.finish(r);
     if (!thermochemistry.isEmpty())
-        r.properties["thermochemistry"] = thermochemistry;
-    finishScan();
-    finishNeb();
-    finishIrc();
-    if (!shielding.isEmpty())
-        r.properties["shielding"] = shielding;
-    if (!spinspin.isEmpty())
-        r.properties["spinspin"] = spinspin;
-    finishRaman();
-    if (!solvation.isEmpty())
-        r.properties["solvation"] = solvation;
+        r.thermochemistry = thermochemistry;
+    pathTracker.finish(r);
+    nmrParser.finish(r);
+    ramanParser.finish(r);
+    solvationParser.finish(r);
     finishOutcome();
     finishEnergy();
+    // Eagerly infer bonds only for frames accessed directly by consumers; intermediate trajectory
+    // frames infer bonds lazily on demand through ensureFrameBonds()/frameWithBonds().
+    if (!r.frames.isEmpty())
+        ensureFrameBonds(r.frames.last());
+    if (r.dipole && r.dipole->frameIndex && *r.dipole->frameIndex >= 0 &&
+        *r.dipole->frameIndex < r.frames.size())
+        ensureFrameBonds(r.frames[*r.dipole->frameIndex]);
+    if (r.polarizability && r.polarizability->frameIndex && *r.polarizability->frameIndex >= 0 &&
+        *r.polarizability->frameIndex < r.frames.size())
+        ensureFrameBonds(r.frames[*r.polarizability->frameIndex]);
+    if (!r.vibrationGeometry.isEmpty() && r.vibrationGeometry.bonds().isEmpty())
+        r.vibrationGeometry.inferBonds();
     r.warnings.removeDuplicates();
 }
-// The last DRIVER optimization: its steps, its thresholds and whether it converged.
+
 void NwchemLog::Reader::finishOptimization() {
     auto &r = *result;
     r.steps = driver.steps;
-    r.properties.remove("optimization");
-    r.properties.remove("thresholds");
+    r.optimization = {};
     if (driver.present)
-        r.properties["optimization"] = driver.converged ? "converged" : "not_converged";
+        r.optimization.converged = driver.converged;
     if (!driver.thresholds.isEmpty())
-        r.properties["thresholds"] = driver.thresholds;
-    // The note of a converged optimization holds for the last one only.
-    if (!driver.converged && convergenceNote >= 0)
-        r.warnings.removeAt(convergenceNote);
+        r.optimization.thresholds = driver.thresholds;
+    if (driver.present && driver.converged)
+        warn(r, tr("最適化の収束メッセージを検出しました。"));
 }
-// The points of a scan that have an energy.
-void NwchemLog::Reader::finishScan() {
-    if (scan.isEmpty())
-        return;
-    auto &r = *result;
-    QJsonArray points;
-    for (const auto &point : std::as_const(scan))
-        if (point.contains("energy"))
-            points << point;
-    r.properties["scan"] = points;
-}
-// The last NEB path printed: its structures become frames, with the length of the path up to each.
-void NwchemLog::Reader::finishNeb() {
-    if (nebPath.isEmpty() && nebEnergies.isEmpty())
-        return;
-    auto &r = *result;
-    QJsonObject neb;
-    QJsonArray points;
-    if (!nebPath.isEmpty()) {
-        // The energies of the path's step at full precision where the log printed them.
-        const bool precise = nebEnergiesIteration == nebPathIteration && nebEnergies.size() == nebPath.size();
-        double distance = 0;
-        for (int k = 0; k < nebPath.size(); ++k) {
-            if (k > 0) {
-                double squares = 0;
-                for (int i = 0; i < nebPath[k].atomCount(); ++i)
-                    squares +=
-                        (nebPath[k].atomAt(i).position - nebPath[k - 1].atomAt(i).position).squaredNorm();
-                distance += std::sqrt(squares);
-            }
-            addFrame(r, nebPath[k], tr("NEB 像 %1").arg(k + 1));
-            points << QJsonObject{{"bead", k + 1},
-                                  {"energy", precise ? nebEnergies[k] : nebPathEnergies[k]},
-                                  {"frame", r.frames.size() - 1},
-                                  {"distance", distance}};
-        }
-        neb["iteration"] = nebPathIteration;
-    } else {
-        for (int k = 0; k < nebEnergies.size(); ++k)
-            points << QJsonObject{{"bead", k + 1}, {"energy", nebEnergies[k]}};
-        neb["iteration"] = nebEnergiesIteration;
-        warn(r, tr("NEBの経路の構造はログにありません（入力のnebブロックにprint_shiftを指定すると出力"
-                   "されます）。"));
-    }
-    neb["points"] = points;
-    if (!nebSteps.isEmpty())
-        neb["steps"] = nebSteps;
-    if (!nebThresholds.isEmpty())
-        neb["thresholds"] = nebThresholds;
-    if (nebConverged >= 0)
-        neb["converged"] = nebConverged == 1;
-    if (nebConverged == 0)
-        warn(r, tr("NEBの経路は最大ステップ数までに収束していません。最高点の構造は遷移状態の目安として"
-                   "遷移状態探索に使ってください。"));
-    r.properties["neb"] = neb;
-}
-// The points of an IRC path, and whether each direction traced reached its end.
-void NwchemLog::Reader::finishIrc() {
-    if (ircPoints.isEmpty())
-        return;
-    auto &r = *result;
-    irc["points"] = ircPoints;
-    // Complete when each direction traced (both, or the one chosen) printed its convergence.
-    QJsonArray directions;
-    for (const auto *direction : {"forward", "backward"})
-        if (std::any_of(ircPoints.begin(), ircPoints.end(),
-                        [&](const QJsonValue &p) { return p.toObject()["direction"] == direction; }))
-            directions << direction;
-    irc["directions"] = directions;
-    irc["complete"] = ircConverged >= directions.size();
-    r.properties["irc"] = irc;
-}
-// Each Raman activity with the vibrational mode of its frequency.
-void NwchemLog::Reader::finishRaman() {
-    auto &r = *result;
-    if (!r.properties.contains("raman"))
-        return;
-    auto rows = r.properties["raman"].toArray();
-    QSet<int> matched;
-    const auto rigid = resultRigidModes(r);
-    for (int i = 0; i < rows.size(); ++i) {
-        auto row = rows[i].toObject();
-        int best = -1;
-        double distance = .02; // Printed Raman/mode frequencies are rounded to 0.01 cm⁻¹.
-        for (int j = 0; j < r.modes.size(); ++j) {
-            const auto delta = std::abs(r.modes[j].frequency - row["frequency"].toDouble());
-            if (!rigid.value(j) && !matched.contains(j) && delta < distance) {
-                best = j;
-                distance = delta;
-            }
-        }
-        if (best >= 0) {
-            row["mode"] = best;
-            matched.insert(best);
-            rows[i] = row;
-        }
-    }
-    r.properties["raman"] = rows;
-}
-// How the log ended, and the words for it.
+
 void NwchemLog::Reader::finishOutcome() {
     auto &r = *result;
     const bool ended = energySummary.normalTermination();
-    r.outcome = fatal ? ResultOutcome::Error : ended ? ResultOutcome::Normal : ResultOutcome::Incomplete;
-    if (!abort.isEmpty())
-        r.status = tr(ErrorStatus).arg(abort);
-    else if (fatal)
+    r.outcome = errorTracker.fatal() ? ResultOutcome::Error
+                : ended              ? ResultOutcome::Normal
+                                     : ResultOutcome::Incomplete;
+    if (!errorTracker.abort().isEmpty())
+        r.status = tr(ErrorStatus).arg(errorTracker.abort());
+    else if (errorTracker.fatal())
         r.status = tr(MessageStatus);
     else if (ended)
         r.status = tr(NormalStatus);
 }
-// The energy of the calculation, as the energy summary gives it.
+
 void NwchemLog::Reader::finishEnergy() {
     auto &r = *result;
-    if (const auto final = energySummary.energy(); !final.isEmpty())
-        r.properties["final_energy"] = final;
-    if (const auto bsse = energySummary.bsse(); !bsse.isEmpty()) {
-        r.properties["bsse"] = bsse;
-        if (bsse.contains("nwchem_error"))
+    if (const auto final = energySummary.energy())
+        r.finalEnergy = *final;
+    if (const auto bsse = energySummary.bsse()) {
+        r.bsse = *bsse;
+        if (bsse->nwchemError)
             r.warnings << tr("NWChemが出力したBSSE補正量 %1 Eh は一部の単量体の和なので、"
                              "すべての単量体のエネルギーから求めた %2 Eh を使います。")
-                              .arg(bsse["nwchem_error"].toDouble(), 0, 'f', 9)
-                              .arg(bsse["error"].toDouble(), 0, 'f', 9);
+                              .arg(*bsse->nwchemError, 0, 'f', 9)
+                              .arg(bsse->error, 0, 'f', 9);
     }
 }
 

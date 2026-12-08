@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "foundation/files.h"
 #include "model/settings.h"
+#include "nwchem/execution_detail.h"
 #include "nwchem/history.h"
 #include "nwchem/nwchem.h"
 #include "nwchem/nwchem_advanced.h"
+#include "nwchem/nwchem_config.h"
 #include "nwchem/nwchem_execution.h"
 #include "nwchem/nwchem_plan.h"
 #include "nwchem/nwchem_queue.h"
 #include "nwchem/nwchem_restart.h"
 #include "nwchem/result_files.h"
 #include "nwchem/run_record.h"
+#include "nwchem/run_session.h"
 #include "results/nwchem_log.h"
 #include "results/results.h"
 #include "run_support.h"
+#include <QLockFile>
 #include <QtTest>
 #include <algorithm>
 using namespace mf;
@@ -509,8 +513,8 @@ class RunsTest : public QObject, RunFixture {
         QCOMPARE(progress.started(), 1); // A repeated banner starts no task.
         QCOMPARE(progress.optimization().steps.size(), 2);
         QCOMPARE(progress.optimization().steps.last().gmax, 0.0004);
-        QCOMPARE(progress.optimization().thresholds["gmax"].toDouble(), 0.00045);
-        QCOMPARE(progress.optimization().thresholds["xrms"].toDouble(), 0.0012);
+        QCOMPARE(progress.optimization().thresholds.gmax.value_or(0), 0.00045);
+        QCOMPARE(progress.optimization().thresholds.xrms.value_or(0), 0.0012);
         QCOMPARE(progress.optimization().task, 0);
         QCOMPARE((progress.optimization().converged ? progress.optimization().task : -1), 0);
         QCOMPARE(progress.energy(), -76.026587203);
@@ -540,9 +544,11 @@ class RunsTest : public QObject, RunFixture {
         };
         QCOMPARE(nwchemInputStages("task dft optimize\n"), QStringList{choice("optimize")});
         QVERIFY(nwchemInputStages("task scf neb\n") != QStringList{choice("neb")});
-        // Only lines as the generator writes them: not indented, in lower case.
-        QCOMPARE(nwchemInputStages("  task dft optimize\nTASK dft energy\ntitle \"task\"\n"), QStringList());
-        QCOMPARE(nwchemInputDriverSteps("  driver\n  maxiter 5\nend\n"), 0);
+        // Valid NWChem syntax (indentation, uppercase, semicolons, continuations) is parsed uniformly,
+        // while titles and comments are ignored.
+        QCOMPARE(nwchemInputStages("  task dft optimize\r\nTASK dft energy\ntitle \"task\"\n# task scf\n"),
+                 (QStringList{"構造最適化", "一点エネルギー"}));
+        QCOMPARE(nwchemInputDriverSteps("  driver\r\n  MAXITER   5\nend\n"), 5);
     }
     void restartContinuesAnInterruptedJob() {
         auto d = configured();
@@ -1188,6 +1194,250 @@ class RunsTest : public QObject, RunFixture {
         QVERIFY(readHistoryEntry(orphan.directory).orphaned);
         trashHistoryEntry(orphan.directory, jobsRoot, {});
         QVERIFY(!QFileInfo::exists(orphan.directory));
+#endif
+    }
+    void phase2CalculationSignatureAndHistory() {
+        QTemporaryDir tmp;
+        const auto root = tmp.filePath("sig-jobs");
+        const auto makeJob = [&](const Document &d, double energy, const QString &energyMethod,
+                                 const QString &energySource = "final", bool asV1 = false) {
+            const auto plan = saveExecutionBundle(d, tmp.path());
+            auto rec = plan.manifest;
+            rec["status"] = "finished";
+            rec["exit_code"] = 0;
+            QJsonObject summary{{"normal_termination", true},
+                                {"energy", energy},
+                                {"energy_method", energyMethod},
+                                {"energy_source", energySource}};
+            if (asV1) {
+                rec["version"] = 1;
+                rec.remove("charge");
+                rec.remove("multiplicity");
+                rec.remove("signature");
+                if (energySource == "bsse_corrected") {
+                    summary["energy_method"] = energyMethod + "・BSSE補正";
+                    summary.remove("energy_source");
+                }
+            }
+            rec["summary"] = summary;
+            writeRunRecord(plan.directory, rec);
+            return readHistoryEntry(plan.directory);
+        };
+        auto baseDoc = water(root);
+        setNwchemSetting(baseDoc, "method", "dft");
+        setNwchemSetting(baseDoc, "functional", "b3lyp");
+        setNwchemSetting(baseDoc, "basis", "def2-svp");
+        setNwchemSetting(baseDoc, "dispersion", "none");
+
+        // 1. Same physics compares (including v1 vs v2 auto-migration).
+        const auto ref = makeJob(baseDoc, -76.38, "DFT");
+        QVERIFY(ref.valid && ref.signature.has_value());
+        QCOMPARE(ref.manifest["version"].toInt(), 2);
+        QCOMPARE(ref.charge, std::optional<int>(0));
+        QCOMPARE(ref.multiplicity, std::optional<int>(1));
+        const auto v1Same = makeJob(baseDoc, -76.37, "DFT", "final", true);
+        QVERIFY(v1Same.valid && v1Same.signature.has_value());
+        QVERIFY(historyDifference(v1Same, ref) == HistoryDifference::None);
+
+        // 2. Different charge/multiplicity must NOT compare.
+        auto cation = baseDoc;
+        cation.setCharge(1);
+        cation.setMultiplicity(2);
+        const auto cationEntry = makeJob(cation, -76.0, "DFT");
+        QVERIFY(historyDifference(cationEntry, ref) == HistoryDifference::ChargeMultiplicity);
+        QVERIFY(historyIncomparable(cationEntry, ref).contains("電荷"));
+
+        // 3. Different dispersion, solvent, relativistic, basis_functions must NOT compare.
+        auto disp = baseDoc;
+        setNwchemSetting(disp, "dispersion", "d3bj");
+        const auto dispEntry = makeJob(disp, -76.39, "DFT");
+        QVERIFY(historyDifference(dispEntry, ref) == HistoryDifference::Conditions);
+        QVERIFY(historyIncomparable(dispEntry, ref).contains("計算条件"));
+
+        auto solv = baseDoc;
+        setNwchemSetting(solv, "solvent", "cosmo");
+        setNwchemSetting(solv, "solvent_name", "h2o");
+        const auto solvEntry = makeJob(solv, -76.40, "DFT");
+        QVERIFY(historyDifference(solvEntry, ref) == HistoryDifference::Conditions);
+
+        auto rel = baseDoc;
+        setNwchemSetting(rel, "relativistic", "zora");
+        const auto relEntry = makeJob(rel, -76.41, "DFT");
+        QVERIFY(historyDifference(relEntry, ref) == HistoryDifference::Conditions);
+
+        auto cart = baseDoc;
+        setNwchemSetting(cart, "basis_functions", "cartesian");
+        const auto cartEntry = makeJob(cart, -76.381, "DFT");
+        QVERIFY(historyDifference(cartEntry, ref) == HistoryDifference::Conditions);
+
+        // 4. Follow-up energy uses follow-up level in CalculationSignature.
+        auto optFollowup = baseDoc;
+        setNwchemSetting(optFollowup, "task", "optimize");
+        setNwchemSetting(optFollowup, "followup", true);
+        setNwchemSetting(optFollowup, "followup_method", "dft");
+        setNwchemSetting(optFollowup, "followup_functional", "b3lyp");
+        setNwchemSetting(optFollowup, "followup_dispersion", "none");
+        setNwchemSetting(optFollowup, "followup_basis", "def2-tzvp");
+        const auto followEntry = makeJob(optFollowup, -76.42, "DFT");
+        QVERIFY(historyDifference(followEntry, ref) == HistoryDifference::Basis);
+
+        // 5. Language-neutral BSSE energy_source in v2 compares with legacy v1 "・BSSE補正" and formats
+        // cleanly.
+        const auto bsseV2 = makeJob(baseDoc, -76.35, "DFT", "bsse_corrected", false);
+        const auto bsseV1 = makeJob(baseDoc, -76.34, "DFT", "bsse_corrected", true);
+        QVERIFY(historyDifference(bsseV2, ref) == HistoryDifference::EnergyKind);
+        QVERIFY(historyDifference(bsseV2, bsseV1) == HistoryDifference::None);
+        QCOMPARE(bsseV2.energyMethod, QString("DFT"));
+        QCOMPARE(bsseV2.energySource, QString("bsse_corrected"));
+        QCOMPARE(historyEnergyMethod(bsseV2.energyMethod, bsseV2.energySource), QString("DFT・BSSE補正"));
+        QCOMPARE(historyEnergyMethod(bsseV1.energyMethod, bsseV1.energySource), QString("DFT・BSSE補正"));
+
+        // 6. NwchemConfig round-trip preserves unknown keys & migrates legacy "spherical".
+        auto legacyDoc = water(root);
+        auto stored = legacyDoc.data()["nwchem"].toObject();
+        stored["spherical"] = false;
+        stored["future_xyz"] = 123;
+        legacyDoc.setDataEntry("nwchem", stored);
+        const auto &cfg = nwchemConfig(legacyDoc);
+        QCOMPARE(cfg.basisFunctions, BasisFunctionKind::Cartesian);
+        QCOMPARE(cfg.unknown["future_xyz"].toInt(), 123);
+        Document roundtrip = water(root);
+        setNwchemConfig(roundtrip, cfg);
+        QCOMPARE(nwchemConfig(roundtrip).basisFunctions, BasisFunctionKind::Cartesian);
+        QCOMPARE(nwchemConfig(roundtrip).unknown["future_xyz"].toInt(), 123);
+    }
+    void phase2AsyncChainAndProcessIdentity() {
+        QTemporaryDir tmp;
+        // 1. Pure chainedDocumentFromResult covers final, highest, irc_forward, irc_backward.
+        auto baseWater = water(tmp.filePath("chain-jobs"));
+        baseWater.updateAtomAt(0, [](Atom &a) { a.fixed = false; });
+        const auto shiftedWater = [&](double dz) {
+            auto d = baseWater;
+            d.setAtomPosition(d.atomAt(0).id, Vec(0, 0, dz));
+            return d;
+        };
+        ResultData synthetic;
+        synthetic.frames = {
+            ResultFrame{shiftedWater(-0.5), "bwd1"},
+            ResultFrame{shiftedWater(0.0), "ts"},
+            ResultFrame{shiftedWater(0.5), "fwd1"},
+            ResultFrame{shiftedWater(0.9), "fwd2"},
+        };
+        ResultIrc irc;
+        irc.tsEnergy = -76.00;
+        irc.tsFrame = 1;
+        irc.points = {
+            ResultIrcPoint{"backward", 1, -76.20, 0.5, 0},
+            ResultIrcPoint{"forward", 1, -76.30, 0.5, 2},
+            ResultIrcPoint{"forward", 2, -76.40, 1.0, 3},
+        };
+        synthetic.irc = irc;
+        QCOMPARE(chainedDocumentFromResult(baseWater, synthetic, "job", "final").atomAt(0).position.z(), 0.9);
+        QCOMPARE(chainedDocumentFromResult(baseWater, synthetic, "job", "highest").atomAt(0).position.z(),
+                 0.0);
+        QCOMPARE(chainedDocumentFromResult(baseWater, synthetic, "job", "irc_forward").atomAt(0).position.z(),
+                 0.9);
+        QCOMPARE(
+            chainedDocumentFromResult(baseWater, synthetic, "job", "irc_backward").atomAt(0).position.z(),
+            -0.5);
+        QVERIFY_THROWS_EXCEPTION(std::runtime_error,
+                                 chainedDocumentFromResult(baseWater, synthetic, "job", "unknown"));
+
+        // 2. RunSession::enqueueGeometries pre-validates all geometries before saving any bundle,
+        //    and clamps long start names to MaximumNwchemNameLength (64 chars).
+        {
+            const auto failRoot = tmp.filePath("precheck-jobs");
+            auto cur = configured();
+            setExecutionSetting(cur, "job_root", failRoot);
+            RunSession session;
+            int seen = 0;
+            QVERIFY_THROWS_EXCEPTION(
+                std::runtime_error,
+                session.enqueueGeometries(cur, tmp.path(), {shiftedWater(0.1), shiftedWater(0.2)}, false,
+                                          [&](const Document &, const QString &) {
+                                              if (++seen == 2)
+                                                  throw std::runtime_error("blocked second geometry");
+                                          }));
+            QCOMPARE(seen, 2);
+            QCOMPARE(session.queue().entries().size(), 0);
+            QVERIFY(!QDir(failRoot).exists() ||
+                    QDir(failRoot).entryList(QDir::Dirs | QDir::NoDotAndDotDot).isEmpty());
+
+            const auto clampRoot = tmp.filePath("clamp-jobs");
+            auto longDoc = configured();
+            setExecutionSetting(longDoc, "job_root", clampRoot);
+            setNwchemSetting(longDoc, "start", QString(63, 'a'));
+            const auto dirs =
+                session.enqueueGeometries(longDoc, tmp.path(), {shiftedWater(0.1), shiftedWater(0.2)}, false);
+            QCOMPARE(dirs.size(), 2);
+            for (const auto &entry : session.queue().entries()) {
+                QVERIFY2(entry.name.size() <= MaximumNwchemNameLength, qPrintable(entry.name));
+                QVERIFY(entry.name.endsWith("_conf1") || entry.name.endsWith("_conf2"));
+            }
+        }
+
+        // 3. Process identity, PID reuse/reboot detection, and supervisorLockActive.
+        const auto id = executionProcessIdentity(QCoreApplication::applicationPid());
+        QCOMPARE(id["host"].toString(), QSysInfo::machineHostName());
+        QCOMPARE(id["pid"].toInteger(), QCoreApplication::applicationPid());
+        QVERIFY(!executionProcessGone(id));
+#ifdef Q_OS_LINUX
+        QVERIFY(!id["boot_id"].toString().isEmpty());
+        QVERIFY(!id["pid_start"].toString().isEmpty());
+        auto reused = id;
+        reused["pid_start"] = "0";
+        QVERIFY(executionProcessGone(reused));
+        auto rebooted = id;
+        rebooted["boot_id"] = "00000000-0000-0000-0000-000000000000";
+        QVERIFY(executionProcessGone(rebooted));
+#endif
+        const auto lockDir = tmp.filePath("lock-dir");
+        QVERIFY(QDir().mkpath(lockDir));
+        QVERIFY(!execution_detail::supervisorLockActive(lockDir));
+        {
+            QLockFile lock(jobFile(lockDir, JobFile::supervisorLock));
+            lock.setStaleLockTime(0);
+            QVERIFY(lock.tryLock(0));
+            QVERIFY(execution_detail::supervisorLockActive(lockDir));
+        }
+        QVERIFY(!execution_detail::supervisorLockActive(lockDir));
+
+        // 4. readJobFile dynamic KiB notice & symlink rejection on run.json / stop.request / queue.json.
+        const auto jobDir = tmp.filePath("tail-job");
+        QVERIFY(QDir().mkpath(jobDir));
+        writeFile(jobDir + "/output.out", QByteArray(10 * 1024, 'x') + "\nfinal line\n");
+        const auto tailText = QString::fromUtf8(readJobFile(jobDir, JobFile::output, 4096, true));
+        QVERIFY2(tailText.contains("末尾4 KiB"), qPrintable(tailText));
+        QVERIFY(tailText.contains("final line"));
+#ifdef Q_OS_UNIX
+        const auto symJob = tmp.filePath("sym-job");
+        QVERIFY(QDir().mkpath(symJob));
+        const auto realRec = tmp.filePath("real-run.json");
+        QJsonObject activeManifest{{"format", RunRecord::format},
+                                   {"version", RunRecord::version},
+                                   {"status", "running"},
+                                   {"supervisor", id}};
+        writeFile(realRec, QJsonDocument(activeManifest).toJson());
+        QVERIFY(QFile::link(realRec, jobFile(symJob, JobFile::record)));
+        QVERIFY_THROWS_EXCEPTION(std::runtime_error, readRunRecord(symJob, RecordCheck::Supported));
+        QVERIFY(!requestRunStop(symJob));
+
+        // Real run.json with symlink stop.request is also rejected by requestRunStop.
+        const auto symStop = tmp.filePath("sym-stop");
+        QVERIFY(QDir().mkpath(symStop));
+        writeRunRecord(symStop, activeManifest);
+        const auto decoy = tmp.filePath("decoy.txt");
+        writeFile(decoy, "keep");
+        QVERIFY(QFile::link(decoy, jobFile(symStop, JobFile::stopRequest)));
+        QVERIFY(!requestRunStop(symStop));
+
+        // Symlink queue.json is rejected by NwchemQueue::restore().
+        const auto symQueue = tmp.filePath("sym-queue.json");
+        QVERIFY(QFile::link(realRec, symQueue));
+        NwchemRun run;
+        NwchemQueue queue(run);
+        queue.setStore(symQueue);
+        QCOMPARE(queue.restore(), 0);
 #endif
     }
 };

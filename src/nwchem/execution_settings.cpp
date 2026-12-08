@@ -4,15 +4,18 @@
 #include "foundation/i18n.h"
 #include "nwchem/execution_detail.h"
 #include "nwchem/nwchem_advanced.h"
+#include "nwchem/nwchem_config.h"
 #include "nwchem/nwchem_restart.h"
 #include "nwchem/remote_host.h"
 #include <QDir>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QProcessEnvironment>
 #include <QRegularExpression>
 #include <QSet>
 #include <QStandardPaths>
 #include <QThread>
+#include <algorithm>
 #include <cmath>
 
 namespace mf {
@@ -29,21 +32,43 @@ bool networkPath(const QString &path) {
     return p.startsWith("//") || p.startsWith("\\\\");
 }
 QString untrustedNetworkPath(const Document &d, const ExecutionEnvironment &environment) {
-    const auto s = executionSettings(d);
+    const auto cfg = executionConfig(d);
+    const auto &s = cfg.raw;
     const auto &preferred = environment.preferences;
-    for (const auto *key : {"executable", "launcher", "job_root", "reference_directory"})
-        if (const auto value = s[key].toString(); networkPath(value) && value != preferred[key].toString())
+    const auto &defaults = environment.defaults;
+    const auto trustedValue = [&](const char *key, const QString &defaultField, const QString &value) {
+        return value == preferred[QLatin1StringView(key)].toString() || value == defaultField;
+    };
+    if (networkPath(cfg.executable) && !trustedValue("executable", defaults.executable, cfg.executable))
+        return cfg.executable;
+    if (networkPath(cfg.launcher) && !trustedValue("launcher", defaults.launcher, cfg.launcher))
+        return cfg.launcher;
+    if (networkPath(cfg.jobRoot) && !trustedValue("job_root", defaults.jobRoot, cfg.jobRoot))
+        return cfg.jobRoot;
+    if (networkPath(cfg.referenceDirectory) &&
+        !trustedValue("reference_directory", defaults.referenceDirectory, cfg.referenceDirectory))
+        return cfg.referenceDirectory;
+    for (const auto &row : s["environment"].toArray()) {
+        const auto obj = row.toObject();
+        const auto value = obj["value"].toString();
+        if (!networkPath(value))
+            continue;
+        const bool inPrefs = preferred["environment"].toArray().contains(row);
+        const bool inDefaults =
+            std::any_of(defaults.environment.begin(), defaults.environment.end(), [&](const EnvOverride &e) {
+                return e.enabled == obj["enabled"].toBool() && e.name == obj["name"].toString() &&
+                       e.value == value;
+            });
+        if (!inPrefs && !inDefaults)
             return value;
-    for (const auto &row : s["environment"].toArray())
-        if (const auto value = row.toObject()["value"].toString();
-            networkPath(value) && !preferred["environment"].toArray().contains(row))
-            return value;
-    const auto advanced = nwchemAdvanced(d);
-    for (const auto *key : {"vectors_input", "vectors_output", "scratch_dir", "permanent_dir"})
-        if (const auto value = advanced[key].toString(); networkPath(value))
-            return value;
-    if (const auto job = nwchemRestart(nwchemSettings(d)).job;
-        networkPath(job) && !networkPath(preferred["job_root"].toString()))
+    }
+    const auto &nwCfg = nwchemConfig(d);
+    for (const auto &optPath : {nwCfg.advanced.files.vectorsInput, nwCfg.advanced.files.vectorsOutput,
+                                nwCfg.advanced.files.scratchDir, nwCfg.advanced.files.permanentDir})
+        if (optPath && networkPath(*optPath))
+            return *optPath;
+    if (const auto &job = nwCfg.restart.job;
+        networkPath(job) && !networkPath(preferred["job_root"].toString()) && !networkPath(defaults.jobRoot))
         return job;
     return {};
 }
@@ -71,6 +96,130 @@ QString locateProgram(const QString &name, const QString &base, const QProcessEn
     return paths.isEmpty() ? QString() : QStandardPaths::findExecutable(name, paths);
 }
 } // namespace
+ExecutionMode executionModeFromKey(QStringView key) {
+    if (key == u"mpi")
+        return ExecutionMode::Mpi;
+    if (key == u"direct")
+        return ExecutionMode::Direct;
+    return ExecutionMode::Unknown;
+}
+QString executionModeKey(ExecutionMode mode) {
+    switch (mode) {
+    case ExecutionMode::Mpi:
+        return "mpi";
+    case ExecutionMode::Direct:
+        return "direct";
+    case ExecutionMode::Unknown:
+        break;
+    }
+    return {};
+}
+JobScriptKind jobScriptKindFromKey(QStringView key) {
+    if (key == u"none")
+        return JobScriptKind::None;
+    if (key == u"shell")
+        return JobScriptKind::Shell;
+    if (key == u"slurm")
+        return JobScriptKind::Slurm;
+    if (key == u"pbs")
+        return JobScriptKind::Pbs;
+    return JobScriptKind::Unknown;
+}
+QString jobScriptKindKey(JobScriptKind kind) {
+    switch (kind) {
+    case JobScriptKind::None:
+        return "none";
+    case JobScriptKind::Shell:
+        return "shell";
+    case JobScriptKind::Slurm:
+        return "slurm";
+    case JobScriptKind::Pbs:
+        return "pbs";
+    case JobScriptKind::Unknown:
+        break;
+    }
+    return {};
+}
+ExecutionConfig executionConfigDefaults() {
+    ExecutionConfig cfg;
+    cfg.jobRoot = QDir::home().filePath("MolForma/jobs");
+    cfg.raw = executionDefaults();
+    return cfg;
+}
+ExecutionConfig executionConfigFromJson(const QJsonObject &stored) {
+    ExecutionConfig cfg = executionConfigDefaults();
+    QJsonObject merged = executionDefaults();
+    for (auto it = stored.begin(); it != stored.end(); ++it) {
+        merged[it.key()] = it.value();
+        if (!cfg.raw.contains(it.key()))
+            cfg.unknown[it.key()] = it.value();
+    }
+    cfg.raw = merged;
+    cfg.executable = merged["executable"].toString("nwchem");
+    cfg.mode = executionModeFromKey(merged["mode"].toString());
+    cfg.launcher = merged["launcher"].toString("mpirun");
+    cfg.mpiRanks = merged["mpi_ranks"].toInt(2);
+    cfg.ompThreads = merged["omp_threads"].toInt(1);
+    cfg.blasThreads = merged["blas_threads"].toInt(1);
+    cfg.ompStacksize = merged["omp_stacksize"].toString();
+    cfg.jobRoot = merged["job_root"].toString(QDir::home().filePath("MolForma/jobs"));
+    cfg.referenceDirectory = merged["reference_directory"].toString();
+    cfg.timeoutSeconds = merged["timeout_seconds"].toInt(0);
+    cfg.jobScript = jobScriptKindFromKey(merged["job_script"].toString());
+    cfg.jobQueue = merged["job_queue"].toString();
+    cfg.remote = merged["remote"].toString();
+    cfg.environment.clear();
+    for (const auto &entry : merged["environment"].toArray()) {
+        if (!entry.isObject())
+            continue;
+        auto obj = entry.toObject();
+        EnvOverride row;
+        row.enabled = obj["enabled"].toBool();
+        row.name = obj["name"].toString();
+        row.value = obj["value"].toString();
+        obj.remove("enabled");
+        obj.remove("name");
+        obj.remove("value");
+        row.extra = obj;
+        cfg.environment << row;
+    }
+    return cfg;
+}
+QJsonObject executionConfigToJson(const ExecutionConfig &cfg) {
+    QJsonObject out = cfg.unknown;
+    out["executable"] = cfg.executable;
+    out["mode"] =
+        executionModeKey(cfg.mode).isEmpty() ? cfg.raw["mode"] : QJsonValue(executionModeKey(cfg.mode));
+    out["launcher"] = cfg.launcher;
+    out["mpi_ranks"] = cfg.mpiRanks;
+    out["omp_threads"] = cfg.ompThreads;
+    out["blas_threads"] = cfg.blasThreads;
+    out["omp_stacksize"] = cfg.ompStacksize;
+    out["job_root"] = cfg.jobRoot;
+    out["reference_directory"] = cfg.referenceDirectory;
+    out["timeout_seconds"] = cfg.timeoutSeconds;
+    QJsonArray env;
+    for (const auto &row : cfg.environment) {
+        QJsonObject obj = row.extra;
+        obj["enabled"] = row.enabled;
+        obj["name"] = row.name;
+        obj["value"] = row.value;
+        env.append(obj);
+    }
+    out["environment"] = env;
+    out["job_script"] = jobScriptKindKey(cfg.jobScript).isEmpty()
+                            ? cfg.raw["job_script"]
+                            : QJsonValue(jobScriptKindKey(cfg.jobScript));
+    out["job_queue"] = cfg.jobQueue;
+    out["remote"] = cfg.remote;
+    return out;
+}
+ExecutionConfig executionConfig(const Document &d) {
+    return executionConfigFromJson(d.data()["nwchem_execution"].toObject());
+}
+void setExecutionConfig(Document &d, const ExecutionConfig &cfg) {
+    d.setDataEntry("nwchem_execution", executionConfigToJson(cfg));
+}
 QJsonObject executionDefaults() {
     return {{"executable", "nwchem"},
             {"mode", "mpi"},

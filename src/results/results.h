@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "model/document.h"
+#include "results/result_types.h"
 #include <array>
 #include <limits>
 
@@ -15,7 +16,12 @@ struct SurfaceTriangle {
 struct ResultFrame {
     Document molecule;
     QString label;
+    bool bondsInferred = false;
 };
+// Ensures covalent-distance bonds are inferred on a result frame at most once.
+void ensureFrameBonds(ResultFrame &frame);
+// Returns a copy (or the frame's molecule if already inferred) guaranteed to have bonds.
+Document frameWithBonds(const ResultFrame &frame);
 struct ResultEnergy {
     QString method;
     double hartree = 0;
@@ -73,54 +79,29 @@ struct ResultData {
     QVector<ResultMode> modes;
     QVector<ResultExcitation> excitations;
     QVector<ResultStep> steps; // Steps of the last optimization in the log.
-    // What the readers summarize, by key. Every key a reader writes is listed here; a fact that more
-    // than one file reads has a typed reader (result_properties.h, result_path.h for the paths).
-    // Energies are in Hartree and atom numbers count from 1 unless said otherwise.
-    // The calculation and its optimization:
-    //   "final_energy" {hartree, method, source: final|frequency_reference|bsse_corrected}: the energy
-    //     of the calculation (NwchemEnergySummary::energy, results/nwchem_log.h); absent without one.
-    //   "bsse" {error, supermolecular, corrected, nwchem_error?, interaction?,
-    //     interaction_uncorrected?}: the last counterpoise correction (NwchemEnergySummary::bsse).
-    //   "optimization" "converged" | "not_converged": the last DRIVER optimization; absent without one.
-    //   "thresholds" {gmax, grms, xmax, xrms} of that DRIVER.
-    //   "thermochemistry" [{temperature, zpe_kcal, energy_kcal, enthalpy_kcal, entropy_cal, cv_cal,
-    //     entropy_translational_cal, entropy_rotational_cal, entropy_vibrational_cal,
-    //     nwchem_frequency_scale, symmetry_number}]: one object per temperature (K; kcal/mol and
-    //     cal/(mol K)), each with the fields the log printed.
-    //   "solvation" {gas, solution} of COSMO, {smd_dg, smd_total} of SMD.
-    //   "spin_multiplicity" of the wavefunction, as last printed.
-    // Paths (read them through result_path.h):
-    //   "scan" [{point, points, coordinate, value, coordinate2?, value2?, energy, frame?}]: the points
-    //     with an energy; a two-dimensional scan names its second coordinate.
-    //   "neb" {points [{bead, energy, frame?, distance?}] of the last path read (distance: the length
-    //     of the path up to the bead, Å; neither without the structures), iteration, steps of "@neb",
-    //     thresholds, converged?}.
-    //   "irc" {points [{direction: forward|backward, point, energy, s, frame}], directions [those
-    //     traced], complete (each of them printed its convergence), ts_energy?, ts_frame}.
-    // Properties:
-    //   "result_bundle" {name}: original NWChem log embedded in a portable result file.
-    //   "nmr_display" {references, reference_name, parameters, automatic_width}: calibrated NMR
-    //     presentation read through resultNmrDisplay/resultSpectrumParameters (result_bundle.h).
-    //   "dipole" {x, y, z, debye, geometry?, origin} in a.u./Debye, with the structure it belongs to
-    //     as XYZ.
-    //   "polarizability" {isotropic, anisotropy, frequency?, tensor [9, by rows], geometry?} in a.u.
-    //   Of the Mulliken analysis: "mulliken" (charges), "valency" and "free_electrons" per atom, and
-    //     "bond_indices" [{a, b, value}] with a < b: every pair, or with "bond_indices_omitted" (their
-    //     number) without the pairs below NotableBondIndex of a molecule with more than
-    //     maxBondIndices pairs.
-    //   "esp" and "resp": the charges of the ESP module per atom ("resp" only when restrained).
-    //   "shielding" [{atom, element, isotropic, anisotropy?}]: the NMR shieldings of the last
-    //     calculation, ppm.
-    //   "spinspin" [{a, b, isotope_a, isotope_b, hz}]: the isotropic NMR spin–spin couplings (isotopes
-    //     as "13-C").
-    //   "epr_gshift_ppt" [9]: the g-shift tensor; "epr_hyperfine" [{atom, element, tensor_mhz [9]}].
-    //   "tddft" {alpha_electrons, beta_electrons} of the excited states' reference.
-    //   "ecd" [{root, spin, ev, strength, unit, gauge, excitation}]: the rotatory strengths of the
-    //     excited states (excitation: the index in excitations).
-    //   "ord" [{frequency_au, wavelength_nm, isotropic, tensor [9], unit, gauge}]: optical rotation.
-    //   "raman" [{raman_index, frequency, activity, mode?}] (mode: the index in modes), from a log or a
-    //     Raman plot file, which also gives "raman_wavelength_nm".
-    QJsonObject properties;
+    // Typed summaries produced by result readers (boundary JSON export lives in resultPropertiesJson()).
+    std::optional<ResultFinalEnergy> finalEnergy;
+    std::optional<ResultBsse> bsse;
+    ResultOptimizationInfo optimization;
+    QVector<ResultThermochemistry> thermochemistry;
+    std::optional<ResultSolvation> solvation;
+    std::optional<double> spinMultiplicity;
+    QVector<ResultScanPoint> scan;
+    std::optional<ResultNeb> neb;
+    std::optional<ResultIrc> irc;
+    std::optional<QString> bundleName;
+    std::optional<NmrDisplay> nmrDisplay;
+    std::optional<ResultDipole> dipole;
+    std::optional<ResultPolarizability> polarizability;
+    ResultPopulation population;
+    QVector<ResultShielding> shielding;
+    QVector<ResultSpinSpin> spinspin;
+    ResultEpr epr;
+    std::optional<ResultTddftInfo> tddft;
+    QVector<ResultEcd> ecd;
+    QVector<ResultOrd> ord;
+    QVector<ResultRaman> raman;
+    std::optional<double> ramanWavelengthNm;
     Document vibrationGeometry;
     QVector<SurfaceTriangle> surface;
     QVector<int> datasets;

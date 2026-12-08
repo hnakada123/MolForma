@@ -73,7 +73,7 @@
     ],
     "history": {
         "energy": -149.92774063060898,
-        "energy_method": "SCF・BSSE補正",
+        "energy_method": "SCF",
         "energy_source": "bsse_corrected",
         "normal_termination": true
     },

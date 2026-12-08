@@ -121,6 +121,7 @@ ExecutionEnvironment executionEnvironment() {
     const auto store = userPreferences();
     ExecutionEnvironment environment;
     environment.preferences = storedPreferences(store);
+    environment.defaults = executionConfigFromJson(environment.preferences);
     environment.remotes = storedRemoteHosts(store);
     environment.jobPrelude = store.value(Preference::jobPrelude).toString();
     for (const auto &scheduler : {QString("slurm"), QString("pbs")})

@@ -3,6 +3,8 @@
 #include "nwchem/nwchem.h"
 
 namespace mf {
+struct DeckBlock;
+struct DeckLine;
 enum class AdvancedKind { Real, Integer, Choice, Flag, Path, Temperatures, GridAxis };
 struct AdvancedOption {
     QString key, group, label, keyword, help, defaultText;
@@ -37,8 +39,10 @@ void setNwchemAdvanced(Document &document, const QString &key, const QJsonValue 
 void resetNwchemAdvanced(Document &document, const QString &group = {});
 void validateNwchemAdvanced(const Document &document, NwchemValidation &result);
 QString nwchemAdvancedNumber(const Document &document, const QString &key, const QString &fallback);
-// Additional, validated directives for a module; replacement values are handled by nwchemInput.
-NwchemGeneratedInput nwchemAdvancedLines(const Document &document, const QString &group);
+// Additional, validated directives for a module; replacement values are handled by buildNwchemDeck.
+QVector<DeckLine> nwchemAdvancedDeckLines(const Document &document, const QString &group);
+// Top-level file directives (scratch_dir, permanent_dir, echo) as deck blocks.
+QVector<DeckBlock> nwchemAdvancedFileBlocks(const Document &document);
 QJsonObject nwchemAdvancedPreset(const QJsonObject &settings);
 void applyNwchemAdvancedPreset(Document &document, const QJsonObject &settings);
 } // namespace mf

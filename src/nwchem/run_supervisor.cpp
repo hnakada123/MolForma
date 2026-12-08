@@ -11,6 +11,7 @@
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
+#include <QLockFile>
 #include <QTimer>
 #ifdef Q_OS_UNIX
 #include <csignal>
@@ -35,6 +36,15 @@ int runJobMain(int argc, char **argv) {
         return -1;
     QCoreApplication app(argc, argv);
     const auto directory = QDir::cleanPath(QFileInfo(QString::fromLocal8Bit(argv[2])).absoluteFilePath());
+    // Unified supervisor lock for both local and remote supervisors: prevents double-launch on the same
+    // job folder and serializes final run.json writes against repairHistoryEntry() / resumeRemoteRun().
+    const auto lockPath = jobFile(directory, JobFile::supervisorLock);
+    if (QFileInfo(lockPath).isSymLink())
+        return 2;
+    QLockFile lock(lockPath);
+    lock.setStaleLockTime(0);
+    if (!lock.tryLock(0))
+        return 2;
     ExecutionPlan plan;
     try {
         // Only the job MolForma has just prepared and marked as starting, with the input it saved.

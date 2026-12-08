@@ -35,6 +35,8 @@ class RunSession : public QObject {
     const ExecutionPlan &saved() const {
         return bundle;
     }
+    // The bundle currently shown for this session: the active/latest run when relevant, else saved().
+    const ExecutionPlan &currentBundle() const;
 
     // Runs get a supervisor of their own (this executable, runSupervisorProgram) and go on when the session
     // ends. The session then remembers the running job for the next one (Preferences "execution/running").
@@ -58,6 +60,8 @@ class RunSession : public QObject {
 
     // Saves the input bundle of a calculation without running it.
     ExecutionPlan saveBundle(const Document &document, const QString &base);
+    // Checks access (if supplied) and starts an immediate run on this session's runner.
+    void startRun(const Document &document, const QString &base, const Check &check = {});
     // Registers a calculation in the queue; with a chain it takes its structure from an earlier entry when
     // its turn comes (QueueChain). Returns its ID.
     QString enqueue(const Document &document, const QString &base, const Check &check = {},

@@ -2,8 +2,21 @@
 #pragma once
 #include "results/results.h"
 #include <QPointF>
+#include <optional>
 
 namespace mf {
+enum class SpectrumKind : uint8_t { Ir, Raman, Uv, Ecd, Ord, Nmr, Epr };
+
+QString spectrumKindName(SpectrumKind kind);
+std::optional<SpectrumKind> parseSpectrumKind(QStringView text);
+
+struct SpectrumAxisMeta {
+    QString xUnit, yUnit;
+    bool reversed = false;
+};
+
+SpectrumAxisMeta spectrumAxisMeta(SpectrumKind kind, bool derivative = false);
+
 struct SpectrumData {
     QJsonObject parameters;
     QJsonArray peaks;

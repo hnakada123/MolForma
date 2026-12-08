@@ -10,5 +10,5 @@ struct PrincipalTensor {
     Vec values;
     Mat axes;
 };
-PrincipalTensor polarizabilityAxes(const QJsonArray &tensor);
+PrincipalTensor polarizabilityAxes(const std::array<double, 9> &tensor);
 } // namespace mf

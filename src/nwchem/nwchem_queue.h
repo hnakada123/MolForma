@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "nwchem/nwchem_run.h"
+#include "results/result_loader.h"
 #include <functional>
 
 namespace mf {
@@ -17,8 +18,11 @@ struct QueueChain {
 };
 QStringList queueChainStructures();
 QString queueChainStructureName(const QString &structure); // In words ("最終構造").
-// The document with its atoms moved to a structure of a job (its output.out): the same atoms in the same
-// order, fixed atoms where they are. Fails when the job has no such structure.
+// Pure extraction from an already-loaded ResultData: moves atoms of `document` to the requested structure
+// of `result`. Fails when the result has no such structure.
+Document chainedDocumentFromResult(const Document &document, const ResultData &result, const QString &job,
+                                   const QString &structure);
+// Synchronous convenience wrapper (reads output.out and calls chainedDocumentFromResult).
 Document chainedDocument(const Document &document, const QString &job, const QString &structure);
 struct QueuedCalculation {
     QString id, name, base, error;
@@ -51,7 +55,8 @@ class NwchemQueue : public QObject {
     // with the Preferences of that moment.
     QString enqueue(const Document &document, const QString &base, std::function<void()> checkAccess = {},
                     const QueueChain &chain = {},
-                    const ExecutionEnvironment &environment = executionEnvironment());
+                    const ExecutionEnvironment &environment = executionEnvironment(),
+                    bool runCheckNow = true);
     // Calculations that go on from an entry (from), with the conditions of `current` and only their tasks
     // and names changed: "current" (the document as it is), else the steps of a reaction path in this
     // order: "saddle" (transition state → frequencies, name + "_ts"), "irc" (both directions, "_irc"),
@@ -85,8 +90,9 @@ class NwchemQueue : public QObject {
 
   private:
     NwchemRun &run;
+    ResultLoader chainLoader;
     QVector<QueuedCalculation> items;
-    QString currentId, store;
+    QString currentId, loadingChainId, loadingChainDir, store;
     void save() const;
     bool isPaused = true, stopOnError = true, scheduled = false, closed = false;
     int index(const QString &id) const;
@@ -94,5 +100,8 @@ class NwchemQueue : public QObject {
     void checkOrder() const;
     void schedule();
     void advance();
+    void startPreparedEntry(QueuedCalculation &item, const ExecutionEnvironment &environment);
+    void failEntry(QueuedCalculation &item, const QString &error);
+    void cancelChainLoad();
 };
 } // namespace mf

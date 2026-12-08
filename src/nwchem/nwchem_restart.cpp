@@ -6,6 +6,7 @@
 #include "nwchem/nwchem.h"
 #include "nwchem/nwchem_advanced.h"
 #include "nwchem/nwchem_output.h"
+#include "nwchem/nwchem_syntax.h"
 #include "nwchem/run_record.h"
 #include "results/nwchem_log.h"
 #include <QCryptographicHash>
@@ -290,12 +291,11 @@ QString nwchemRestartDigest(const Document &d, bool masses) {
     return QString::fromLatin1(hash.result().toHex());
 }
 QStringList nwchemTaskLines(const QString &input) {
-    // NWChem reads a directive after any indentation and in any case, as the additional input may write it.
-    static const QRegularExpression task("^\\s*task\\s", QRegularExpression::CaseInsensitiveOption);
     QStringList lines;
-    for (const auto &line : input.split('\n'))
-        if (task.match(line).hasMatch())
-            lines << line.simplified();
+    const auto parsed = parseNwchemInput(input);
+    for (const auto &node : parsed.nodes)
+        if (!node.isBlock && node.statement.keyword() == "task" && node.statement.tokens.size() >= 2)
+            lines << node.statement.words().join(' ');
     return lines;
 }
 } // namespace mf

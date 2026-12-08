@@ -44,14 +44,12 @@ void validateFieldOverlay(const ResultData &surface, const ResultData &field) {
             if (!sampleField(field, p))
                 fail(tr("色付け用の格子が等値面全体を覆っていません。"));
 }
-PrincipalTensor polarizabilityAxes(const QJsonArray &a) {
-    if (a.size() != 9)
-        fail(tr("完全な分極率テンソルが必要です。"));
+PrincipalTensor polarizabilityAxes(const std::array<double, 9> &tensor) {
     Mat m;
     for (int i = 0; i < 9; ++i) {
-        if (!a[i].isDouble() || !std::isfinite(a[i].toDouble()))
+        if (!std::isfinite(tensor[i]))
             fail(tr("完全な分極率テンソルが必要です。"));
-        m(i / 3, i % 3) = a[i].toDouble();
+        m(i / 3, i % 3) = tensor[i];
     }
     if ((m - m.transpose()).norm() > 1e-4 * std::max(1., m.norm()))
         fail(tr("分極率テンソルが対称でないため主軸を表示できません。"));

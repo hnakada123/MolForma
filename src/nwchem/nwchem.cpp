@@ -5,6 +5,7 @@
 #include "foundation/i18n.h"
 #include "nwchem/nwchem_advanced.h"
 #include "nwchem/nwchem_catalog.h"
+#include "nwchem/nwchem_config.h"
 #include "nwchem/nwchem_paths.h"
 #include "nwchem/nwchem_plan.h"
 #include <cmath>
@@ -101,8 +102,8 @@ std::optional<NwchemSection> nwchemSectionFromKey(const QString &key) {
 }
 NwchemSectionUse nwchemSectionUse(const Document &d, NwchemSection section) {
     // As the scopes of the section's settings: a section takes part when one of them does.
-    const auto s = nwchemSettings(d);
-    const auto applies = [&](NwchemScope scope) { return nwchemScopeApplies(scope, s, &d); };
+    const auto &cfg = nwchemConfig(d);
+    const auto applies = [&](NwchemScope scope) { return nwchemScopeApplies(scope, cfg, &d); };
     // Used, or not used for a reason (none: there is no more to say).
     const auto use = [](bool used, const QString &reason = {}) {
         return NwchemSectionUse{used, used ? QString() : reason};
@@ -119,24 +120,23 @@ NwchemSectionUse nwchemSectionUse(const Document &d, NwchemSection section) {
     case NwchemSection::Bsse:
         return use(bsseMonomers(d).size() >= 2, tr("単量体なし"));
     case NwchemSection::Excited:
-        return !NwchemCalculation(s).dft() ? use(false, tr("DFTのみ"))
-                                           : use(applies(NwchemScope::ExcitedToggle), tr("一点・最適化"));
+        return !cfg.calculation().dft() ? use(false, tr("DFTのみ"))
+                                        : use(applies(NwchemScope::ExcitedToggle), tr("一点・最適化"));
     }
     return {};
 }
 QJsonObject nwchemDefaults() {
-    QJsonObject defaults;
-    for (const auto &spec : nwchemSettingSpecs())
-        if (!spec.structural)
-            defaults[spec.key] = spec.initial;
+    static const QJsonObject defaults = [] {
+        QJsonObject obj;
+        for (const auto &spec : nwchemSettingSpecs())
+            if (!spec.structural)
+                obj[spec.key] = spec.initial;
+        return obj;
+    }();
     return defaults;
 }
 QJsonObject nwchemSettings(const Document &d) {
-    auto settings = nwchemDefaults();
-    const auto stored = withBasisFunctions(d.data()["nwchem"].toObject());
-    for (auto it = stored.begin(); it != stored.end(); ++it)
-        settings[it.key()] = it.value();
-    return settings;
+    return nwchemConfig(d).raw;
 }
 namespace {
 // The choices of a setting, with their labels in the source language.
@@ -550,6 +550,6 @@ void applyNwchemPreset(Document &d, const QJsonObject &settings) {
     applyNwchemAdvancedPreset(d, preset["advanced"].toObject());
 }
 QJsonObject nwchemFinalSettings(const Document &d) {
-    return nwchemSettings(nwchemSettings(d)["followup"].toBool() ? followupDocument(d) : d);
+    return nwchemConfig(d).followup.enabled ? nwchemSettings(followupDocument(d)) : nwchemConfig(d).raw;
 }
 } // namespace mf

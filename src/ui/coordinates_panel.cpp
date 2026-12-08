@@ -7,6 +7,7 @@
 #include "io/structure_io.h"
 #include "model/geometry.h"
 #include "model/settings.h"
+#include "nwchem/nwchem_config.h"
 #include "nwchem/nwchem_geometry.h"
 #include "ui/chrome_layouts.h"
 #include "ui/editor_context.h"
@@ -625,9 +626,7 @@ CoordinateUnit CoordinatesPanel::tableUnit() const {
     return units->currentIndex() == 1 ? CoordinateUnit::Bohr : CoordinateUnit::Angstrom;
 }
 CoordinateUnit CoordinatesPanel::exportUnit() const {
-    return editorContext.displayDocument().data()["nwchem"].toObject()["geometry_units"] == "bohr"
-               ? CoordinateUnit::Bohr
-               : CoordinateUnit::Angstrom;
+    return nwchemConfig(editorContext.displayDocument()).geometryUnits;
 }
 void CoordinatesPanel::attempt(const std::function<void()> &action) {
     message->clear();

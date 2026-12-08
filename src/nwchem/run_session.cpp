@@ -3,6 +3,7 @@
 #include "editing/coordinates.h"
 #include "model/settings.h"
 #include "nwchem/nwchem.h"
+#include "nwchem/nwchem_config.h"
 #include <QDir>
 
 namespace mf {
@@ -19,6 +20,9 @@ RunSession::RunSession(QObject *parent) : QObject(parent), runner(this), pending
     runner.setObjectName("nwchemRun");
     connect(&pending, &NwchemQueue::bundleSaved, this, &RunSession::bundleChanged);
     connect(&runner, &NwchemRun::changed, this, [this] {
+        if (runner.active() || (!runner.plan().directory.isEmpty() &&
+                                (bundle.directory.isEmpty() || bundle.directory == runner.plan().directory)))
+            bundle = runner.plan();
         if (runner.state() == previous)
             return;
         previous = runner.state();
@@ -74,11 +78,22 @@ void RunSession::shutdown(bool keepRunning) {
     else
         runner.shutdown();
 }
+const ExecutionPlan &RunSession::currentBundle() const {
+    if (runner.active() || (!runner.plan().directory.isEmpty() &&
+                            (bundle.directory.isEmpty() || bundle.directory == runner.plan().directory)))
+        return runner.plan();
+    return bundle;
+}
 ExecutionPlan RunSession::saveBundle(const Document &document, const QString &base) {
     // The Preferences as they are when the job is saved.
     bundle = saveExecutionBundle(document, base, false, executionEnvironment());
     emit bundleChanged(bundle.directory);
     return bundle;
+}
+void RunSession::startRun(const Document &document, const QString &base, const Check &check) {
+    if (check)
+        check(document, base);
+    runner.start(document, base);
 }
 std::function<void()> RunSession::turn(const Check &check, const Document &document, const QString &base) {
     if (!check)
@@ -111,14 +126,18 @@ QStringList RunSession::enqueueGeometries(const Document &current, const QString
         auto d = current;
         applyResultGeometry(d, geometries[i]);
         setNwchemSetting(d, "task", frequencies ? "optimize_frequencies" : "optimize");
-        setNwchemSetting(d, "start", nwchemSettings(d)["start"].toString() + QString("_conf%1").arg(i + 1));
-        // Validate the entire batch before writing any bundle.
+        const auto suffix = QString("_conf%1").arg(i + 1);
+        const auto prefix = nwchemConfig(d).start.left(MaximumNwchemNameLength - suffix.size());
+        setNwchemSetting(d, "start", prefix + suffix);
+        // Validate access and execution plan for the entire batch before writing any bundle.
+        if (check)
+            check(d, base);
         executionPlan(d, base, {}, true, environment);
         documents.append(d);
     }
     QStringList directories;
     for (const auto &d : documents) {
-        pending.enqueue(d, base, turn(check, d, base), {}, environment);
+        pending.enqueue(d, base, turn(check, d, base), {}, environment, /*runCheckNow=*/false);
         directories << pending.entries().last().plan.directory;
         emit bundleChanged(directories.last());
     }

@@ -38,8 +38,8 @@ struct ResultCriterion {
     }
 };
 // The four criteria of a step in NWChem's order (Gmax, Grms, Xrms, Xmax), against the thresholds the
-// log printed ({gmax, grms, xmax, xrms}; a missing one is not judged).
-std::array<ResultCriterion, 4> resultCriteria(const ResultStep &step, const QJsonObject &thresholds);
+// log printed (a missing one is not judged).
+std::array<ResultCriterion, 4> resultCriteria(const ResultStep &step, const ResultThresholds &thresholds);
 
 // An occupied → virtual orbital pair of an excited state: its X amplitude, its Y amplitude where
 // NWChem printed one (else NaN), and its weight X² − Y² as a percentage of the sum over the pairs

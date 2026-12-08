@@ -368,7 +368,7 @@ class McpServerTest : public QObject {
         r.format = "NWChem";
         r.excitations = {{1, "singlet", "a", 8.5, 0.02}, {2, "", "a", 2.0, 0.001, 0.75}};
         r.steps = {{0, -76.0, 0, .067, .024}, {1, -76.01, -.01, .008, .003}};
-        r.properties["dipole"] = QJsonObject{{"debye", 1.7}};
+        r.dipole = ResultDipole{Vec::Zero(), 1.7};
         const auto excited = resultsJson(r, {{"section", "excitations"}}, {});
         QCOMPARE(excited["items"].toArray().size(), 2);
         QCOMPARE(excited["items"].toArray()[1].toObject()["s2"].toDouble(), 0.75);
@@ -387,7 +387,7 @@ class McpServerTest : public QObject {
         // frontier orbitals of five occupied ones.
         r.excitations[0].contributions = {
             {3, 7, "", 0.6, false}, {4, 6, "", -0.8, false}, {4, 6, "", 0.1, true}};
-        r.properties["tddft"] = QJsonObject{{"alpha_electrons", 5}, {"beta_electrons", 5}};
+        r.tddft = ResultTddftInfo{5, 5};
         const auto pairs = resultsJson(r, {{"section", "excitations"}}, {})["items"]
                                .toArray()[0]
                                .toObject()["contributions"]
@@ -406,10 +406,9 @@ class McpServerTest : public QObject {
         ResultFrame frame;
         frame.molecule = Document::fromXyz("3\nwater\nO 0 0 0\nH 0.758 0 0.504\nH -0.758 0 0.504\n");
         r.frames = {frame};
-        r.properties["valency"] = QJsonArray{1.66, 0.83, 0.83};
-        r.properties["bond_indices"] = QJsonArray{QJsonObject{{"a", 1}, {"b", 2}, {"value", 0.83}},
-                                                  QJsonObject{{"a", 1}, {"b", 3}, {"value", 0.83}},
-                                                  QJsonObject{{"a", 2}, {"b", 3}, {"value", -0.0003}}};
+        r.population.valency = {1.66, 0.83, 0.83};
+        r.population.hasBondIndices = true;
+        r.population.bondIndices = {{1, 2, 0.83}, {1, 3, 0.83}, {2, 3, -0.0003}};
         const auto bonded = resultsJson(r, {{"section", "steps"}}, {});
         QCOMPARE(bonded["properties"].toObject()["bond_indices"].toArray().size(), 2);
         QCOMPARE(bonded["properties"].toObject()["valency"].toArray().size(), 3);
@@ -426,8 +425,7 @@ class McpServerTest : public QObject {
     }
     void spectrumSections() {
         ResultData r;
-        r.properties["shielding"] =
-            QJsonArray{QJsonObject{{"atom", 3}, {"element", "H"}, {"isotropic", 28.}}};
+        r.shielding = {{3, "H", 28.}};
         const QJsonObject p{{"kind", "nmr"}, {"nucleus", "1H"}, {"reference_ppm", 31.}, {"width", .1}};
         const auto peaks = resultsJson(r, {{"section", "spectrum_peaks"}, {"parameters", p}}, {});
         QCOMPARE(peaks["items"].toArray().size(), 1);
@@ -440,13 +438,8 @@ class McpServerTest : public QObject {
         QCOMPARE(curve["nextOffset"].toInt(), 18);
         QCOMPARE(curve["xUnit"].toString(), "ppm");
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, resultsJson(r, {{"section", "spectrum"}}, {}));
-        r.properties["shielding"] =
-            QJsonArray{QJsonObject{{"atom", 3}, {"element", "H"}, {"isotropic", 28.}},
-                       QJsonObject{{"atom", 1}, {"element", "C"}, {"isotropic", 180.}}};
-        r.properties["nmr_display"] = QJsonObject{{"references", QJsonObject{{"1H", 31.}, {"13C", 184.}}},
-                                                  {"parameters", p},
-                                                  {"reference_name", "TMS"},
-                                                  {"automatic_width", true}};
+        r.shielding = {{3, "H", 28.}, {1, "C", 180.}};
+        r.nmrDisplay = NmrDisplay{QJsonObject{{"1H", 31.}, {"13C", 184.}}, p, "TMS", true};
         auto automatic = resultsJson(r, {{"section", "spectrum_peaks"}}, {});
         QCOMPARE(automatic["items"][0].toObject()["x"].toDouble(), 3.);
         automatic = resultsJson(

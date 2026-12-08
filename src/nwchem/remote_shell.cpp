@@ -22,7 +22,7 @@ std::optional<QByteArray> answer(const QByteArray &out, const QString &nonce) {
     const auto begin = (nonce + "-BEGIN\n").toLatin1(), end = ("\n" + nonce + "-END").toLatin1();
     const auto from = out.indexOf(begin);
     const auto to = out.lastIndexOf(end);
-    if (from < 0 || to < from + begin.size() - 1)
+    if (from < 0 || to < from + begin.size())
         return std::nullopt;
     return out.mid(from + begin.size(), to - from - begin.size());
 }
@@ -47,9 +47,23 @@ Reply execute(const QString &program, const QStringList &arguments, const QByteA
     p.closeWriteChannel();
     QElapsedTimer clock;
     clock.start();
-    while (p.state() != QProcess::NotRunning && !p.waitForFinished(250)) {
+    const auto drain = [&]() -> bool {
         r.out += p.readAllStandardOutput();
         r.err += p.readAllStandardError();
+        if (r.err.size() > maxRemoteReplyBytes)
+            r.err = r.err.right(maxRemoteReplyBytes);
+        if (r.out.size() > maxRemoteReplyBytes) {
+            p.kill();
+            p.waitForFinished(5000);
+            r.out.truncate(maxRemoteReplyBytes);
+            r.failure = QString("output exceeded %1 MiB limit").arg(maxRemoteReplyBytes / (1024 * 1024));
+            return false;
+        }
+        return true;
+    };
+    while (p.state() != QProcess::NotRunning && !p.waitForFinished(250)) {
+        if (!drain())
+            return r;
         const bool stop = cancelled && cancelled();
         if (stop || (timeout > 0 && clock.elapsed() > timeout)) {
             p.kill();
@@ -59,8 +73,8 @@ Reply execute(const QString &program, const QStringList &arguments, const QByteA
             return r;
         }
     }
-    r.out += p.readAllStandardOutput();
-    r.err += p.readAllStandardError();
+    if (!drain())
+        return r;
     r.code = p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
     if (p.exitStatus() != QProcess::NormalExit)
         r.failure = p.errorString();
@@ -79,6 +93,14 @@ QStringList sshArguments(const RemoteHost &host) {
     // A login shell, which sets PATH and module as a terminal there would; the script comes on stdin, so
     // no shell of that computer reads it twice.
     return arguments << "--" << host.host << "bash -l -s";
+}
+QStringList scpArguments(const RemoteHost &host, const QStringList &sources, const QString &target) {
+    auto arguments = sshOptions();
+    // Without -q, which would hide why ssh failed; scp shows no progress without a terminal.
+    arguments << "-r" << "-p";
+    if (host.port)
+        arguments << "-P" << QString::number(host.port);
+    return arguments << "--" << sources << target;
 }
 const QRegularExpression &remotePath() {
     static const QRegularExpression pattern("^/[A-Za-z0-9._/+-]*$");

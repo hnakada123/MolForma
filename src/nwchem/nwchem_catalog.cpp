@@ -2,7 +2,7 @@
 #include "nwchem/nwchem_catalog.h"
 #include "foundation/i18n.h"
 #include "nwchem/nwchem.h"
-#include "nwchem/nwchem_import.h"
+#include "nwchem/nwchem_syntax.h"
 #include <QRegularExpression>
 #include <algorithm>
 #include <array>
@@ -171,81 +171,84 @@ NwchemPastedBasis nwchemPastedBasis(const QString &text, bool ecp) {
             result.error =
                 (ecp ? tr("貼り付けたECPの%1行目: %2") : tr("貼り付けた基底の%1行目: %2")).arg(line).arg(why);
     };
-    const auto lines = text.split('\n');
-    for (int i = 0; i < lines.size() && result.error.isEmpty(); ++i) {
-        const auto raw = lines[i];
-        if (raw.contains(QRegularExpression("[\\x00-\\x08\\x0b-\\x1f\\x7f]"))) {
+    const auto rawLines = text.split('\n');
+    for (int i = 0; i < rawLines.size(); ++i) {
+        if (hasIllegalNwchemControlChar(rawLines[i])) {
             problem(i + 1, tr("制御文字を含めないでください。"));
             break;
         }
-        const auto line = raw.section('#', 0, 0).simplified();
-        if (line.isEmpty())
-            continue;
-        const auto words = line.split(' ');
-        const auto first = words[0].toLower();
-        // The block around the entries, as the Basis Set Exchange writes it.
-        if (first == "end" || (!ecp && first == "basis") || (ecp && first == "ecp")) {
+    }
+    if (result.error.isEmpty()) {
+        for (const auto &stmt : parseNwchemStatements(text)) {
+            if (!result.error.isEmpty())
+                break;
+            const auto words = stmt.words();
+            const auto first = stmt.keyword();
+            const int lineNo = stmt.startLine;
+            // The block around the entries, as the Basis Set Exchange writes it.
+            if (first == "end" || (!ecp && first == "basis") || (ecp && first == "ecp")) {
+                if (!numbers)
+                    problem(headerLine, tr("殻の後に数値の行がありません。"));
+                current.clear();
+                numbers = true;
+                continue;
+            }
+            if (std::all_of(words.begin(), words.end(),
+                            [&](const QString &w) { return number.match(w).hasMatch(); })) {
+                if (current.isEmpty())
+                    problem(lineNo, tr("数値の行の前に、元素と殻の行が必要です。"));
+                else if (ecp ? words.size() != 3 : words.size() < 2)
+                    problem(lineNo, ecp ? tr("ECPの数値の行は3個の数値（rの次数・指数・係数）です。")
+                                        : tr("基底の数値の行は指数と係数の2個以上の数値です。"));
+                else {
+                    result.lines[current] << "    " + words.join(' ');
+                    numbers = true;
+                }
+                continue;
+            }
+            // "<element> <shell>": the element as its symbol (NWChem takes either case).
+            const auto symbol = words[0].left(1).toUpper() + words[0].mid(1).toLower();
+            bool known = true;
+            try {
+                element(symbol);
+            } catch (const std::exception &) {
+                known = false;
+            }
+            if (!known || words[0].size() > 2) {
+                problem(lineNo, tr("「%1」は元素記号ではありません。").arg(words[0]));
+                break;
+            }
             if (!numbers)
                 problem(headerLine, tr("殻の後に数値の行がありません。"));
-            current.clear();
-            numbers = true;
-            continue;
-        }
-        if (std::all_of(words.begin(), words.end(),
-                        [&](const QString &w) { return number.match(w).hasMatch(); })) {
-            if (current.isEmpty())
-                problem(i + 1, tr("数値の行の前に、元素と殻の行が必要です。"));
-            else if (ecp ? words.size() != 3 : words.size() < 2)
-                problem(i + 1, ecp ? tr("ECPの数値の行は3個の数値（rの次数・指数・係数）です。")
-                                   : tr("基底の数値の行は指数と係数の2個以上の数値です。"));
-            else {
-                result.lines[current] << "    " + words.join(' ');
-                numbers = true;
-            }
-            continue;
-        }
-        // "<element> <shell>": the element as its symbol (NWChem takes either case).
-        const auto symbol = words[0].left(1).toUpper() + words[0].mid(1).toLower();
-        bool known = true;
-        try {
-            element(symbol);
-        } catch (const std::exception &) {
-            known = false;
-        }
-        if (!known || words[0].size() > 2) {
-            problem(i + 1, tr("「%1」は元素記号ではありません。").arg(words[0]));
-            break;
-        }
-        if (!numbers)
-            problem(headerLine, tr("殻の後に数値の行がありません。"));
-        const auto kind = words.value(1).toLower();
-        if (!ecp) {
-            if (words.size() != 2 || !shells.contains(kind)) {
-                problem(i + 1, tr("「元素 殻」（例: C S）の行が必要です。"));
+            const auto kind = words.value(1).toLower();
+            if (!ecp) {
+                if (words.size() != 2 || !shells.contains(kind)) {
+                    problem(lineNo, tr("「元素 殻」（例: C S）の行が必要です。"));
+                    break;
+                }
+                result.lines[symbol] << QString("  %1 %2").arg(symbol, kind.toUpper());
+                numbers = false;
+            } else if (words.size() == 3 && kind == "nelec") {
+                bool ok;
+                const int core = words[2].toInt(&ok);
+                if (!ok || core < 0 || core >= element(symbol).number) {
+                    problem(lineNo, tr("nelecは0以上で原子番号より小さい整数にしてください。"));
+                    break;
+                }
+                result.cores[symbol] = core;
+                result.lines[symbol] << QString("  %1 nelec %2").arg(symbol).arg(core);
+            } else if (words.size() == 2 && ecpShells.contains(kind)) {
+                result.lines[symbol] << QString("  %1 %2").arg(symbol, kind == "ul" ? kind : kind.toUpper());
+                numbers = false;
+            } else {
+                problem(lineNo, tr("「元素 nelec 数」「元素 ul」「元素 殻」のいずれかの行が必要です。"));
                 break;
             }
-            result.lines[symbol] << QString("  %1 %2").arg(symbol, kind.toUpper());
-            numbers = false;
-        } else if (words.size() == 3 && kind == "nelec") {
-            bool ok;
-            const int core = words[2].toInt(&ok);
-            if (!ok || core < 0 || core >= element(symbol).number) {
-                problem(i + 1, tr("nelecは0以上で原子番号より小さい整数にしてください。"));
-                break;
-            }
-            result.cores[symbol] = core;
-            result.lines[symbol] << QString("  %1 nelec %2").arg(symbol).arg(core);
-        } else if (words.size() == 2 && ecpShells.contains(kind)) {
-            result.lines[symbol] << QString("  %1 %2").arg(symbol, kind == "ul" ? kind : kind.toUpper());
-            numbers = false;
-        } else {
-            problem(i + 1, tr("「元素 nelec 数」「元素 ul」「元素 殻」のいずれかの行が必要です。"));
-            break;
+            headerLine = lineNo;
+            current = symbol;
+            if (!result.elements.contains(symbol))
+                result.elements << symbol;
         }
-        headerLine = i + 1;
-        current = symbol;
-        if (!result.elements.contains(symbol))
-            result.elements << symbol;
     }
     if (!numbers)
         problem(headerLine, tr("殻の後に数値の行がありません。"));

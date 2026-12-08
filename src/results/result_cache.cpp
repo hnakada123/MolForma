@@ -22,7 +22,7 @@ std::optional<T> ResultCache::read(const QString &what, Read &&entry) const {
         s.setVersion(QDataStream::Qt_6_4);
         QString magic;
         s >> magic;
-        if (magic != "MolFormaResultCache1")
+        if (magic != "MolFormaResultCache2")
             return std::nullopt;
         auto value = entry(s);
         if (s.status() != QDataStream::Ok || !s.atEnd())
@@ -39,7 +39,7 @@ template <typename Write> void ResultCache::write(const QString &what, Write &&e
         QByteArray bytes;
         QDataStream s(&bytes, QIODevice::WriteOnly);
         s.setVersion(QDataStream::Qt_6_4);
-        s << QString("MolFormaResultCache1");
+        s << QString("MolFormaResultCache2");
         entry(s);
         if (s.status() != QDataStream::Ok)
             return;

@@ -92,45 +92,47 @@ double eyringRate(double barrier, double temperature) {
     return BoltzmannConstant * temperature / PlanckConstant * boltzmannFactor(barrier, temperature);
 }
 QJsonObject energyRecord(const ResultData &r, const Document &original, const QJsonObject &settings) {
-    const auto final = resultFinalEnergy(r).value_or(ResultFinalEnergy());
-    const double energy = number(final.stored, "hartree");
+    if (!r.finalEnergy || !std::isfinite(r.finalEnergy->hartree))
+        fail(tr("エネルギー比較の %1 が不足または不正です。").arg("hartree"));
+    const auto &final = *r.finalEnergy;
+    const double energy = final.hartree;
     QJsonObject composition;
     for (const auto &a : original.atoms()) {
         if (a.ghost)
             fail(tr("ゴースト中心を含む計算は反応エネルギー比較に登録できません。"));
         composition[a.element] = composition[a.element].toInt() + 1;
     }
-    const auto geometry =
-        (final.source == ResultEnergySource::FrequencyReference || r.properties.contains("raman")) &&
-                !r.vibrationGeometry.isEmpty()
-            ? r.vibrationGeometry
-        : r.frames.isEmpty() ? original
-                             : r.frames.last().molecule;
+    const auto geometry = (final.source == ResultEnergySource::FrequencyReference || !r.raman.isEmpty()) &&
+                                  !r.vibrationGeometry.isEmpty()
+                              ? r.vibrationGeometry
+                          : r.frames.isEmpty() ? original
+                                               : r.frames.last().molecule;
     // What NWChem's thermochemistry sums over (vib_wrtfreq.F): its scale factor (vib:scalefreq) times
     // every projected frequency, if above 0.1 cm⁻¹. That leaves out imaginary modes and the
     // translations and rotations, which are left out here by their kind too.
-    const auto thermochemistry = r.properties["thermochemistry"].toArray();
-    const double scale = thermochemistry.at(0).toObject()["nwchem_frequency_scale"].toDouble(1);
+    const double scale =
+        !r.thermochemistry.isEmpty() ? r.thermochemistry.first().frequencyScale.value_or(1.) : 1.;
     const auto kinds = resultModeKinds(r);
     QJsonArray vibrations;
     for (int i = 0; i < r.modes.size(); ++i)
         if (kinds[i] == ResultModeKind::Vibration && scale * r.modes[i].frequency > .1)
             vibrations.append(scale * r.modes[i].frequency);
+    const auto thermoJson = resultThermochemistryJson(r.thermochemistry);
     QJsonObject record{
         {"id", QUuid::createUuid().toString(QUuid::WithoutBraces)},
         {"name", settings["start"]},
         {"source", r.source},
         {"energy_hartree", energy},
-        {"energy_source", final.stored},
+        {"energy_source", resultFinalEnergyJson(final)},
         {"settings", settings},
         {"composition", composition},
         {"charge", original.charge()},
         {"multiplicity", original.multiplicity()},
         {"geometry", geometry.xyz()},
         {"normal", r.outcome == ResultOutcome::Normal},
-        {"thermochemistry", r.properties["thermochemistry"]},
+        {"thermochemistry", r.thermochemistry.isEmpty() ? QJsonValue() : QJsonValue(thermoJson)},
         {"imaginary", r.modes.isEmpty() ? QJsonValue() : QJsonValue(resultModeCounts(kinds).significant)}};
-    if (!r.modes.isEmpty() && !thermochemistry.isEmpty())
+    if (!r.modes.isEmpty() && !r.thermochemistry.isEmpty())
         record["vibrations"] = vibrations;
     return record;
 }

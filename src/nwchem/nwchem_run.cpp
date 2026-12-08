@@ -21,45 +21,44 @@ namespace mf {
 using namespace execution_detail;
 NwchemRun::NwchemRun(QObject *parent) : QObject(parent) {
 #ifdef Q_OS_UNIX
-    process.setChildProcessModifier([] {
+    direct.process.setChildProcessModifier([] {
         if (::setsid() == -1)
             ::_exit(126);
     });
 #endif
-    timer.setInterval(250);
-    killTimer.setSingleShot(true);
-    killTimer.setInterval(2000);
-    connect(&killTimer, &QTimer::timeout, this, [this] { signalProcess(true); });
-    connect(&timer, &QTimer::timeout, this, [this] {
-        if (watching) {
-            poll();
-            return;
-        }
+    direct.tickTimer.setInterval(250);
+    direct.killTimer.setSingleShot(true);
+    direct.killTimer.setInterval(2000);
+    watched.pollTimer.setInterval(250);
+
+    connect(&direct.killTimer, &QTimer::timeout, this, [this] { signalDirect(true); });
+    connect(&direct.tickTimer, &QTimer::timeout, this, [this] {
         if (status != RunState::Stopping && current.timeoutSeconds &&
             elapsedSeconds() >= current.timeoutSeconds) {
-            timedOut = true;
+            direct.timedOut = true;
             stop();
         }
         emit changed();
     });
-    connect(&process, &QProcess::started, this, [this] {
-        groupId = process.processId();
-        const auto identity = executionProcessIdentity(groupId);
+    connect(&watched.pollTimer, &QTimer::timeout, this, [this] { pollSupervised(); });
+    connect(&direct.process, &QProcess::started, this, [this] {
+        direct.groupId = direct.process.processId();
+        const auto identity = executionProcessIdentity(direct.groupId);
         for (auto it = identity.begin(); it != identity.end(); ++it)
             current.manifest[it.key()] = it.value();
         if (status == RunState::Stopping) {
-            signalProcess(false);
-            killTimer.start();
+            signalDirect(false);
+            direct.killTimer.start();
         } else
             status = RunState::Running;
         record();
         emit changed();
     });
-    connect(&process, &QProcess::finished, this,
-            [this](int code, QProcess::ExitStatus state) { finish(code, state); });
-    connect(&process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+    connect(&direct.process, &QProcess::finished, this,
+            [this](int code, QProcess::ExitStatus state) { finishDirect(code, state); });
+    connect(&direct.process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         if (error == QProcess::FailedToStart)
-            finish(-1, QProcess::CrashExit, process.errorString());
+            finishDirect(-1, QProcess::CrashExit, direct.process.errorString());
     });
 }
 NwchemRun::~NwchemRun() {
@@ -68,10 +67,10 @@ NwchemRun::~NwchemRun() {
 qint64 NwchemRun::elapsedSeconds() const {
     if (!active())
         return duration;
-    // A run that another session started has only its record to tell the time by.
-    if (const auto started = RunRecord(current.manifest).started(); watching && started.isValid())
+    // A run that another session or supervisor started has its started_at in the record.
+    if (const auto started = RunRecord(current.manifest).started(); started.isValid())
         return std::max<qint64>(0, started.secsTo(QDateTime::currentDateTimeUtc()));
-    return elapsed.elapsed() / 1000;
+    return direct.elapsed.isValid() ? direct.elapsed.elapsed() / 1000 : 0;
 }
 void NwchemRun::start(const Document &d, const QString &base) {
     if (active())
@@ -85,53 +84,60 @@ void NwchemRun::startPrepared(const ExecutionPlan &plan) {
     current = plan;
     status = RunState::Starting;
     detail.clear();
-    timedOut = false;
-    watching = false;
-    groupId = 0;
+    direct.timedOut = false;
+    direct.groupId = 0;
+    watched.active = false;
+    watched.supervisorPid = 0;
+    watched.unreadable = 0;
+    watched.resumed = 0;
     duration = 0;
-    resumed = 0;
-    elapsed.start();
+    direct.elapsed.start();
     if (!supervisor.isEmpty()) {
-        launch();
+        startSupervised();
         return;
     }
+    startDirect();
+}
+void NwchemRun::startDirect() {
     // Only a supervisor copies a job to its destination and follows it there.
     if (remoteRun(current.manifest)) {
         record();
-        finish(-1, QProcess::CrashExit,
-               tr("リモート実行には、計算を見張るプロセスが必要です（MCPでは --mcp-keep-runs "
-                  "で起動してください）。"));
+        finishDirect(-1, QProcess::CrashExit,
+                     tr("リモート実行には、計算を見張るプロセスが必要です（MCPでは --mcp-keep-runs "
+                        "で起動してください）。"));
         return;
     }
     auto environment = QProcessEnvironment::systemEnvironment();
     for (auto it = current.environment.begin(); it != current.environment.end(); ++it)
         environment.insert(it.key(), it.value());
-    process.setProgram(current.program);
-    process.setArguments(current.arguments);
-    process.setWorkingDirectory(current.directory);
-    process.setProcessEnvironment(environment);
-    process.setStandardInputFile(QProcess::nullDevice());
-    process.setStandardOutputFile(jobFile(current.directory, JobFile::output));
-    process.setStandardErrorFile(jobFile(current.directory, JobFile::errors));
-    current.manifest["started_at"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+    direct.process.setProgram(current.program);
+    direct.process.setArguments(current.arguments);
+    direct.process.setWorkingDirectory(current.directory);
+    direct.process.setProcessEnvironment(environment);
+    direct.process.setStandardInputFile(QProcess::nullDevice());
+    direct.process.setStandardOutputFile(jobFile(current.directory, JobFile::output));
+    direct.process.setStandardErrorFile(jobFile(current.directory, JobFile::errors));
+    // Preserve started_at when launched by a supervisor that already stamped it.
+    if (!RunRecord(current.manifest).started().isValid())
+        current.manifest["started_at"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
     record();
-    process.start();
+    direct.process.start();
     if (active())
-        timer.start();
+        direct.tickTimer.start();
     emit changed();
 }
-void NwchemRun::signalProcess(bool force) {
+void NwchemRun::signalDirect(bool force) {
     // A forked child still inherits the application's signal handlers until exec.
     // Defer graceful cancellation to started(); a hung startup can still be killed.
-    if (!active() || (!force && process.state() != QProcess::Running))
+    if (!active() || (!force && direct.process.state() != QProcess::Running))
         return;
-    signalGroup(groupId, force);
+    signalGroup(direct.groupId, force);
     if (force)
-        process.kill();
+        direct.process.kill();
     else
-        process.terminate();
+        direct.process.terminate();
 }
-void NwchemRun::launch() {
+void NwchemRun::startSupervised() {
     current.manifest["started_at"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
     QFile::remove(stopRequest(current.directory));
     record();
@@ -143,14 +149,15 @@ void NwchemRun::launch() {
     starter.setStandardInputFile(QProcess::nullDevice());
     starter.setStandardOutputFile(QProcess::nullDevice());
     starter.setStandardErrorFile(QProcess::nullDevice());
-    supervisorPid = 0;
-    if (!starter.startDetached(&supervisorPid)) {
-        finish(-1, QProcess::CrashExit, tr("計算を実行するプロセスを起動できません: %1").arg(supervisor));
+    watched.supervisorPid = 0;
+    if (!starter.startDetached(&watched.supervisorPid)) {
+        finishDirect(-1, QProcess::CrashExit,
+                     tr("計算を実行するプロセスを起動できません: %1").arg(supervisor));
         return;
     }
-    watching = true;
-    unreadable = 0;
-    timer.start();
+    watched.active = true;
+    watched.unreadable = 0;
+    watched.pollTimer.start();
     emit changed();
 }
 bool NwchemRun::attach(const QString &directory) {
@@ -177,16 +184,18 @@ bool NwchemRun::attach(const QString &directory) {
     current = runRecordPlan(job, manifest);
     status = state;
     detail = RunRecord(manifest).error();
-    timedOut = false;
-    watching = true;
-    supervisorPid = restarted;
-    unreadable = resumed = 0;
-    groupId = duration = 0;
-    timer.start();
+    direct.timedOut = false;
+    direct.groupId = 0;
+    watched.active = true;
+    watched.supervisorPid = restarted;
+    watched.unreadable = 0;
+    watched.resumed = 0;
+    duration = 0;
+    watched.pollTimer.start();
     emit changed();
     return true;
 }
-void NwchemRun::poll() {
+void NwchemRun::pollSupervised() {
     QJsonObject manifest;
     try {
         manifest = readRunRecord(current.directory, RecordCheck::Json);
@@ -196,52 +205,56 @@ void NwchemRun::poll() {
     auto state = RunRecord(manifest).state();
     if (manifest.isEmpty() || state == RunState::Invalid) {
         // The record is replaced in one step, so this is no half-written file: the folder is gone.
-        if (++unreadable < 20)
+        if (++watched.unreadable < 20)
             return;
         manifest = current.manifest;
         state = RunState::Interrupted;
         manifest["error"] = tr("実行記録を読めなくなりました。");
     }
-    unreadable = 0;
+    watched.unreadable = 0;
     // Before the supervisor has written its own identity, the process this object started stands
     // for it: a supervisor that ended at once left a record without any process.
-    if (runStateActive(state) && !manifest.contains("supervisor") && supervisorPid > 0 &&
-        executionProcessGone(executionProcessIdentity(supervisorPid))) {
+    if (runStateActive(state) && !manifest.contains("supervisor") && watched.supervisorPid > 0 &&
+        executionProcessGone(executionProcessIdentity(watched.supervisorPid)) &&
+        !supervisorLockActive(current.directory)) {
         try {
             manifest = readRunRecord(current.directory, RecordCheck::Json);
             if (runStateActive(RunRecord(manifest).state()) && !manifest.contains("supervisor")) {
-                manifest["supervisor"] = executionProcessIdentity(supervisorPid);
+                manifest["supervisor"] = executionProcessIdentity(watched.supervisorPid);
                 writeRunRecord(current.directory, manifest);
             }
         } catch (const std::exception &) {
         }
         state = RunRecord(manifest).state();
     }
-    if (runStateActive(state) && remoteRun(manifest) && executionRunGone(manifest)) {
+    if (runStateActive(state) && remoteRun(manifest) && executionRunGone(manifest) &&
+        !supervisorLockActive(current.directory)) {
         // The supervisor of a remote run ended (it was killed, the computer restarted) while the job may
         // go on there: another supervisor takes it up. After a few in a row, the history offers it.
         qint64 restarted = 0;
-        if (!supervisor.isEmpty() && resumed < 3 &&
+        if (!supervisor.isEmpty() && watched.resumed < 3 &&
             resumeRemoteRun(current.directory, supervisor, &restarted)) {
-            ++resumed;
-            supervisorPid = restarted;
+            ++watched.resumed;
+            watched.supervisorPid = restarted;
             manifest.remove("supervisor");
             current.manifest = manifest;
             emit changed();
             return;
         }
         duration = elapsedSeconds();
-        timer.stop();
-        watching = false;
+        watched.pollTimer.stop();
+        watched.active = false;
         current.manifest = manifest;
         status = RunState::Interrupted;
         detail = QT_TR_NOOP("リモートの計算を見張るプロセスが終了しました。「履歴」で再接続できます。");
         emit changed();
         return;
     }
-    if (runStateActive(state) && executionRunGone(manifest)) {
-        // The supervisor ended without recording the end, and NWChem is not running either. Its last
-        // word may have come between the reading and the look at the processes: the repair reads again.
+    if (runStateActive(state) && !remoteRun(manifest) && executionRunGone(manifest) &&
+        !supervisorLockActive(current.directory)) {
+        // The supervisor ended without recording the end, and NWChem is not running either.
+        // supervisor.lock is verified free (and acquired inside repairHistoryEntry) so we never race
+        // with a supervisor writing its final run.json.
         try {
             repairHistoryEntry(current.directory);
         } catch (const std::exception &) {
@@ -260,53 +273,61 @@ void NwchemRun::poll() {
     status = shown;
     detail = RunRecord(manifest).error();
     if (!runStateActive(state)) {
-        timer.stop();
-        watching = false;
+        watched.pollTimer.stop();
+        watched.active = false;
         duration = qint64(manifest["elapsed_seconds"].toDouble());
         QFile::remove(stopRequest(current.directory));
     }
     emit changed(); // Also for the time that passed.
 }
+void NwchemRun::stopSupervised() {
+    // The supervisor finds the request when it next looks, even one that has only just been started.
+    const auto reqPath = stopRequest(current.directory);
+    bool asked = false;
+    if (!QFileInfo(reqPath).isSymLink()) {
+        QFile request(reqPath);
+        asked = request.open(QIODevice::WriteOnly);
+    }
+    const auto keeper = current.manifest["supervisor"].toObject();
+    const bool gone = keeper.isEmpty()
+                          ? watched.supervisorPid > 0 &&
+                                executionProcessGone(executionProcessIdentity(watched.supervisorPid))
+                          : executionProcessGone(keeper);
+    // No supervisor to ask: the processes it left are ended here.
+    if (!asked || gone)
+        signalGroup(current.manifest["pid"].toInteger(), true);
+    emit changed();
+}
 void NwchemRun::stop() {
     if (status != RunState::Starting && status != RunState::Running)
         return;
     status = RunState::Stopping;
-    if (watching) {
-        // The supervisor finds the request when it next looks, even one that has only just been started.
-        QFile request(stopRequest(current.directory));
-        const bool asked = request.open(QIODevice::WriteOnly);
-        const auto keeper = current.manifest["supervisor"].toObject();
-        const bool gone = keeper.isEmpty() ? supervisorPid > 0 &&
-                                                 executionProcessGone(executionProcessIdentity(supervisorPid))
-                                           : executionProcessGone(keeper);
-        // No supervisor to ask: the processes it left are ended here.
-        if (!asked || gone)
-            signalGroup(current.manifest["pid"].toInteger(), true);
-        emit changed();
+    if (watched.active) {
+        stopSupervised();
         return;
     }
-    signalProcess(false);
-    killTimer.start();
+    signalDirect(false);
+    direct.killTimer.start();
     record();
     emit changed();
 }
 void NwchemRun::release() {
-    if (!watching)
+    if (!watched.active)
         return;
-    timer.stop();
-    watching = false;
+    watched.pollTimer.stop();
+    watched.active = false;
     status = RunState::Idle;
 }
-void NwchemRun::finish(int code, QProcess::ExitStatus exitStatus, const QString &error) {
+void NwchemRun::finishDirect(int code, QProcess::ExitStatus exitStatus, const QString &error) {
     if (!active())
         return;
     // Clean up surviving children in our private process group before allowing a new run.
-    signalProcess(true);
-    duration = elapsed.elapsed() / 1000;
-    groupId = 0;
-    timer.stop();
-    killTimer.stop();
-    status = timedOut                                                              ? RunState::TimedOut
+    signalDirect(true);
+    duration = elapsedSeconds();
+    direct.groupId = 0;
+    direct.tickTimer.stop();
+    direct.killTimer.stop();
+    status = direct.timedOut                                                       ? RunState::TimedOut
              : status == RunState::Stopping                                        ? RunState::Cancelled
              : !error.isEmpty() || exitStatus != QProcess::NormalExit || code != 0 ? RunState::Failed
                                                                                    : RunState::Finished;
@@ -336,19 +357,19 @@ void NwchemRun::shutdown() {
     if (!active())
         return;
     stop();
-    if (watching) {
+    if (watched.active) {
         // The supervisor asks NWChem to end, then ends it after two seconds.
         QElapsedTimer waited;
         waited.start();
-        while (watching && waited.elapsed() < 8000) {
+        while (watched.active && waited.elapsed() < 8000) {
             QThread::msleep(100);
-            poll();
+            pollSupervised();
         }
         return;
     }
-    if (!process.waitForFinished(2000)) {
-        signalProcess(true);
-        process.waitForFinished(2000);
+    if (!direct.process.waitForFinished(2000)) {
+        signalDirect(true);
+        direct.process.waitForFinished(2000);
     }
 }
 } // namespace mf

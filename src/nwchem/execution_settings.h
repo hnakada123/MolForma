@@ -21,6 +21,15 @@ bool networkPath(const QString &path);
 // it.
 QString untrustedNetworkPath(const Document &document,
                              const ExecutionEnvironment &environment = executionEnvironment());
+ExecutionMode executionModeFromKey(QStringView key);
+QString executionModeKey(ExecutionMode mode);
+JobScriptKind jobScriptKindFromKey(QStringView key);
+QString jobScriptKindKey(JobScriptKind kind);
+ExecutionConfig executionConfigDefaults();
+ExecutionConfig executionConfigFromJson(const QJsonObject &stored);
+QJsonObject executionConfigToJson(const ExecutionConfig &config);
+ExecutionConfig executionConfig(const Document &document);
+void setExecutionConfig(Document &document, const ExecutionConfig &config);
 QJsonObject executionDefaults();
 // The whole-number settings and their ranges, for the checks and the controls of "3 実行設定" and
 // Preferences.

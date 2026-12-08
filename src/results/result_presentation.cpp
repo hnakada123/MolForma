@@ -67,8 +67,10 @@ const Document &ResultPresentation::referenceGeometry(const ResultData &data) co
 Document ResultPresentation::visibleGeometry(const ResultData &data) const {
     if (displaced())
         return resultModeGeometry(data, selectedMode, phase, displacement);
-    if (!showingMode() && (selectedFrame < 0 || selectedFrame >= data.frames.size()))
+    if (showingMode())
+        return data.vibrationGeometry;
+    if (selectedFrame < 0 || selectedFrame >= data.frames.size())
         return {};
-    return referenceGeometry(data);
+    return frameWithBonds(data.frames[selectedFrame]);
 }
 } // namespace mf

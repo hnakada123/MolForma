@@ -479,9 +479,11 @@ void ExecutionPanel::buildRunPanel() {
         actions->addWidget(b);
     runCard->body()->addLayout(actions);
     connect(openFolder, &QPushButton::clicked, this,
-            [this] { QDesktopServices::openUrl(QUrl::fromLocalFile(saved.directory)); });
-    connect(history, &QPushButton::clicked, this, [this] { emit historyRequested(saved.directory); });
-    connect(viewResults, &QPushButton::clicked, this, [this] { emit resultsRequested(saved.directory); });
+            [this] { QDesktopServices::openUrl(QUrl::fromLocalFile(session.currentBundle().directory)); });
+    connect(history, &QPushButton::clicked, this,
+            [this] { emit historyRequested(session.currentBundle().directory); });
+    connect(viewResults, &QPushButton::clicked, this,
+            [this] { emit resultsRequested(session.currentBundle().directory); });
     columns->addWidget(runCard);
 
     auto *logCard = new SettingsCard({});
@@ -617,7 +619,7 @@ void ExecutionPanel::saveBundle() {
     commitPendingEdits();
     if (const auto check = executionAccess.runCheck())
         check(editorContext.document(), baseDirectory());
-    saved = session.saveBundle(editorContext.document(), baseDirectory());
+    session.saveBundle(editorContext.document(), baseDirectory());
     updateRun();
 }
 void ExecutionPanel::startCalculation() {
@@ -628,7 +630,7 @@ void ExecutionPanel::startCalculation() {
         return;
     closeOnResults = false;
     logChannel->setCurrentIndex(0);
-    run.start(editorContext.document(), baseDirectory());
+    session.startRun(editorContext.document(), baseDirectory());
     showRunPanel();
 }
 bool ExecutionPanel::authorizeCalculation() {
@@ -966,7 +968,9 @@ void ExecutionPanel::refresh() {
     QScopedValueRollback guard(busy, true);
     const auto &d = editorContext.displayDocument();
     const auto s = executionSettings(d);
-    settingsForm->setSettings(s);
+    // One state of the Preferences for the form, the checks, the command and the preview of this refresh.
+    const auto environment = executionEnvironment();
+    settingsForm->setSettings(s, environment);
     for (auto *group : std::as_const(choices))
         group->sync();
     {
@@ -1001,8 +1005,6 @@ void ExecutionPanel::refresh() {
                              .arg(qint64(ranks) * memory->value())
                              .arg(ranks)
                              .arg(memory->value()));
-    // One state of the Preferences for the checks, the command and the preview of this refresh.
-    const auto environment = executionEnvironment();
     const auto report = validateExecution(d, baseDirectory(), true, environment);
     // The checks one per row, then the messages they do not cover.
     while (auto *item = checkList->takeAt(0)) {
@@ -1102,10 +1104,7 @@ void ExecutionPanel::refresh() {
     updateRun();
 }
 void ExecutionPanel::updateRun() {
-    if (run.active() || (!run.plan().directory.isEmpty() && saved.directory == run.plan().directory))
-        saved = run.plan();
-    else if (!run.plan().directory.isEmpty() && saved.directory.isEmpty())
-        saved = run.plan();
+    const auto &saved = session.currentBundle();
     const bool showingRun = saved.directory == run.plan().directory && !saved.directory.isEmpty();
     // The pill names the state: the text adds what it does not say.
     QStringList lines;
@@ -1207,6 +1206,7 @@ void ExecutionPanel::updateRun() {
 }
 void ExecutionPanel::appendLog() {
     constexpr qint64 tail = 128 * 1024;
+    const auto &saved = session.currentBundle();
     const QString path = saved.directory.isEmpty()
                              ? QString()
                              : QDir(saved.directory).filePath(logChannel->currentData().toString());

@@ -75,7 +75,7 @@ class ExecutionPanel : public QWidget {
     void applyChromeStyle();
     QString baseDirectory() const;
     QString savedDirectory() const {
-        return saved.directory;
+        return session.currentBundle().directory;
     }
     void setResultSummary(const QString &directory, const QString &summary);
   signals:
@@ -137,7 +137,6 @@ class ExecutionPanel : public QWidget {
     StatusCard *checkCard;
     QLabel *runningNote;
     QSystemTrayIcon *tray = nullptr;
-    ExecutionPlan saved;
     RunState previousRunState = RunState::Idle;
     // The log view appends what the file gained since the last look, so a selection stays.
     QString logPath;

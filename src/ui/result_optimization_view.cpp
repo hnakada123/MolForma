@@ -43,7 +43,7 @@ ResultOptimizationView::ResultOptimizationView(UiServices &uiContext, QWidget *p
 }
 void ResultOptimizationView::setResult(const ResultData &data, const QPalette &chrome) {
     const ChromeColors c(chrome);
-    const auto thresholds = data.properties.value("thresholds").toObject();
+    const auto &thresholds = data.optimization.thresholds;
     // The four criteria of the last step against their thresholds.
     auto *box = static_cast<QVBoxLayout *>(criteria->layout());
     while (auto *item = box->takeAt(0)) {
@@ -106,10 +106,10 @@ void ResultOptimizationView::setResult(const ResultData &data, const QPalette &c
     energyChart->setChart(tr("エネルギー（最終ステップ基準）"), tr("ステップ"), "ΔE / kcal mol⁻¹",
                           {{tr("エネルギー"), relative, ChartTone::Accent}});
     QVector<QPair<QString, double>> levels;
-    if (thresholds.contains("gmax"))
-        levels.append({tr("Gmax閾値"), thresholds["gmax"].toDouble()});
-    if (thresholds.contains("grms"))
-        levels.append({tr("Grms閾値"), thresholds["grms"].toDouble()});
+    if (thresholds.gmax)
+        levels.append({tr("Gmax閾値"), *thresholds.gmax});
+    if (thresholds.grms)
+        levels.append({tr("Grms閾値"), *thresholds.grms});
     gradientChart->setChart(tr("勾配"), tr("ステップ"), "Hartree / Bohr",
                             {{"Gmax", gmax, ChartTone::Accent}, {"Grms", grms, ChartTone::Second}}, true,
                             levels);

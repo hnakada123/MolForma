@@ -70,6 +70,7 @@ class ConformerSetDialog : public QDialog {
     QPushButton *spectrumButton;
     QLabel *message;
     QPointer<ConformerSpectrumDialog> spectrumDialog;
+    void syncOptionControls();
     void refresh();
     void checkMolecule() const;
 };

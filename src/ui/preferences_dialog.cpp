@@ -49,19 +49,21 @@ void preferencesDialog(QWidget *parent, UiServices &services,
     intro->setProperty("muted", true);
     layout->addWidget(intro);
     // The cards of "3 実行設定" for the machine-wide settings; the dialog keeps what they show.
-    auto chosen = executionPreferences();
+    auto environment = executionEnvironment();
+    auto chosen = environment.preferences;
     auto *form = new ExecutionForm(ExecutionForm::Scope::Preferences, "preferences");
-    form->setSettings(chosen);
+    form->setSettings(chosen, environment);
     QObject::connect(form, &ExecutionForm::changed, &dialog,
-                     [&chosen, form](const QString &key, const QJsonValue &value) {
+                     [&chosen, &environment, form](const QString &key, const QJsonValue &value) {
                          chosen[key] = value;
-                         form->setSettings(chosen);
+                         form->setSettings(chosen, environment);
                      });
     QObject::connect(form, &ExecutionForm::remoteHostsRequested, &dialog, [&] {
         RemoteHostsDialog hosts(chosen["executable"].toString(), chosen["launcher"].toString(), &dialog);
         hosts.select(chosen["remote"].toString());
         hosts.exec();
-        form->setSettings(chosen);
+        environment = executionEnvironment();
+        form->setSettings(chosen, environment);
     });
     layout->addWidget(form);
     const auto card = [&](const QString &title) {

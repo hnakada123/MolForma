@@ -1455,8 +1455,9 @@ void ResultsPanel::display(bool orbitalOnly) {
         modes->clearSelection();
         modes->setCurrentCell(-1, -1);
         QStringList parts{tr("振動 %n", nullptr, counts.vibrations), resultImaginaryText(counts)};
-        if (const auto thermo = data.properties.value("thermochemistry").toArray(); !thermo.isEmpty())
-            parts << tr("ゼロ点補正 %1 kcal/mol").arg(fixed(thermo[0].toObject()["zpe_kcal"].toDouble(), 3));
+        if (!data.thermochemistry.isEmpty())
+            parts << tr("ゼロ点補正 %1 kcal/mol")
+                         .arg(fixed(data.thermochemistry.first().zpeKcal.value_or(0), 3));
         if (counts.rigid)
             parts << tr("並進・回転 %1").arg(counts.rigid);
         modeSummary->setText(parts.join(" · "));
@@ -1473,15 +1474,17 @@ void ResultsPanel::display(bool orbitalOnly) {
             if (index >= 0 && index < frameEnergies.size() && std::isfinite(hartree))
                 frameEnergies[index] = hartree;
         };
-        for (const auto &value : data.properties.value("scan").toArray())
-            setEnergy(value.toObject()["frame"].toInt(-1), value.toObject()["energy"].toDouble(NAN));
-        const auto irc = data.properties.value("irc").toObject();
-        for (const auto &value : irc["points"].toArray())
-            setEnergy(value.toObject()["frame"].toInt(-1), value.toObject()["energy"].toDouble(NAN));
-        for (const auto &value : data.properties.value("neb").toObject()["points"].toArray())
-            setEnergy(value.toObject()["frame"].toInt(-1), value.toObject()["energy"].toDouble(NAN));
-        if (irc.contains("ts_energy"))
-            setEnergy(irc["ts_frame"].toInt(-1), irc["ts_energy"].toDouble(NAN));
+        for (const auto &pt : data.scan)
+            setEnergy(pt.frame.value_or(-1), pt.energy);
+        if (data.irc) {
+            for (const auto &pt : data.irc->points)
+                setEnergy(pt.frame, pt.energy);
+            if (data.irc->tsEnergy)
+                setEnergy(data.irc->tsFrame, *data.irc->tsEnergy);
+        }
+        if (data.neb)
+            for (const auto &pt : data.neb->points)
+                setEnergy(pt.frame.value_or(-1), pt.energy);
         double lowest = INFINITY;
         for (double e : std::as_const(frameEnergies))
             if (std::isfinite(e))
@@ -1508,28 +1511,30 @@ void ResultsPanel::display(bool orbitalOnly) {
     showPresentation();
 }
 void ResultsPanel::updateTabs() {
-    const auto p = data.properties;
     const bool loaded = !data.source.isEmpty();
-    const bool properties = p.contains("mulliken") || p.contains("esp") || p.contains("resp") ||
-                            p.contains("shielding") || p.contains("polarizability") || p.contains("bsse") ||
-                            p.contains("solvation") || p.contains("bond_indices") || p.contains("valency") ||
-                            p.contains("spinspin");
+    const bool properties = !data.population.mulliken.isEmpty() || !data.population.esp.isEmpty() ||
+                            !data.population.resp.isEmpty() || !data.shielding.isEmpty() ||
+                            data.polarizability.has_value() || data.bsse.has_value() ||
+                            (data.solvation && !data.solvation->isEmpty()) ||
+                            data.population.hasBondIndices || !data.population.bondIndices.isEmpty() ||
+                            !data.population.valency.isEmpty() || !data.spinspin.isEmpty();
     const bool visible[]{true,
                          loaded && !data.energies.isEmpty(),
                          loaded && (!data.orbitals.isEmpty() || data.format == "MOLDEN"),
                          loaded && !data.modes.isEmpty(),
                          loaded && !data.steps.isEmpty(),
                          loaded && !data.excitations.isEmpty(),
-                         loaded && (p.contains("scan") || p.contains("irc") || p.contains("neb")),
+                         loaded && (!data.scan.isEmpty() || data.irc.has_value() || data.neb.has_value()),
                          loaded && properties,
                          loaded && (data.format == "CUBE" || data.format == "MOLDEN"),
                          loaded && !data.log.isEmpty()};
     details->setTabVisible(details->indexOf(spectroscopy),
-                           loaded && (p.contains("shielding") || p.contains("raman") || p.contains("ecd") ||
-                                      p.contains("ord") || p.contains("epr_gshift_ppt")));
+                           loaded &&
+                               (!data.shielding.isEmpty() || !data.raman.isEmpty() || !data.ecd.isEmpty() ||
+                                !data.ord.isEmpty() || data.epr.gshiftPpt.has_value()));
     details->setTabVisible(
         details->indexOf(propertyGeometry),
-        loaded && (data.format == "CUBE" || p.contains("dipole") || p.contains("polarizability")));
+        loaded && (data.format == "CUBE" || data.dipole.has_value() || data.polarizability.has_value()));
     // Counts after the names: what each tab lists.
     const int vibrations =
         resultModeCounts(modeKinds).vibrations + std::max(0, int(data.modes.size() - modeKinds.size()));
@@ -1653,8 +1658,7 @@ void ResultsPanel::showOverview() {
         if (!data.steps.isEmpty()) {
             caption = tr("%nステップ", nullptr, data.steps.last().step);
             int met = 0, judged = 0;
-            for (const auto &criterion :
-                 resultCriteria(data.steps.last(), data.properties.value("thresholds").toObject())) {
+            for (const auto &criterion : resultCriteria(data.steps.last(), data.optimization.thresholds)) {
                 judged += criterion.judged();
                 met += criterion.met();
             }
@@ -1717,9 +1721,9 @@ void ResultsPanel::showOverview() {
     }
     if (const auto &points = pathView->shown().points; !points.isEmpty())
         tile("resultsTilePath",
-             data.properties.contains("scan")  ? tr("座標スキャン")
-             : data.properties.contains("neb") ? QString("NEB")
-                                               : QString("IRC"),
+             !data.scan.isEmpty() ? tr("座標スキャン")
+             : data.neb           ? QString("NEB")
+                                  : QString("IRC"),
              tr("%n点", nullptr, int(points.size())), tr("行を選ぶとその点の構造を表示します。"), "neutral",
              6);
     if (data.format == "CUBE" || data.selectedOrbital >= 0)
@@ -1739,19 +1743,18 @@ void ResultsPanel::showOverview() {
     else
         delete grid;
     // Thermochemistry of each temperature.
-    for (const auto &value : data.properties.value("thermochemistry").toArray()) {
-        const auto t = value.toObject();
-        const double temperature = t["temperature"].toDouble(), h = t["enthalpy_kcal"].toDouble(),
-                     g = h - temperature * t["entropy_cal"].toDouble() / 1000;
+    for (const auto &t : data.thermochemistry) {
+        const double temperature = t.temperature, h = t.enthalpyKcal.value_or(0),
+                     g = h - temperature * t.entropyCal.value_or(0) / 1000;
         section(tr("熱化学（%1 K）").arg(fixed(temperature, 2)));
         auto *values = new QGridLayout;
         values->setHorizontalSpacing(16);
         values->setVerticalSpacing(4);
         const QList<std::pair<QString, QString>> rows{
-            {tr("ゼロ点補正"), shownFixed(t["zpe_kcal"].toDouble(), 3) + " kcal/mol"},
-            {tr("熱補正（内部エネルギー）"), shownFixed(t["energy_kcal"].toDouble(), 3) + " kcal/mol"},
+            {tr("ゼロ点補正"), shownFixed(t.zpeKcal.value_or(0), 3) + " kcal/mol"},
+            {tr("熱補正（内部エネルギー）"), shownFixed(t.energyKcal.value_or(0), 3) + " kcal/mol"},
             {tr("熱補正（エンタルピー）"), shownFixed(h, 3) + " kcal/mol"},
-            {tr("エントロピー"), fixed(t["entropy_cal"].toDouble(), 3) + " cal/(mol·K)"},
+            {tr("エントロピー"), fixed(t.entropyCal.value_or(0), 3) + " cal/(mol·K)"},
             {tr("Gibbs補正 G = H − TS（算出値）"),
              tr("%1 kcal/mol（%2 Eh）").arg(shownFixed(g, 3), shownFixed(g / HartreeToKcal, 6))}};
         for (int r = 0; r < rows.size(); ++r) {
@@ -1765,7 +1768,7 @@ void ResultsPanel::showOverview() {
         values->setColumnStretch(0, 1);
         layout->addLayout(values);
         label(tr("補正は電子エネルギーに加えて使います。対称数 %1 はNWChemの値です（MolFormaの入力では1）。")
-                  .arg(real(t["symmetry_number"].toDouble())),
+                  .arg(real(t.symmetryNumber.value_or(0))),
               "muted");
     }
     if (const auto other = resultPropertyLines(data).trimmed(); !other.isEmpty()) {
@@ -2095,6 +2098,8 @@ void ResultsPanel::showPresentation() {
 }
 void ResultsPanel::showGeometry() {
     const int i = presentation.frame();
+    if (!presentation.showingMode() && i >= 0 && i < data.frames.size())
+        ensureFrameBonds(data.frames[i]);
     {
         const QSignalBlocker guard(frame);
         frame->setValue(i + 1);

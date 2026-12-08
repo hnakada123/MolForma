@@ -5,11 +5,14 @@
 #include "mcp/policy.h"
 #include "mcp/tools.h"
 #include "model/settings.h"
+#include "nwchem/execution_detail.h"
 #include "nwchem/history.h"
 #include "nwchem/nwchem.h"
 #include "nwchem/nwchem_advanced.h"
 #include "nwchem/nwchem_queue.h"
 #include "nwchem/remote_execution.h"
+#include "nwchem/remote_scheduler.h"
+#include "nwchem/remote_shell.h"
 #include "nwchem/run_diagnostics.h"
 #include "nwchem/run_record.h"
 #include "results/results.h"
@@ -18,6 +21,7 @@
 #include "ui/main_window.h"
 #include "ui/remote_hosts_dialog.h"
 #include "ui/setting_navigation.h"
+#include <QLockFile>
 #include <QScopeGuard>
 #include <QtTest>
 #include <QtWidgets>
@@ -882,7 +886,8 @@ class ExecutionTest : public QObject, RunFixture {
              "fi\n"
              "echo \"$!;fake\"\n"},
             {"squeue", "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = \"-j\" ] && id=$2; shift; done\n"
-                       "if kill -0 \"$id\" 2>/dev/null; then echo RUNNING; fi\n"},
+                       "if kill -0 \"$id\" 2>/dev/null && ! ps -p \"$id\" -o stat= 2>/dev/null | grep -q "
+                       "'^[[:space:]]*[ZX]'; then echo RUNNING; fi\n"},
             // The job's session is its process group. Without "--", which dash's kill refuses.
             {"scancel", "#!/bin/sh\ntouch \"$HOME/.cancelled-$1\"\nkill -TERM \"-$1\" 2>/dev/null\n"},
             {"sacct",
@@ -1466,6 +1471,176 @@ class ExecutionTest : public QObject, RunFixture {
         saveRemoteHosts({});
 #endif
     }
+    void phase2SupervisorLockAndRemoteHardening() {
+        // 1. execution_detail::answer() off-by-one boundary tests.
+        QVERIFY(!execution_detail::answer("N-BEGIN\nN-END", "N").has_value());
+        QCOMPARE(execution_detail::answer("N-BEGIN\n\nN-END", "N"),
+                 std::optional<QByteArray>(QByteArray("")));
+        QCOMPARE(execution_detail::answer("banner\nN-BEGIN\nhello\nN-END\n", "N"),
+                 std::optional<QByteArray>(QByteArray("hello")));
+
+        // 2. SchedulerAdapter unit tests (Slurm, PBS, Shell).
+        {
+            const auto slurm = execution_detail::schedulerAdapter("slurm");
+            QCOMPARE(slurm->parseSubmittedId("12345;cluster\n"), QString("12345"));
+            QVERIFY(slurm->cancelSucceeded(0, {}));
+            QVERIFY(slurm->cancelSucceeded(1, "scancel: error: Invalid job id specified"));
+            QVERIFY(!slurm->cancelSucceeded(1, "scancel: error: Permission denied"));
+            const auto running = slurm->parseStatus({"queue 0 RUNNING"});
+            QCOMPARE(running.state, QString("running"));
+            QVERIFY(!running.gone && running.known);
+
+            const auto pbs = execution_detail::schedulerAdapter("pbs");
+            const auto completed = pbs->parseStatus({"queue 0 job_state = C Exit_status = 7"});
+            QVERIFY(completed.gone && completed.known);
+            QCOMPARE(completed.state, QString("ended"));
+            QCOMPARE(completed.exitCode, std::optional<int>(7));
+            QVERIFY(pbs->cancelSucceeded(1, "qdel: Unknown Job Id 42"));
+            QVERIFY(!pbs->cancelSucceeded(1, "qdel: Access denied"));
+
+            const auto shell = execution_detail::schedulerAdapter("shell");
+            QVERIFY(shell->validateJobId("12345"));
+            QVERIFY(!shell->validateJobId("abc"));
+            QVERIFY(!shell->validateJobId("-1"));
+            QVERIFY(shell->cancelSucceeded(0, {}));
+            QVERIFY(!shell->cancelSucceeded(1, "Operation not permitted"));
+        }
+
+        // 3. Unified supervisor.lock prevents double-launch of runJobMain and blocks repairHistoryEntry.
+        {
+            const auto plan = saveExecutionBundle(configured(), files.path());
+            auto rec = readRunRecord(plan.directory, RecordCheck::Json);
+            rec["status"] = "running";
+            rec["supervisor"] =
+                QJsonObject{{"host", QSysInfo::machineHostName()}, {"pid", 99999999}, {"pid_start", "0"}};
+            writeRunRecord(plan.directory, rec);
+            {
+                QLockFile lock(jobFile(plan.directory, JobFile::supervisorLock));
+                lock.setStaleLockTime(0);
+                QVERIFY(lock.tryLock(0));
+                QProcess dup;
+                dup.start(supervisor(), {"--run-job", plan.directory});
+                QVERIFY(dup.waitForFinished(10000));
+                QCOMPARE(dup.exitCode(), 2);
+                QVERIFY_THROWS_EXCEPTION(std::runtime_error, repairHistoryEntry(plan.directory));
+            }
+            // Once unlocked, repairHistoryEntry succeeds on the orphaned record.
+            repairHistoryEntry(plan.directory);
+            QCOMPARE(readHistoryEntry(plan.directory).status, RunState::Interrupted);
+        }
+
+#ifdef Q_OS_UNIX
+        if (!fakeRemote())
+            return;
+        // 4. Connection::run prepends export LC_ALL=C and resumeRemoteRun respects supervisor.lock.
+        {
+            const auto host = destination("locale-check", "shell");
+            execution_detail::Connection conn{host};
+            const auto nonce = execution_detail::newNonce();
+            const auto reply = conn.run(execution_detail::scriptStart(nonce) + "printf '%s' \"$LC_ALL\"\n" +
+                                        execution_detail::scriptEnd(nonce));
+            QCOMPARE(reply.code, 0);
+            QCOMPARE(execution_detail::answer(reply.out, nonce), std::optional<QByteArray>(QByteArray("C")));
+
+            const auto remPlan = saveExecutionBundle(configured(), files.path());
+            auto remRec = readRunRecord(remPlan.directory, RecordCheck::Json);
+            remRec["status"] = "running";
+            remRec["supervisor"] =
+                QJsonObject{{"host", QSysInfo::machineHostName()}, {"pid", 99999999}, {"pid_start", "0"}};
+            remRec["remote"] = QJsonObject{
+                {"host", host.json()}, {"phase", "submitted"}, {"job", "12345"}, {"directory", "/tmp/job"}};
+            writeRunRecord(remPlan.directory, remRec);
+            QLockFile lock(jobFile(remPlan.directory, JobFile::supervisorLock));
+            lock.setStaleLockTime(0);
+            QVERIFY(lock.tryLock(0));
+            QVERIFY(!resumeRemoteRun(remPlan.directory, supervisor()));
+        }
+
+        // 5. Event-driven remote supervisor: bounded log streaming (> 4 MiB) without injecting skip text
+        //    into local output.out, truncation recovery, and full log retrieval on finish.
+        const auto bigEngine = files.filePath("big-engine.sh");
+        writeFile(bigEngine,
+                  "#!/bin/sh\n"
+                  "printf 'START_MARKER\\n'\n"
+                  "dd if=/dev/zero bs=65536 count=80 of=big.tmp 2>/dev/null\n"
+                  "i=0\n"
+                  "while [ ! -f \"$MOLFORMA_BIG_BURST\" ] && [ \"$i\" -lt 600 ]; do sleep 0.05; "
+                  "i=$((i + 1)); done\n"
+                  "tr '\\0' 'A' < big.tmp\n"
+                  "rm -f big.tmp\n"
+                  "printf '\\nMIDDLE_MARKER\\n'\n"
+                  "i=0\n"
+                  "while [ ! -f \"$MOLFORMA_BIG_TRUNCATE\" ] && [ \"$i\" -lt 600 ]; do sleep 0.05; "
+                  "i=$((i + 1)); done\n"
+                  "printf 'AFTER_TRUNCATE\\n' > output.out\n"
+                  "i=0\n"
+                  "while [ ! -f \"$MOLFORMA_BIG_RELEASE\" ] && [ \"$i\" -lt 600 ]; do sleep 0.05; "
+                  "i=$((i + 1)); done\n"
+                  "printf 'Total SCF energy = -75.000000000000\\nEND_MARKER\\n' >> output.out\n");
+        QVERIFY(QFile::setPermissions(bigEngine, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        const auto burstGate = files.filePath("big.burst");
+        const auto truncGate = files.filePath("big.truncate");
+        const auto releaseGate = files.filePath("big.release");
+        QFile::remove(burstGate);
+        QFile::remove(truncGate);
+        QFile::remove(releaseGate);
+        qputenv("MOLFORMA_BIG_BURST", burstGate.toLocal8Bit());
+        qputenv("MOLFORMA_BIG_TRUNCATE", truncGate.toLocal8Bit());
+        qputenv("MOLFORMA_BIG_RELEASE", releaseGate.toLocal8Bit());
+        const auto cleanupGates = qScopeGuard([&] {
+            writeFile(burstGate, "1");
+            writeFile(truncGate, "1");
+            writeFile(releaseGate, "1");
+            qunsetenv("MOLFORMA_BIG_BURST");
+            qunsetenv("MOLFORMA_BIG_TRUNCATE");
+            qunsetenv("MOLFORMA_BIG_RELEASE");
+            saveRemoteHosts({});
+        });
+
+        auto host = destination("biglog", "shell");
+        host.executable = bigEngine;
+        host.interval = 10;
+        saveRemoteHosts({host});
+
+        NwchemRun run;
+        run.setSupervisor(supervisor());
+        run.start(remoteDocument("biglog"), files.path());
+        const auto jobDir = run.plan().directory;
+        // Wait for Poll 1 to stream START_MARKER, then burst >4 MiB between polls so Poll 2 must skip.
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(jobDir + "/output.out") &&
+                                     readFile(jobDir + "/output.out").contains("START_MARKER"),
+                                 30000);
+        writeFile(burstGate, "1");
+        // Phase A: bounded streaming sets remote.log_skipped_bytes > 0 without polluting output.out.
+        QTRY_VERIFY_WITH_TIMEOUT(run.plan().manifest["remote"].toObject()["log_skipped_bytes"].toDouble() > 0,
+                                 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(readFile(jobDir + "/output.out").contains("MIDDLE_MARKER"), 30000);
+        QVERIFY(!readFile(jobDir + "/output.out").contains("bytes of the log are left out"));
+        QVERIFY(remoteRunText(run.plan().manifest).contains("ログ一部省略"));
+
+        // Phase B: remote output.out truncation resets local output.out and clears log_skipped_bytes.
+        writeFile(truncGate, "1");
+        QTRY_VERIFY_WITH_TIMEOUT(readFile(jobDir + "/output.out") == QByteArray("AFTER_TRUNCATE\n"), 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(!run.plan().manifest["remote"].toObject().contains("log_skipped_bytes"),
+                                 5000);
+
+        // Phase C: completion retrieves full output.out and finishes cleanly.
+        writeFile(releaseGate, "1");
+        QTRY_VERIFY_WITH_TIMEOUT(!run.active(), 30000);
+        QCOMPARE(run.state(), RunState::Finished);
+        const auto finalOut = readFile(jobDir + "/output.out");
+        QVERIFY(finalOut.startsWith("AFTER_TRUNCATE\n"));
+        QVERIFY(finalOut.contains("END_MARKER\n"));
+        QVERIFY(!run.plan().manifest["remote"].toObject().contains("log_skipped_bytes"));
+#endif
+    }
 };
-QTEST_MAIN(ExecutionTest)
+int main(int argc, char **argv) {
+    if (const int code = resultWorkerMain(argc, argv); code >= 0)
+        return code;
+    QApplication app(argc, argv);
+    ExecutionTest test;
+    return QTest::qExec(&test, argc, argv);
+}
 #include "test_execution.moc"

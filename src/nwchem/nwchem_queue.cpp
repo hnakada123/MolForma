@@ -13,6 +13,7 @@
 #include <QSaveFile>
 #include <QUuid>
 #include <algorithm>
+#include <cmath>
 
 namespace mf {
 QStringList queueChainStructures() {
@@ -25,11 +26,8 @@ QString queueChainStructureName(const QString &structure) {
            : structure == "irc_backward" ? tr("IRCの後退側の端")
                                          : structure;
 }
-Document chainedDocument(const Document &document, const QString &job, const QString &structure) {
-    const auto log = jobFile(job, JobFile::output);
-    if (!QFileInfo(log).isFile())
-        fail(tr("引継ぎ元のジョブに出力（output.out）がありません: %1").arg(job));
-    const auto result = readResult(log);
+Document chainedDocumentFromResult(const Document &document, const ResultData &result, const QString &job,
+                                   const QString &structure) {
     int frame = -1;
     if (structure == "final")
         frame = int(result.frames.size()) - 1;
@@ -50,13 +48,14 @@ Document chainedDocument(const Document &document, const QString &job, const QSt
             fail(tr("引継ぎ元のジョブに経路（座標スキャン・IRC・NEB）の点がありません: %1").arg(job));
     } else if (structure == "irc_forward" || structure == "irc_backward") {
         const auto direction = structure.mid(4);
+        const auto targetRole =
+            direction == "forward" ? ResultPathPoint::Role::Forward : ResultPathPoint::Role::Backward;
+        const auto path = resultPath(result, ResultPathKind::Irc);
         int last = 0;
-        for (const auto &value : result.properties.value("irc").toObject()["points"].toArray()) {
-            const auto point = value.toObject();
-            if (point["direction"] == direction && point["point"].toInt() >= last &&
-                point["frame"].toInt(-1) >= 0) {
-                last = point["point"].toInt();
-                frame = point["frame"].toInt();
+        for (const auto &point : path.points) {
+            if (point.role == targetRole && point.number >= last && point.frame >= 0) {
+                last = point.number;
+                frame = point.frame;
             }
         }
         if (frame < 0)
@@ -70,11 +69,18 @@ Document chainedDocument(const Document &document, const QString &job, const QSt
     applyResultGeometry(next, result.frames[frame].molecule);
     return next;
 }
+Document chainedDocument(const Document &document, const QString &job, const QString &structure) {
+    const auto log = jobFile(job, JobFile::output);
+    const QFileInfo info(log);
+    if (info.isSymLink() || !info.isFile())
+        fail(tr("引継ぎ元のジョブに出力（output.out）がありません: %1").arg(job));
+    return chainedDocumentFromResult(document, readResult(log), job, structure);
+}
 void NwchemQueue::setStore(const QString &path) {
     store = path;
 }
 void NwchemQueue::save() const {
-    if (store.isEmpty())
+    if (store.isEmpty() || QFileInfo(store).isSymLink())
         return;
     QJsonArray rows;
     for (const auto &item : items) {
@@ -115,7 +121,8 @@ void NwchemQueue::save() const {
         file.commit();
 }
 int NwchemQueue::restore() {
-    if (store.isEmpty() || !items.isEmpty() || run.active() || !QFileInfo(store).isFile())
+    const QFileInfo storeInfo(store);
+    if (store.isEmpty() || !items.isEmpty() || run.active() || storeInfo.isSymLink() || !storeInfo.isFile())
         return 0;
     QJsonObject saved;
     try {
@@ -182,7 +189,8 @@ int NwchemQueue::restore() {
         emit changed();
     return int(items.size());
 }
-NwchemQueue::NwchemQueue(NwchemRun &runner, QObject *parent) : QObject(parent), run(runner) {
+NwchemQueue::NwchemQueue(NwchemRun &runner, QObject *parent)
+    : QObject(parent), run(runner), chainLoader(this) {
     connect(this, &NwchemQueue::changed, this, &NwchemQueue::save);
     connect(&run, &NwchemRun::changed, this, [this] {
         if (!currentId.isEmpty()) {
@@ -203,6 +211,59 @@ NwchemQueue::NwchemQueue(NwchemRun &runner, QObject *parent) : QObject(parent), 
         if (!run.active())
             schedule();
     });
+    connect(&chainLoader, &ResultLoader::loaded, this, [this](const ResultData &result, const QString &) {
+        const auto id = std::exchange(loadingChainId, {});
+        const auto directory = std::exchange(loadingChainDir, {});
+        if (closed || isPaused || run.active() || id.isEmpty())
+            return;
+        const int idx = find(id);
+        if (idx < 0 || items[idx].state != RunState::Prepared) {
+            schedule();
+            return;
+        }
+        auto &item = items[idx];
+        try {
+            if (item.checkAccess)
+                item.checkAccess();
+            const auto environment = executionEnvironment();
+            item.document = chainedDocumentFromResult(item.document, result, directory, item.chain.structure);
+            item.chain.directory = directory;
+            item.plan = saveExecutionBundle(item.document, item.base, true, environment);
+            item.record = runRecordDigest(item.plan.directory);
+            emit bundleSaved(item.plan.directory);
+            startPreparedEntry(item, environment);
+        } catch (const std::exception &e) {
+            failEntry(item, QString::fromUtf8(e.what()));
+        }
+    });
+    connect(&chainLoader, &ResultLoader::failed, this, [this](const QString &error) {
+        const auto id = std::exchange(loadingChainId, {});
+        loadingChainDir.clear();
+        if (closed || id.isEmpty())
+            return;
+        const int idx = find(id);
+        if (idx < 0 || items[idx].state != RunState::Prepared) {
+            schedule();
+            return;
+        }
+        failEntry(items[idx], error);
+    });
+}
+void NwchemQueue::cancelChainLoad() {
+    if (!loadingChainId.isEmpty()) {
+        chainLoader.cancel();
+        loadingChainId.clear();
+        loadingChainDir.clear();
+    }
+}
+void NwchemQueue::failEntry(QueuedCalculation &item, const QString &error) {
+    currentId.clear();
+    item.state = RunState::Failed;
+    item.error = error;
+    if (stopOnError)
+        isPaused = true;
+    emit changed();
+    schedule();
 }
 int NwchemQueue::find(const QString &id) const {
     for (int i = 0; i < items.size(); ++i)
@@ -226,10 +287,11 @@ int NwchemQueue::pending() const {
                              [](const auto &item) { return item.state == RunState::Prepared; }));
 }
 QString NwchemQueue::enqueue(const Document &d, const QString &base, std::function<void()> check,
-                             const QueueChain &chain, const ExecutionEnvironment &environment) {
+                             const QueueChain &chain, const ExecutionEnvironment &environment,
+                             bool runCheckNow) {
     if (closed || items.size() >= 1000)
         fail(tr("キューにはこのセッションで1000件まで登録できます。"));
-    if (check)
+    if (runCheckNow && check)
         check();
     QueuedCalculation item;
     item.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -336,6 +398,7 @@ void NwchemQueue::resume() {
 }
 void NwchemQueue::pause() {
     isPaused = true;
+    cancelChainLoad();
     emit changed();
 }
 void NwchemQueue::setStopOnFailure(bool stop) {
@@ -346,6 +409,8 @@ void NwchemQueue::cancel(const QString &id) {
     auto &item = items[index(id)];
     if (item.state != RunState::Prepared)
         fail(tr("待機中の計算だけをキューから取り消せます。"));
+    if (loadingChainId == id)
+        cancelChainLoad();
     item.state = RunState::Cancelled;
     // The calculations that would take their structure from it, and theirs in turn.
     for (bool more = true; more;) {
@@ -354,6 +419,8 @@ void NwchemQueue::cancel(const QString &id) {
             if (const int source = find(other.chain.from); other.state == RunState::Prepared &&
                                                            other.chain.active() && source >= 0 &&
                                                            items[source].state == RunState::Cancelled) {
+                if (loadingChainId == other.id)
+                    cancelChainLoad();
                 other.state = RunState::Cancelled;
                 other.error = tr("引継ぎ元の計算が取り消されました。");
                 more = true;
@@ -377,10 +444,11 @@ void NwchemQueue::move(const QString &id, int position) {
 }
 void NwchemQueue::shutdown() {
     closed = true;
+    cancelChainLoad();
     pause();
 }
 void NwchemQueue::schedule() {
-    if (closed || isPaused || run.active() || scheduled || !pending())
+    if (closed || isPaused || run.active() || !loadingChainId.isEmpty() || scheduled || !pending())
         return;
     scheduled = true;
     QTimer::singleShot(0, this, [this] {
@@ -388,8 +456,28 @@ void NwchemQueue::schedule() {
         advance();
     });
 }
+void NwchemQueue::startPreparedEntry(QueuedCalculation &item, const ExecutionEnvironment &environment) {
+    if (QFileInfo(item.plan.directory).isSymLink())
+        fail(tr("登録したジョブが変更されたため開始できません: %1").arg(item.plan.directory));
+    for (const auto *file : {JobFile::output, JobFile::errors}) {
+        const QFileInfo output(QDir(item.plan.directory).filePath(file));
+        if (output.exists() || output.isSymLink())
+            fail(tr("登録したジョブが変更されたため開始できません: %1").arg(item.plan.directory));
+    }
+    historyDocument(item.plan.directory); // Throws on digest/format/reference failures.
+    const auto manifest = readRunRecord(item.plan.directory, RecordCheck::Complete);
+    if (manifest != item.plan.manifest)
+        fail(tr("登録したジョブが変更されたため開始できません: %1").arg(item.plan.directory));
+    // Revalidate programs and output collisions after waiting, without changing the snapshot.
+    const auto checked = executionPlan(item.document, item.base, item.plan.directory, true, environment);
+    if (checked.program != item.plan.program || checked.arguments != item.plan.arguments ||
+        checked.environment != item.plan.environment || checked.input != item.plan.input)
+        fail(tr("登録後に実行条件が変わりました。キューへ登録し直してください。"));
+    currentId = item.id;
+    run.startPrepared(item.plan);
+}
 void NwchemQueue::advance() {
-    if (closed || isPaused || run.active())
+    if (closed || isPaused || run.active() || !loadingChainId.isEmpty())
         return;
     for (auto &item : items) {
         if (item.state != RunState::Prepared)
@@ -397,10 +485,7 @@ void NwchemQueue::advance() {
         try {
             if (item.checkAccess)
                 item.checkAccess();
-            // The Preferences as they are now that the entry's turn has come.
-            const auto environment = executionEnvironment();
             if (item.chain.active() && item.plan.directory.isEmpty()) {
-                // The structure of the earlier job, now that it has ended, and then the bundle.
                 const int source = find(item.chain.from);
                 auto directory = source >= 0 ? items[source].plan.directory : item.chain.directory;
                 auto state = source >= 0 ? items[source].state : RunState::Idle;
@@ -408,39 +493,20 @@ void NwchemQueue::advance() {
                     state = RunRecord(readRunRecord(directory, RecordCheck::Json)).state();
                 if (state != RunState::Finished || directory.isEmpty())
                     fail(tr("引継ぎ元の計算が正常に終わっていないため開始できません。"));
-                item.document = chainedDocument(item.document, directory, item.chain.structure);
-                item.chain.directory = directory;
-                item.plan = saveExecutionBundle(item.document, item.base, true, environment);
-                item.record = runRecordDigest(item.plan.directory);
-                emit bundleSaved(item.plan.directory);
+                const auto log = jobFile(directory, JobFile::output);
+                const QFileInfo logInfo(log);
+                if (logInfo.isSymLink() || !logInfo.isFile())
+                    fail(tr("引継ぎ元のジョブに出力（output.out）がありません: %1").arg(directory));
+                // Load predecessor log asynchronously via ResultLoader so GUI never blocks.
+                loadingChainId = item.id;
+                loadingChainDir = directory;
+                chainLoader.start({.path = log});
+                return;
             }
-            if (QFileInfo(item.plan.directory).isSymLink())
-                fail(tr("登録したジョブが変更されたため開始できません: %1").arg(item.plan.directory));
-            for (const auto *file : {JobFile::output, JobFile::errors}) {
-                const QFileInfo output(QDir(item.plan.directory).filePath(file));
-                if (output.exists() || output.isSymLink())
-                    fail(tr("登録したジョブが変更されたため開始できません: %1").arg(item.plan.directory));
-            }
-            historyDocument(item.plan.directory); // Throws on digest/format/reference failures.
-            const auto manifest = readRunRecord(item.plan.directory, RecordCheck::Complete);
-            if (manifest != item.plan.manifest)
-                fail(tr("登録したジョブが変更されたため開始できません: %1").arg(item.plan.directory));
-            // Revalidate programs and output collisions after waiting, without changing the snapshot.
-            const auto checked =
-                executionPlan(item.document, item.base, item.plan.directory, true, environment);
-            if (checked.program != item.plan.program || checked.arguments != item.plan.arguments ||
-                checked.environment != item.plan.environment || checked.input != item.plan.input)
-                fail(tr("登録後に実行条件が変わりました。キューへ登録し直してください。"));
-            currentId = item.id;
-            run.startPrepared(item.plan);
+            // The Preferences as they are now that the entry's turn has come.
+            startPreparedEntry(item, executionEnvironment());
         } catch (const std::exception &e) {
-            currentId.clear();
-            item.state = RunState::Failed;
-            item.error = QString::fromUtf8(e.what());
-            if (stopOnError)
-                isPaused = true;
-            emit changed();
-            schedule();
+            failEntry(item, QString::fromUtf8(e.what()));
         }
         return;
     }

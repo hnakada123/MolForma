@@ -114,6 +114,8 @@ add_library(molforma_nwchem STATIC
     src/nwchem/history_list.cpp
     src/nwchem/nwchem.cpp
     src/nwchem/nwchem_catalog.cpp
+    src/nwchem/nwchem_config.cpp
+    src/nwchem/nwchem_deck.cpp
     src/nwchem/nwchem_paths.cpp
     src/nwchem/nwchem_plan.cpp
     src/nwchem/nwchem_input.cpp
@@ -125,9 +127,11 @@ add_library(molforma_nwchem STATIC
     src/nwchem/nwchem_queue.cpp
     src/nwchem/nwchem_restart.cpp
     src/nwchem/nwchem_run.cpp
+    src/nwchem/nwchem_syntax.cpp
     src/nwchem/remote_host.cpp
     src/nwchem/remote_probe.cpp
     src/nwchem/remote_run.cpp
+    src/nwchem/remote_scheduler.cpp
     src/nwchem/remote_shell.cpp
     src/nwchem/remote_supervisor.cpp
     src/nwchem/run_diagnostics.cpp

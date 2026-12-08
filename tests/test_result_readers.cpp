@@ -101,7 +101,7 @@ class ResultReadersTest : public QObject, ResultFiles {
         return {{"status", r.status},
                 {"outcome", int(r.outcome)},
                 {"warnings", QJsonArray::fromStringList(r.warnings)},
-                {"properties", r.properties},
+                {"properties", resultPropertiesJson(r)},
                 {"energies", energies},
                 {"steps", steps},
                 {"frames", frames},
@@ -120,7 +120,7 @@ class ResultReadersTest : public QObject, ResultFiles {
                 {"step_task", progress.optimization().steps.isEmpty() ? -1 : progress.optimization().task},
                 {"converged_task", (progress.optimization().converged ? progress.optimization().task : -1)},
                 {"steps", steps},
-                {"thresholds", progress.optimization().thresholds},
+                {"thresholds", resultThresholdsJson(progress.optimization().thresholds)},
                 {"energy", progress.energy()},
                 {"ended", progress.ended()}};
     }
@@ -188,19 +188,20 @@ class ResultReadersTest : public QObject, ResultFiles {
         QCOMPARE(loaded.frames.last().molecule.xyz(), target.frames.last().molecule.xyz());
         QCOMPARE(loaded.energies.size(), target.energies.size());
         QCOMPARE(loaded.energies[0].hartree, -76.0);
-        QCOMPARE(loaded.properties["shielding"], target.properties["shielding"]);
+        QCOMPARE(loaded.shielding, target.shielding);
         QCOMPARE(loaded.log, target.log);
         const auto spectrum = calculateSpectrum(loaded, resultSpectrumParameters(loaded));
         QCOMPARE(spectrum.peaks.size(), 2);
         QVERIFY(std::abs(spectrum.peaks[0].toObject()["x"].toDouble() - 2.055) < 1e-10);
         QVERIFY(!spectrum.curve.isEmpty());
         saveResultData(files.filePath("bundle-worker.bin"), loaded);
-        QCOMPARE(loadResultData(files.filePath("bundle-worker.bin")).properties, loaded.properties);
+        QCOMPARE(resultPropertiesJson(loadResultData(files.filePath("bundle-worker.bin"))),
+                 resultPropertiesJson(loaded));
         // Resaving the portable file also needs neither external source.
         request.sourceStamp = resultSourceStamp(moved);
         request.referencePath.clear();
         saveResultBundle(path, loaded, request);
-        QCOMPARE(readResult(path).properties["nmr_display"], loaded.properties["nmr_display"]);
+        QCOMPARE(readResult(path).nmrDisplay, loaded.nmrDisplay);
         auto invalid = parseJson(bytes);
         invalid["version"] = 2;
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, readResultBundle(QJsonDocument(invalid).toJson(), path));
@@ -225,19 +226,12 @@ class ResultReadersTest : public QObject, ResultFiles {
         mol2.removeBond(lastBond.a, lastBond.b);
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, tmsShieldingReference(invalid));
         invalid = r;
-        auto rows = r.properties["shielding"].toArray();
-        rows.removeLast();
-        invalid.properties["shielding"] = rows;
+        invalid.shielding.removeLast();
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, tmsShieldingReference(invalid));
-        rows.append(rows.first());
-        invalid.properties["shielding"] = rows;
+        invalid.shielding.append(invalid.shielding.first());
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, tmsShieldingReference(invalid));
         invalid = r;
-        rows = r.properties["shielding"].toArray();
-        auto row = rows[0].toObject();
-        row["isotropic"] = QJsonValue();
-        rows[0] = row;
-        invalid.properties["shielding"] = rows;
+        invalid.shielding[0].isotropic = std::numeric_limits<double>::quiet_NaN();
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, tmsShieldingReference(invalid));
     }
     void cachedReadings() {
@@ -317,8 +311,8 @@ class ResultReadersTest : public QObject, ResultFiles {
             text.add(QString::fromUtf8(line));
             bytes.addBytes(line);
         }
-        QCOMPARE(text.summary().energy()["hartree"].toDouble(), -75.9);
-        QCOMPARE(text.summary().energy()["source"].toString(), QString("frequency_reference"));
+        QCOMPARE(text.summary().energy()->hartree, -75.9);
+        QVERIFY(text.summary().energy()->source == ResultEnergySource::FrequencyReference);
         QCOMPARE(bytes.summary().energy(), text.summary().energy());
         QCOMPARE(bytes.energy(), -75.8); // The last one printed, as a running job shows it.
         // The closing line ends the log, for the progress and the summary alike, and gives the wall time.
@@ -330,7 +324,7 @@ class ResultReadersTest : public QObject, ResultFiles {
         // A total energy is one in any case of its letters, for all that read it.
         summary = {};
         summary.add("         Total DFT ENERGY =     -76.4");
-        QCOMPARE(summary.energy()["hartree"].toDouble(), -76.4);
+        QCOMPARE(summary.energy()->hartree, -76.4);
         QVERIFY(NwchemEnergySummary::relevant("         Total DFT ENERGY =     -76.4"));
         QVERIFY(NwchemEnergySummary::relevant("      Raman Analysis"));
         QVERIFY(!NwchemEnergySummary::relevant("  iter       gnorm     gmax       time"));
@@ -345,7 +339,7 @@ class ResultReadersTest : public QObject, ResultFiles {
         for (const auto &line : odd.toUtf8().split('\n'))
             live.addBytes(line);
         QCOMPARE(live.energy(), -75.5);
-        QCOMPARE(live.summary().energy()["hartree"].toDouble(), -75.5);
+        QCOMPARE(live.summary().energy()->hartree, -75.5);
         // What a file of NWChem begins with, and the failures its messages tell apart.
         QVERIFY(nwchemOutputStart("          Northwest Computational Chemistry Package (NWChem) 7.3.1\n"));
         QVERIFY(nwchemOutputStart(" argument  1 = input.nw\n\n                NWChem Input Module\n"));
@@ -388,26 +382,26 @@ class ResultReadersTest : public QObject, ResultFiles {
         // NWChem 7.3.1's NEB of HCN → HNC (tests/fixtures/nwchem/hcn_neb.out): the path after the last
         // step, with the energies at full precision and the path length; the step limit is no error.
         const auto r = readResult(FIXTURE_DIR "/nwchem/hcn_neb.out");
-        const auto neb = r.properties["neb"].toObject();
-        const auto points = neb["points"].toArray();
+        QVERIFY(r.neb.has_value());
+        const auto &neb = *r.neb;
+        const auto &points = neb.points;
         QCOMPARE(points.size(), 5);
-        QCOMPARE(neb["iteration"].toInt(), 3);
-        QCOMPARE(neb["converged"].toBool(true), false);
-        QCOMPARE(neb["steps"].toArray().size(), 3);
-        QCOMPARE(neb["thresholds"].toObject()["gmax"].toDouble(), 0.00045);
-        QCOMPARE(points[2].toObject()["energy"].toDouble(), -90.12077085630793);
+        QCOMPARE(neb.iteration, 3);
+        QCOMPARE(neb.converged.value_or(true), false);
+        QCOMPARE(neb.steps.size(), 3);
+        QCOMPARE(neb.thresholds.gmax.value_or(0), 0.00045);
+        QCOMPARE(points[2].energy, -90.12077085630793);
         double length = -1;
         for (int k = 0; k < points.size(); ++k) {
-            const auto p = points[k].toObject();
-            QVERIFY(p["distance"].toDouble() > length);
-            length = p["distance"].toDouble();
-            const auto &frame = r.frames[p["frame"].toInt()];
+            const auto &p = points[k];
+            QVERIFY(p.distance.value_or(-1) > length);
+            length = *p.distance;
+            const auto &frame = r.frames[*p.frame];
             QCOMPARE(frame.label, QString("NEB 像 %1").arg(k + 1));
             QCOMPARE(frame.molecule.atomCount(), 3);
         }
-        QVERIFY((r.frames[points[4].toObject()["frame"].toInt()].molecule.atomAt(2).position -
-                 Vec(0.8, 0, 1.849999))
-                    .norm() < 1e-9);
+        QVERIFY((r.frames[*points[4].frame].molecule.atomAt(2).position - Vec(0.8, 0, 1.849999)).norm() <
+                1e-9);
         QCOMPARE(resultOutcome(r), QString("normal"));
         QVERIFY(r.warnings.join('\n').contains("収束していません"));
         // The paths of every step that NWChem also writes to files are left out of the job's files.
@@ -437,12 +431,11 @@ class ResultReadersTest : public QObject, ResultFiles {
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, chainedDocument(start, neb->path(), "irc_forward"));
         const auto irc = job("nh3_irc.out");
         const auto ircResult = readResult(irc->filePath("output.out"));
-        const auto points = ircResult.properties["irc"].toObject()["points"].toArray();
+        QVERIFY(ircResult.irc.has_value());
+        const auto &points = ircResult.irc->points;
         int forward = -1, backward = -1;
-        for (const auto &value : points) {
-            const auto p = value.toObject();
-            (p["direction"] == "forward" ? forward : backward) = p["frame"].toInt();
-        }
+        for (const auto &p : points)
+            (p.direction == "forward" ? forward : backward) = p.frame;
         QVERIFY(forward >= 0 && backward >= 0);
         start = ircResult.frames.first().molecule;
         QVERIFY((chainedDocument(start, irc->path(), "irc_forward").atomAt(0).position -
@@ -452,7 +445,7 @@ class ResultReadersTest : public QObject, ResultFiles {
                  ircResult.frames[backward].molecule.atomAt(1).position)
                     .norm() < 1e-12);
         // The transition state is the highest point of an IRC.
-        const int ts = ircResult.properties["irc"].toObject()["ts_frame"].toInt();
+        const int ts = ircResult.irc->tsFrame;
         QVERIFY((chainedDocument(start, irc->path(), "highest").atomAt(1).position -
                  ircResult.frames[ts].molecule.atomAt(1).position)
                     .norm() < 1e-12);
@@ -471,14 +464,10 @@ class ResultReadersTest : public QObject, ResultFiles {
         // A scan: its points in their order, against the lowest; highest at an end unless the ends are
         // left out.
         ResultData scan;
-        scan.properties["scan"] = QJsonArray{
-            QJsonObject{
-                {"point", 1}, {"coordinate", "bond 1 2"}, {"value", 0.9}, {"energy", -76.0}, {"frame", 0}},
-            QJsonObject{
-                {"point", 2}, {"coordinate", "bond 1 2"}, {"value", 1.0}, {"energy", -76.3}, {"frame", 1}},
-            QJsonObject{{"point", 3}, {"coordinate", "bond 1 2"}, {"value", 1.1}, {"energy", -76.2}},
-            QJsonObject{
-                {"point", 4}, {"coordinate", "bond 1 2"}, {"value", 1.2}, {"energy", -76.1}, {"frame", 2}}};
+        scan.scan = {ResultScanPoint{1, 4, "bond 1 2", 0.9, {}, std::nullopt, -76.0, 0},
+                     ResultScanPoint{2, 4, "bond 1 2", 1.0, {}, std::nullopt, -76.3, 1},
+                     ResultScanPoint{3, 4, "bond 1 2", 1.1, {}, std::nullopt, -76.2, std::nullopt},
+                     ResultScanPoint{4, 4, "bond 1 2", 1.2, {}, std::nullopt, -76.1, 2}};
         auto path = resultPath(scan);
         QCOMPARE(path.kind, ResultPathKind::Scan);
         QVERIFY(!path.plane);
@@ -496,12 +485,7 @@ class ResultReadersTest : public QObject, ResultFiles {
         QCOMPARE(path.highest(PathEnds::Excluded, true), 1); // Point 3 has no structure.
         // Two coordinates make a plane.
         ResultData plane;
-        plane.properties["scan"] = QJsonArray{QJsonObject{{"point", 1},
-                                                          {"coordinate", "bond 1 2"},
-                                                          {"value", 0.9},
-                                                          {"coordinate2", "angle 2 1 3"},
-                                                          {"value2", 104.5},
-                                                          {"energy", -76.0}}};
+        plane.scan = {ResultScanPoint{1, 1, "bond 1 2", 0.9, "angle 2 1 3", 104.5, -76.0, std::nullopt}};
         path = resultPath(plane);
         QVERIFY(path.plane);
         QCOMPARE(path.points[0].y, 104.5);
@@ -510,14 +494,12 @@ class ResultReadersTest : public QObject, ResultFiles {
         // An NEB: from the start, whose energy is the reference; the ends never count as its highest
         // point even where they are, and equal energies give the first.
         ResultData neb;
-        neb.properties["neb"] = QJsonObject{
-            {"iteration", 4},
-            {"points",
-             QJsonArray{QJsonObject{{"bead", 1}, {"energy", -1.0}, {"frame", 5}, {"distance", 0.0}},
-                        QJsonObject{{"bead", 2}, {"energy", -1.2}, {"frame", 6}, {"distance", 0.4}},
-                        QJsonObject{{"bead", 3}, {"energy", -1.1}, {"frame", 7}, {"distance", 0.9}},
-                        QJsonObject{{"bead", 4}, {"energy", -1.1}, {"frame", 8}, {"distance", 1.5}},
-                        QJsonObject{{"bead", 5}, {"energy", -0.5}, {"frame", 9}, {"distance", 2.0}}}}};
+        neb.neb = ResultNeb{.points = {{1, -1.0, 5, 0.0},
+                                       {2, -1.2, 6, 0.4},
+                                       {3, -1.1, 7, 0.9},
+                                       {4, -1.1, 8, 1.5},
+                                       {5, -0.5, 9, 2.0}},
+                            .iteration = 4};
         path = resultPath(neb);
         QCOMPARE(path.kind, ResultPathKind::Neb);
         QVERIFY(path.lengths);
@@ -531,10 +513,7 @@ class ResultReadersTest : public QObject, ResultFiles {
         QCOMPARE(path.highest(PathEnds::Included), 4);
         // Energies without structures: the images by their number.
         ResultData bare;
-        bare.properties["neb"] =
-            QJsonObject{{"points", QJsonArray{QJsonObject{{"bead", 1}, {"energy", -1.0}},
-                                              QJsonObject{{"bead", 2}, {"energy", -0.9}},
-                                              QJsonObject{{"bead", 3}, {"energy", -1.0}}}}};
+        bare.neb = ResultNeb{.points = {{1, -1.0}, {2, -0.9}, {3, -1.0}}};
         path = resultPath(bare);
         QVERIFY(!path.lengths);
         QCOMPARE(path.points[1].x, 2.0);
@@ -543,16 +522,12 @@ class ResultReadersTest : public QObject, ResultFiles {
         // An IRC: the backward points reversed, the transition state (the reference, at 0), the forward
         // points; the log lists forward first.
         ResultData irc;
-        const auto point = [](const char *direction, int number, double s, double energy, int frame) {
-            return QJsonObject{
-                {"direction", direction}, {"point", number}, {"s", s}, {"energy", energy}, {"frame", frame}};
-        };
-        QJsonObject properties{
-            {"points", QJsonArray{point("forward", 1, 0.1, -2.1, 1), point("forward", 2, 0.2, -2.3, 2),
-                                  point("backward", 1, 0.1, -2.2, 3), point("backward", 2, 0.2, -2.4, 4)}},
-            {"ts_energy", -2.0},
-            {"ts_frame", 0}};
-        irc.properties["irc"] = properties;
+        irc.irc = ResultIrc{.points = {{"forward", 1, -2.1, 0.1, 1},
+                                       {"forward", 2, -2.3, 0.2, 2},
+                                       {"backward", 1, -2.2, 0.1, 3},
+                                       {"backward", 2, -2.4, 0.2, 4}},
+                            .tsEnergy = -2.0,
+                            .tsFrame = 0};
         path = resultPath(irc);
         QCOMPARE(path.kind, ResultPathKind::Irc);
         QVector<int> frames;
@@ -571,19 +546,18 @@ class ResultReadersTest : public QObject, ResultFiles {
         QCOMPARE(path.highest(PathEnds::Included), 2);
         QCOMPARE(path.highest(PathEnds::Excluded), 2);
         // Without the transition state the first point of the path is the reference.
-        properties.remove("ts_energy");
-        properties.remove("ts_frame");
-        irc.properties["irc"] = properties;
+        irc.irc->tsEnergy.reset();
+        irc.irc->tsFrame = -1;
         path = resultPath(irc);
         QCOMPARE(path.points.size(), 4);
         QCOMPARE(path.reference, -2.4);
         QCOMPARE(path.highest(PathEnds::Included), 2); // Forward 1.
         // The viewer shows a scan before an NEB before an IRC; each kind can still be asked for.
-        irc.properties["neb"] = neb.properties["neb"];
+        irc.neb = neb.neb;
         QCOMPARE(resultPath(irc).kind, ResultPathKind::Neb);
         QCOMPARE(resultPath(irc, ResultPathKind::Irc).points.size(), 4);
         QCOMPARE(resultPath(irc, ResultPathKind::Scan).kind, ResultPathKind::None);
-        irc.properties["scan"] = scan.properties["scan"];
+        irc.scan = scan.scan;
         QCOMPARE(resultPath(irc).kind, ResultPathKind::Scan);
         // NWChem's logs: the NEB of HCN (five images), the IRC of ammonia through its transition state.
         const auto hcn = readResult(FIXTURE_DIR "/nwchem/hcn_neb.out");
@@ -598,7 +572,7 @@ class ResultReadersTest : public QObject, ResultFiles {
         const int ts = path.highest(PathEnds::Included, true);
         QVERIFY(ts > 0 && ts + 1 < path.points.size());
         QCOMPARE(path.points[ts].role, Role::TransitionState);
-        QCOMPARE(path.points[ts].frame, ammonia.properties["irc"].toObject()["ts_frame"].toInt());
+        QCOMPARE(path.points[ts].frame, ammonia.irc->tsFrame);
         for (int i = 0; i < path.points.size(); ++i) {
             QCOMPARE(path.points[i].role, i < ts   ? Role::Backward
                                           : i > ts ? Role::Forward
@@ -810,10 +784,9 @@ class ResultReadersTest : public QObject, ResultFiles {
         QCOMPARE(live.optimization().converged, converged);
         QCOMPARE(live.optimization().steps.size(), steps);
         QCOMPARE(result.steps, live.optimization().steps);
-        QCOMPARE(result.properties["thresholds"].toObject(), live.optimization().thresholds);
-        QCOMPARE(live.optimization().thresholds.size(), thresholds);
-        QCOMPARE(result.properties["optimization"].toString(),
-                 converged ? QString("converged") : QString("not_converged"));
+        QCOMPARE(result.optimization.thresholds, live.optimization().thresholds);
+        QCOMPARE(resultThresholdsJson(live.optimization().thresholds).size(), thresholds);
+        QCOMPARE(result.optimization.converged, std::optional<bool>(converged));
         QCOMPARE(result.warnings.contains("最適化の収束メッセージを検出しました。"), converged);
         QVERIFY(
             resultBriefSummary(result).contains(converged ? "最適化: 収束" : "最適化: 収束メッセージなし"));
@@ -857,25 +830,24 @@ class ResultReadersTest : public QObject, ResultFiles {
         auto r = readResult(save("summaries.out", log));
         QCOMPARE(r.steps.size(), 2);
         QCOMPARE(r.steps[1].gmax, 0.00835);
-        QCOMPARE(r.properties["optimization"].toString(), QString("converged"));
-        QCOMPARE(r.properties["thresholds"].toObject()["gmax"].toDouble(), 0.00045);
+        QCOMPARE(r.optimization.converged, std::optional<bool>(true));
+        QCOMPARE(r.optimization.thresholds.gmax.value_or(0), 0.00045);
         QCOMPARE(r.orbitals.size(), 2);
         QCOMPARE(r.orbitals[0].occupation, 2.0);
         // A log lists only some orbitals: keep NWChem's numbers (as in the MOLDEN file).
         QCOMPARE(r.orbitals[0].number, 5);
         QCOMPARE(r.orbitals[1].number, 6);
-        QVERIFY(std::abs(r.properties["dipole"].toObject()["debye"].toDouble() - 0.677559 * 2.541746473) <
-                1e-9);
+        QVERIFY(std::abs(r.dipole->debye - 0.677559 * 2.541746473) < 1e-9);
         QCOMPARE(r.excitations.size(), 3);
         QCOMPARE(r.excitations[0].spin, QString("singlet"));
         QCOMPARE(r.excitations[0].oscillator, 0.0198731899);
         QCOMPARE(r.excitations[1].oscillator, 0.0);
         QVERIFY(r.excitations[2].spin.isEmpty());
         QCOMPARE(r.excitations[2].s2, 0.7528);
-        const auto thermo = r.properties["thermochemistry"].toArray()[0].toObject();
-        QCOMPARE(thermo["temperature"].toDouble(), 298.15);
-        QCOMPARE(thermo["entropy_cal"].toDouble(), 46.638);
-        QCOMPARE(thermo["symmetry_number"].toDouble(), 1.0);
+        const auto &thermo = r.thermochemistry[0];
+        QCOMPARE(thermo.temperature, 298.15);
+        QCOMPARE(thermo.entropyCal.value_or(0), 46.638);
+        QCOMPARE(thermo.symmetryNumber.value_or(0), 1.0);
         // The worker transfer keeps the new sections.
         const auto path = files.filePath("summaries.bin");
         saveResultData(path, r);
@@ -883,7 +855,7 @@ class ResultReadersTest : public QObject, ResultFiles {
         QCOMPARE(loaded.excitations.size(), 3);
         QCOMPARE(loaded.excitations[2].s2, 0.7528);
         QCOMPARE(loaded.steps.size(), 2);
-        QCOMPARE(loaded.properties, r.properties);
+        QCOMPARE(resultPropertiesJson(loaded), resultPropertiesJson(r));
     }
     void excitationContributions() {
         // The amplitudes NWChem 7.3.1 prints under each excited state, in its three layouts.
@@ -896,7 +868,7 @@ class ResultReadersTest : public QObject, ResultFiles {
         };
         // Restricted TDDFT: "Occ.    3  a   ---  Virt.    7  a    0.10795 X".
         auto r = readResult(dir.filePath("water_tddft.out"));
-        QCOMPARE(r.properties["tddft"].toObject()["alpha_electrons"].toInt(), 5);
+        QCOMPARE(r.tddft->alphaElectrons, 5);
         QCOMPARE(r.excitations.size(), 4);
         const auto &second = r.excitations[1].contributions;
         QCOMPARE(second.size(), 2);
@@ -924,7 +896,7 @@ class ResultReadersTest : public QObject, ResultFiles {
         // its own frontier orbitals (five α and four β electrons).
         r = readResult(dir.filePath("water_cation_tddft.out"));
         QCOMPARE(r.excitations.size(), 3);
-        QCOMPARE(r.properties["tddft"].toObject()["beta_electrons"].toInt(), 4);
+        QCOMPARE(r.tddft->betaElectrons, 4);
         const auto &third = r.excitations[2].contributions;
         QCOMPARE(third.size(), 4);
         QCOMPARE(third[1].spin, QString("alpha"));
@@ -993,29 +965,27 @@ class ResultReadersTest : public QObject, ResultFiles {
         // The Mulliken analysis of NWChem 7.3.1: the whole matrix, eight columns at a time.
         const QDir dir(FIXTURE_DIR "/nwchem");
         const auto index = [](const ResultData &r, int a, int b) {
-            for (const auto &value : r.properties["bond_indices"].toArray())
-                if (value.toObject()["a"].toInt() == a && value.toObject()["b"].toInt() == b)
-                    return value.toObject()["value"].toDouble();
+            for (const auto &entry : r.population.bondIndices)
+                if (entry.a == a && entry.b == b)
+                    return entry.value;
             return std::numeric_limits<double>::quiet_NaN();
         };
         auto r = readResult(dir.filePath("ethanol_mulliken.out"));
-        QCOMPARE(r.properties["bond_indices"].toArray().size(), 36); // Nine atoms.
-        QVERIFY(!r.properties.contains("bond_indices_omitted"));
-        QCOMPARE(r.properties["bond_indices"].toArray()[0].toObject(),
-                 (QJsonObject{{"a", 1}, {"b", 2}, {"value", 1.00216}}));
+        QCOMPARE(r.population.bondIndices.size(), 36); // Nine atoms.
+        QCOMPARE(r.population.bondIndicesOmitted, qint64(0));
+        QCOMPARE(r.population.bondIndices[0], (ResultBondIndex{1, 2, 1.00216}));
         QCOMPARE(index(r, 2, 3), 1.00439);
         QCOMPARE(index(r, 3, 9), 0.93779); // From the second set of columns.
         QCOMPARE(index(r, 8, 9), 0.00031);
-        QCOMPARE(r.properties["valency"].toArray().size(), 9);
-        QCOMPARE(r.properties["valency"].toArray()[0].toDouble(), 3.95907);
-        QCOMPARE(r.properties["free_electrons"].toArray()[2].toDouble(), 6.26658);
-        QCOMPARE(r.properties["mulliken"].toArray().size(), 9);
+        QCOMPARE(r.population.valency.size(), 9);
+        QCOMPARE(r.population.valency[0], 3.95907);
+        QCOMPARE(r.population.freeElectrons[2], 6.26658);
+        QCOMPARE(r.population.mulliken.size(), 9);
         // Open shell: the valency is more than the sum of the bond indices.
         r = readResult(dir.filePath("oh_mulliken.out"));
-        QCOMPARE(r.properties["bond_indices"].toArray(),
-                 (QJsonArray{QJsonObject{{"a", 1}, {"b", 2}, {"value", 0.79181}}}));
-        QCOMPARE(r.properties["valency"].toArray(), (QJsonArray{1.79514, 0.79287}));
-        QCOMPARE(r.properties["free_electrons"].toArray(), (QJsonArray{7.61019, -0.19381}));
+        QCOMPARE(r.population.bondIndices, (QVector<ResultBondIndex>{{1, 2, 0.79181}}));
+        QCOMPARE(r.population.valency, (QVector<double>{1.79514, 0.79287}));
+        QCOMPARE(r.population.freeElectrons, (QVector<double>{7.61019, -0.19381}));
         QCOMPARE(index(readResult(dir.filePath("water_properties.out")), 2, 3), -0.00026);
         // A matrix or a table that the log ends in is not read; an earlier complete one stays, and a
         // later complete one replaces it.
@@ -1026,16 +996,16 @@ class ResultReadersTest : public QObject, ResultFiles {
             return text.left(at);
         };
         r = readResult(save("bonds-cut.out", cut("  1- 9   0.00972")));
-        QVERIFY(!r.properties.contains("bond_indices") && !r.properties.contains("valency"));
-        QCOMPARE(r.properties["mulliken"].toArray().size(), 9);
+        QVERIFY(!r.population.hasBondIndices && r.population.valency.isEmpty());
+        QCOMPARE(r.population.mulliken.size(), 9);
         r = readResult(save("bonds-cut-row.out", cut("  9- 2   0.01327")));
-        QVERIFY(!r.properties.contains("bond_indices"));
+        QVERIFY(!r.population.hasBondIndices);
         // Eight rows of eight columns are no matrix of eight atoms without the list after them.
         r = readResult(save("bonds-cut-eight.out", cut("  9- 1   0.00972")));
-        QVERIFY(!r.properties.contains("bond_indices"));
+        QVERIFY(!r.population.hasBondIndices);
         r = readResult(save("valency-cut.out", cut("     9  H       0.96387")));
-        QCOMPARE(r.properties["bond_indices"].toArray().size(), 36);
-        QVERIFY(!r.properties.contains("valency") && !r.properties.contains("free_electrons"));
+        QCOMPARE(r.population.bondIndices.size(), 36);
+        QVERIFY(r.population.valency.isEmpty() && r.population.freeElectrons.isEmpty());
         const QString water = "          ----- Bond indices -----\n"
                               "  1- 1   0.00000  1- 2   %1  1- 3   0.82927\n"
                               "  2- 1   %1  2- 2   0.00000  2- 3  -0.00026\n"
@@ -1044,7 +1014,7 @@ class ResultReadersTest : public QObject, ResultFiles {
         r = readResult(save("bonds-twice.out", "NWChem\n" + water.arg("0.80000") + water.arg("0.90000") +
                                                    "          ----- Bond indices -----\n"
                                                    "  1- 1   0.00000  1- 2   0.70000  1- 3   0.82927\n"));
-        QCOMPARE(r.properties["bond_indices"].toArray().size(), 3);
+        QCOMPARE(r.population.bondIndices.size(), 3);
         QCOMPARE(index(r, 1, 2), 0.9);
         // From the 100th atom on NWChem prints "**" for the numbers: 101 atoms, where each pair has
         // the index (a + b) / 1000, are read by their places.
@@ -1064,23 +1034,23 @@ class ResultReadersTest : public QObject, ResultFiles {
             return text + "\n Large bond indices\n";
         };
         r = readResult(save("bonds-101.out", matrix(101, [](int a, int b) { return (a + b) / 1000.; })));
-        QCOMPARE(r.properties["bond_indices"].toArray().size(), 101 * 100 / 2);
+        QCOMPARE(r.population.bondIndices.size(), 101 * 100 / 2);
         QCOMPARE(index(r, 1, 2), 0.003);
         QCOMPARE(index(r, 99, 100), 0.199);
         QCOMPARE(index(r, 100, 101), 0.201);
-        QCOMPARE(r.properties["bond_indices"].toArray().last().toObject()["a"].toInt(), 100);
+        QCOMPARE(r.population.bondIndices.last().a, 100);
         // More pairs than are kept (201 atoms: 20100): only the bonds, here of neighbours in a chain,
         // and how many pairs were left out.
         r = readResult(
             save("bonds-201.out", matrix(201, [](int a, int b) { return b == a + 1 ? 1.5 : 0.001; })));
-        QCOMPARE(r.properties["bond_indices"].toArray().size(), 200);
-        QCOMPARE(r.properties["bond_indices_omitted"].toInt(), 20100 - 200);
+        QCOMPARE(r.population.bondIndices.size(), 200);
+        QCOMPARE(r.population.bondIndicesOmitted, qint64(20100 - 200));
         QCOMPARE(index(r, 200, 201), 1.5);
         // A matrix whose rows do not go on as counted is not NWChem's.
         r = readResult(save("bonds-odd.out", "NWChem\n          ----- Bond indices -----\n"
                                              "  1- 1   0.00000  1- 2   0.80000\n"
                                              "  3- 1   0.80000  3- 2   0.00000\n\n"));
-        QVERIFY(!r.properties.contains("bond_indices"));
+        QVERIFY(!r.population.hasBondIndices);
     }
     void calculationEnergyByTask() {
         // Optimization, then numerical frequencies: the displaced structures' energies come last.
@@ -1095,15 +1065,15 @@ class ResultReadersTest : public QObject, ResultFiles {
                             "                                NWChem Input Module\n";
         auto r = readResult(save("frequencies.out", log));
         QCOMPARE(r.energies.last().hartree, -76.4299);
-        auto energy = r.properties["final_energy"].toObject();
-        QCOMPARE(energy["hartree"].toDouble(), -76.43);
-        QCOMPARE(energy["method"].toString(), "DFT");
-        QCOMPARE(energy["source"].toString(), "frequency_reference");
+        QVERIFY(r.finalEnergy.has_value());
+        QCOMPARE(r.finalEnergy->hartree, -76.43);
+        QCOMPARE(r.finalEnergy->method, QString("DFT"));
+        QVERIFY(r.finalEnergy->source == ResultEnergySource::FrequencyReference);
         // An energy task after it (e.g. a second level) is the calculation's energy again.
         r = readResult(save("followup.out", log + "         Total CCSD(T) energy:    -76.30\n"));
-        energy = r.properties["final_energy"].toObject();
-        QCOMPARE(energy["hartree"].toDouble(), -76.30);
-        QCOMPARE(energy["source"].toString(), "final");
+        QVERIFY(r.finalEnergy.has_value());
+        QCOMPARE(r.finalEnergy->hartree, -76.30);
+        QVERIFY(r.finalEnergy->source == ResultEnergySource::Final);
     }
     void typedProperties() {
         // What several views read of the properties, as typed values: from real logs,
@@ -1114,40 +1084,41 @@ class ResultReadersTest : public QObject, ResultFiles {
         QCOMPARE(energy->hartree, -74.965901191753);
         QCOMPARE(energy->method, QString("SCF"));
         QVERIFY(energy->source == ResultEnergySource::FrequencyReference);
-        QCOMPARE(energy->stored, optimized.properties["final_energy"].toObject());
+        QCOMPARE(resultFinalEnergyJson(*energy), resultPropertiesJson(optimized)["final_energy"].toObject());
         QVERIFY(resultOptimizationConverged(optimized) == std::optional<bool>(true));
         const auto dipole = resultDipole(optimized);
         QVERIFY(dipole.has_value());
         QVERIFY(dipole->au == Vec(0, 0, -0.672449));
-        QCOMPARE(dipole->debye, optimized.properties["dipole"].toObject()["debye"].toDouble());
+        QCOMPARE(dipole->debye, optimized.dipole->debye);
         QVERIFY(std::abs(dipole->debye - 1.709195) < 1e-6);
-        QCOMPARE(Document::fromXyz(dipole->geometry).atomCount(), 3);
+        const Document *dipoleGeom = resultDipoleGeometry(optimized);
+        QVERIFY(dipoleGeom != nullptr);
+        QCOMPARE(dipoleGeom->atomCount(), 3);
         const auto dimer = readResult(root + "water_dimer_bsse.out");
         QVERIFY(resultFinalEnergy(dimer)->source == ResultEnergySource::BsseCorrected);
-        QCOMPARE(resultFinalEnergy(dimer)->hartree,
-                 dimer.properties["bsse"].toObject()["corrected"].toDouble());
+        QCOMPARE(resultFinalEnergy(dimer)->hartree, dimer.bsse->corrected);
         QVERIFY(!resultOptimizationConverged(dimer).has_value()); // A single point has no optimization.
         // and by their rules: nothing without the fact, and any other state or source is the plain one.
         ResultData r;
         QVERIFY(!resultFinalEnergy(r) && !resultOptimizationConverged(r) && !resultDipole(r));
-        r.properties["optimization"] = "not_converged";
+        r.optimization.converged = false;
         QVERIFY(resultOptimizationConverged(r) == std::optional<bool>(false));
-        r.properties["optimization"] = "converged";
+        r.optimization.converged = true;
         QVERIFY(*resultOptimizationConverged(r));
-        r.properties["final_energy"] = QJsonObject{{"hartree", -1.5}, {"method", "MP2"}, {"source", "final"}};
+        r.finalEnergy = ResultFinalEnergy{-1.5, "MP2", ResultEnergySource::Final};
         energy = resultFinalEnergy(r);
         QVERIFY(energy->source == ResultEnergySource::Final);
         QCOMPARE(energy->hartree, -1.5);
         QCOMPARE(energy->method, QString("MP2"));
         QCOMPARE(resultBriefSummary(r), QString("最適化: 収束 · E = −1.5 Eh（MP2）"));
-        r.properties["final_energy"] = QJsonObject{{"hartree", -2.}, {"method", "DFT"}};
+        r.finalEnergy = ResultFinalEnergy{-2., "DFT"};
         QVERIFY(resultFinalEnergy(r)->source == ResultEnergySource::Final);
-        r.properties["final_energy"] = QJsonObject();
+        r.finalEnergy.reset();
         QVERIFY(!resultFinalEnergy(r));
-        r.properties["dipole"] = QJsonObject{{"x", 1.}, {"y", -2.}, {"z", .5}, {"debye", 5.8}};
+        r.dipole = ResultDipole{Vec(1, -2, .5), 5.8};
         QVERIFY(resultDipole(r)->au == Vec(1, -2, .5));
         QCOMPARE(resultDipole(r)->debye, 5.8);
-        QVERIFY(resultDipole(r)->geometry.isEmpty());
+        QVERIFY(resultDipoleGeometry(r) == nullptr);
     }
     void transferAndBounds() {
         auto r = readResult(save("transfer.cube", cubeText()), .25);
@@ -1182,21 +1153,18 @@ class ResultReadersTest : public QObject, ResultFiles {
         const auto r = readResult(root + "water_raman.out");
         const auto file = readResult(root + "water_raman.normal");
         auto afterProperties = r;
-        auto finalEnergy = r.properties["final_energy"].toObject();
-        finalEnergy["source"] = "final";
-        afterProperties.properties["final_energy"] = finalEnergy;
+        afterProperties.finalEnergy->source = ResultEnergySource::Final;
         const auto record = energyRecord(afterProperties, r.frames.first().molecule, nwchemDefaults());
         QCOMPARE(record["geometry"].toString(), r.vibrationGeometry.xyz());
-        QCOMPARE(r.properties["raman"].toArray().size(), 3);
-        QCOMPARE(file.properties["raman"].toArray().size(), 3);
+        QCOMPARE(r.raman.size(), 3);
+        QCOMPARE(file.raman.size(), 3);
         for (int i = 0; i < 3; ++i) {
-            const auto peak = r.properties["raman"][i].toObject();
-            QVERIFY(peak.contains("mode"));
-            const int mode = peak["mode"].toInt();
-            QVERIFY(std::abs(r.modes[mode].frequency - peak["frequency"].toDouble()) < .02);
+            const auto &peak = r.raman[i];
+            QVERIFY(peak.mode.has_value());
+            const int mode = *peak.mode;
+            QVERIFY(std::abs(r.modes[mode].frequency - peak.frequency) < .02);
             QVERIFY(!r.modes[mode].displacement.isEmpty());
-            QVERIFY(std::abs(file.properties["raman"][i].toObject()["activity"].toDouble() -
-                             peak["activity"].toDouble()) < .001);
+            QVERIFY(std::abs(file.raman[i].activity - peak.activity) < .001);
         }
         const auto s = calculateSpectrum(r, {{"kind", "raman"}, {"width", 20}});
         QCOMPARE(s.sticks.size(), 3);
@@ -1477,7 +1445,7 @@ class ResultReadersTest : public QObject, ResultFiles {
                  "NWChem Nuclear Hessian and Frequency Analysis", "Total DFT energy = -75.9",
                  "NWChem Input Module", "Raman Analysis", "Total DFT energy = -75.8", "Total times cpu: 2s"})
             summary.add(line);
-        QCOMPARE(summary.energy()["hartree"].toDouble(), -76.);
+        QCOMPARE(summary.energy()->hartree, -76.);
     }
     void rigidModes() {
         ResultData r;
@@ -1512,12 +1480,12 @@ class ResultReadersTest : public QObject, ResultFiles {
         QCOMPARE(counts.significant, 1);
         QCOMPARE(resultImaginaryText(counts), QString("虚振動 2個（−10 cm⁻¹未満 1個）"));
         QCOMPARE(resultImaginaryText({}), QString("虚振動なし"));
-        r.properties["optimization"] = "converged";
+        r.optimization.converged = true;
         QCOMPARE(resultBriefSummary(r), QString("最適化: 収束 · 虚振動 2個（−10 cm⁻¹未満 1個）"));
         QCOMPARE(resultMessage(r), "status\n" + resultBriefSummary(r));
         QVERIFY(resultMessage(ResultData()).isEmpty());
         // The criteria in NWChem's order; the displacements are not judged at step 0.
-        const QJsonObject thresholds{{"gmax", 4.5e-4}, {"grms", 3e-4}, {"xmax", 1.8e-3}, {"xrms", 1.2e-3}};
+        const ResultThresholds thresholds{4.5e-4, 3e-4, 1.8e-3, 1.2e-3};
         ResultStep step{0, -76, 0, 4e-4, 2e-4, 0, 0, 0};
         auto criteria = resultCriteria(step, thresholds);
         QCOMPARE(QString(criteria[2].name), QString("Xrms"));
@@ -1526,7 +1494,8 @@ class ResultReadersTest : public QObject, ResultFiles {
         QVERIFY(!criteria[2].judged() && !criteria[3].judged() && !criteria[3].met());
         step.step = 1;
         QVERIFY(resultCriteria(step, thresholds)[3].met());
-        QVERIFY(!resultCriteria(step, {{"gmax", 4.5e-4}})[1].judged()); // No threshold printed for it.
+        QVERIFY(!resultCriteria(step, ResultThresholds{.gmax = 4.5e-4})[1]
+                     .judged()); // No threshold printed for it.
     }
     void animationLoadingRejectsChangedSources() {
         QTemporaryDir job;
@@ -1767,6 +1736,123 @@ class ResultReadersTest : public QObject, ResultFiles {
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, readResult(bad, .03, 0, 0));
         QVERIFY_THROWS_EXCEPTION(std::runtime_error,
                                  readResult(save("duplicate.molden", sample() + "3 1\n")));
+    }
+    void phase2TypedResultAndSpectrum() {
+        // Typed dipole/polarizability geometry resolution references frames directly without XYZ parsing.
+        const auto root = QString(FIXTURE_DIR) + "/nwchem/";
+        const auto opt = readResult(root + "water_optfreq.out");
+        QVERIFY(opt.dipole.has_value());
+        QVERIFY(opt.dipole->frameIndex.has_value());
+        QVERIFY(!opt.dipole->fallbackGeometry.has_value());
+        QCOMPARE(resultDipoleGeometry(opt), &opt.frames[*opt.dipole->frameIndex].molecule);
+        // Boundary JSON round-trip preserves all typed fields.
+        ResultData rebuilt;
+        rebuilt.frames = opt.frames;
+        applyResultPropertiesJson(rebuilt, resultPropertiesJson(opt));
+        QCOMPARE(rebuilt.finalEnergy, opt.finalEnergy);
+        QCOMPARE(rebuilt.optimization, opt.optimization);
+        QCOMPARE(rebuilt.dipole, opt.dipole);
+        QCOMPARE(rebuilt.thermochemistry, opt.thermochemistry);
+        // SpectrumKind / spectrumAxisMeta cover all 7 spectrum kinds cleanly.
+        for (const auto kind : {SpectrumKind::Nmr, SpectrumKind::Raman, SpectrumKind::Ord, SpectrumKind::Ecd,
+                                SpectrumKind::Epr, SpectrumKind::Ir, SpectrumKind::Uv}) {
+            const auto name = spectrumKindName(kind);
+            QCOMPARE(parseSpectrumKind(name), std::optional<SpectrumKind>(kind));
+            const auto meta = spectrumAxisMeta(kind);
+            QVERIFY(!meta.xUnit.isEmpty() && !meta.yUnit.isEmpty());
+        }
+        QVERIFY(!parseSpectrumKind(u"unknown").has_value());
+        QVERIFY(spectrumAxisMeta(SpectrumKind::Epr, false).yUnit !=
+                spectrumAxisMeta(SpectrumKind::Epr, true).yUnit);
+        // spectrumContributions returns clean empty results without throwing on missing sections.
+        const auto emptyContrib = spectrumContributions(ResultData());
+        QVERIFY(emptyContrib.isEmpty());
+        const auto ramanContrib = spectrumContributions(readResult(root + "water_raman.out"));
+        QVERIFY(ramanContrib.contains("ir") && ramanContrib.contains("raman"));
+        QCOMPARE(ramanContrib["raman"].toArray().size(), 3);
+    }
+    void phase2NwchemLogIsolationAndCodec() {
+        // 1. EPR and NMR parsers are completely decoupled: EPR hyperfine/g-shift + NMR in one log.
+        const QString combined = "NWChem\n" + geometry() +
+                                 "               ZORA NMR Hyperfine\n"
+                                 "      Atom:    1  O \n"
+                                 " Total hyperfine coupling tensor:\n"
+                                 "  isotropic    A(au)      1.0                           A(MHz)    100.0\n"
+                                 "      1.0 0.0 0.0   10.0 0.0 0.0\n"
+                                 "      0.0 1.0 0.0    0.0 20.0 0.0\n"
+                                 "      0.0 0.0 1.0    0.0 0.0 30.0\n"
+                                 "        Total g shift Tensor\n"
+                                 "      0.5 0.0 0.0\n"
+                                 "      0.0 0.5 0.0\n"
+                                 "      0.0 0.0 0.1\n\n"
+                                 "           isotropic =       0.3667\n"
+                                 "          anisotropy =       0.4000\n"
+                                 "Chemical Shielding Tensors (GIAO, in ppm)\n"
+                                 "      Atom:    2  H \n"
+                                 "           isotropic =      30.5000\n"
+                                 "          anisotropy =       8.1000\n"
+                                 " Total times  cpu: 1.0s wall: 1.0s\n";
+        const auto parsed = readResult(save("epr-then-nmr.out", combined));
+        QCOMPARE(parsed.epr.hyperfine.size(), 1);
+        QCOMPARE(parsed.epr.hyperfine[0].atom, 1);
+        QCOMPARE(parsed.epr.hyperfine[0].element, QString("O"));
+        QVERIFY(parsed.epr.gshiftPpt.has_value());
+        QCOMPARE(parsed.shielding.size(), 1); // g-shift's isotropic= did not leak into NMR shielding.
+        QCOMPARE(parsed.shielding[0].atom, 2);
+        QCOMPARE(parsed.shielding[0].isotropic, 30.5);
+
+        // 2. Malformed coordinate index (>maxAtoms) and Fortran '****' mode rows warn without crashing.
+        const QString malformed =
+            "NWChem\n" + geometry() +
+            " Output coordinates in angstroms\n\n No. Tag Charge X Y Z\n ---- ---- ------ ----- ----- -----\n"
+            " 999999999 O 8.0 0.0 0.0 0.0\n\n"
+            " (Projected Frequencies expressed in cm-1)\n"
+            " P.Frequency   ****   1600.00\n"
+            " P.Frequency   1600.00\n\n"
+            "  1  ****\n"
+            " Projected Infra Red Intensities\n"
+            "  mode  freq ||  au  debye  km/mol  rel\n"
+            "  999999 1600 || 0.1 0.2 **** 1.0\n"
+            " Total SCF energy = -76.0\n"
+            " Total times  cpu: 1.0s wall: 1.0s\n";
+        const auto safe = readResult(save("malformed-sections.out", malformed));
+        QCOMPARE(safe.frames.size(), 1);
+        QCOMPARE(safe.energies.size(), 1);
+        QCOMPARE(safe.energies[0].hartree, -76.0);
+        QVERIFY(safe.modes.isEmpty());
+        QVERIFY(!safe.warnings.isEmpty());
+
+        // 3. Lazy frame bond inference: intermediate trajectory frames defer inferBonds until requested.
+        const auto multi =
+            readResult(save("multi-frames.out", "NWChem\n" + geometry() + geometry() + geometry() +
+                                                    " Total times  cpu: 1.0s wall: 1.0s\n"));
+        QCOMPARE(multi.frames.size(), 3);
+        QVERIFY(!multi.frames[0].bondsInferred);
+        QVERIFY(multi.frames[0].molecule.bonds().isEmpty());
+        QVERIFY(multi.frames[2].bondsInferred);
+        QCOMPARE(multi.frames[2].molecule.bonds().size(), 2);
+        const auto inferredCopy = frameWithBonds(multi.frames[0]);
+        QCOMPARE(inferredCopy.bonds().size(), 2);
+        auto mutableMulti = multi;
+        ensureFrameBonds(mutableMulti.frames[0]);
+        QVERIFY(mutableMulti.frames[0].bondsInferred);
+        QCOMPARE(mutableMulti.frames[0].molecule.bonds().size(), 2);
+
+        // 4. Compact binary MolFormaResult9 round-trip preserves typed fields, bondsInferred & rejects v8.
+        const auto bin = files.filePath("phase2-v9.bin");
+        saveResultData(bin, parsed);
+        const auto roundTripped = loadResultData(bin);
+        QCOMPARE(roundTripped.epr, parsed.epr);
+        QCOMPARE(roundTripped.shielding, parsed.shielding);
+        QCOMPARE(roundTripped.frames.last().bondsInferred, true);
+        QCOMPARE(roundTripped.frames.last().molecule.toJson(), parsed.frames.last().molecule.toJson());
+        QByteArray legacyBytes;
+        QDataStream legacyOut(&legacyBytes, QIODevice::WriteOnly);
+        legacyOut.setVersion(QDataStream::Qt_6_4);
+        legacyOut << QString("MolFormaResult8");
+        const auto legacyFile = files.filePath("legacy-v8.bin");
+        writeFile(legacyFile, legacyBytes);
+        QVERIFY_THROWS_EXCEPTION(std::runtime_error, loadResultData(legacyFile));
     }
     void realAngularReferences() {
         const auto root = qEnvironmentVariable("MOLFORMA_MOLDEN_REFERENCES");

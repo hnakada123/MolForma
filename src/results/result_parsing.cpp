@@ -92,7 +92,7 @@ Atom atom(QString tag, const Vec &p) {
     a.position = p;
     return a;
 }
-void addFrame(ResultData &r, Document d, const QString &label) {
+void addFrame(ResultData &r, Document d, const QString &label, bool inferNow) {
     if (d.isEmpty() || d.atomCount() > maxAtoms || r.frames.size() >= maxFrames)
         fail(tr("構造数または原子数が対応範囲外です（2000構造・2000原子まで）。"));
     qsizetype total = d.atomCount();
@@ -100,8 +100,9 @@ void addFrame(ResultData &r, Document d, const QString &label) {
         total += frame.molecule.atomCount();
     if (total > 200000)
         fail(tr("構造列が大きすぎます（合計20万原子まで）。"));
-    d.inferBonds();
-    r.frames.append({std::move(d), label});
+    if (inferNow)
+        d.inferBonds();
+    r.frames.append({std::move(d), label, inferNow});
 }
 QByteArray boundedRead(const QString &path) {
     QFile f(path);

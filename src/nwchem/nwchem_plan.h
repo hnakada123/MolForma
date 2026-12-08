@@ -31,8 +31,7 @@ struct NwchemTaskStep {
     bool operator==(const NwchemTaskStep &) const = default;
 };
 // The tasks of a calculation in the order NWChem runs them, and which of them the input leaves out.
-// Validation compares the commands with a saved job; the input writer walks the generated steps with a
-// NwchemTaskCursor and writes no task that is not a step.
+// Projected directly from NwchemDeck (nwchem_deck.h) alongside the generated input text and outline.
 struct NwchemTaskPlan {
     QList<NwchemTaskStep> steps;
     int frequency = -1; // Which of the Main tasks (from 0) is sourced to numerical_frequencies.
@@ -42,24 +41,6 @@ struct NwchemTaskPlan {
 };
 // Requires valid setting types/ranges; callers validate before generating or comparing a plan.
 NwchemTaskPlan nwchemTaskPlan(const Document &document);
-// The input writer's place among the generated steps of a plan. Every task the writer writes is taken
-// here, in the plan's order; a writer that expects another phase than the plan, or leaves steps behind,
-// fails instead of writing other tasks than the plan's.
-class NwchemTaskCursor {
-  public:
-    explicit NwchemTaskCursor(NwchemTaskPlan plan);
-    const NwchemTaskPlan plan;
-    // Whether the next generated step is of this phase.
-    bool at(NwchemTaskPhase phase) const;
-    // The next generated step, which the writer expects in this phase.
-    const NwchemTaskStep &take(NwchemTaskPhase phase);
-    // The writer has written its last task: no generated step may be left.
-    void finish() const;
-
-  private:
-    qsizetype next = 0; // In plan.steps: a generated step, or their end.
-    void advance();
-};
 // What the input of a saved job says of its run, for the progress shown of it (a job made elsewhere has
 // no plan, and the additional input of any job is the user's text): its tasks in their order, in words
 // ("構造最適化", "振動数"), and the most steps its DRIVER takes (maxiter; 0 without a DRIVER block).

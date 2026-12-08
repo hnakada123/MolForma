@@ -53,7 +53,7 @@ GridValues cubeValues(ResultData &r, QString text) {
         d.addAtom(atom(symbol(integer(row[0], 1, elements().last().number)), point(row, 2, BohrToAngstrom)));
         number(row[1]); // Nuclear charge may differ from Z when an ECP is used.
     }
-    addFrame(r, d, tr("CUBE原子座標"));
+    addFrame(r, d, tr("CUBE原子座標"), true);
     // The values follow as whitespace-separated words (up to millions): read in place.
     const QStringView all(text);
     qsizetype at = stream.pos();

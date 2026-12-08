@@ -37,14 +37,14 @@ QString resultImaginaryText(const ResultModeCounts &counts) {
     return tr("%1（−10 cm⁻¹未満 %n個）", nullptr, counts.significant)
         .arg(tr("虚振動 %n個", nullptr, counts.imaginary));
 }
-std::array<ResultCriterion, 4> resultCriteria(const ResultStep &step, const QJsonObject &thresholds) {
+std::array<ResultCriterion, 4> resultCriteria(const ResultStep &step, const ResultThresholds &thresholds) {
     std::array<ResultCriterion, 4> criteria{{{"gmax", "Gmax", step.gmax},
                                              {"grms", "Grms", step.grms},
                                              {"xrms", "Xrms", step.xrms},
                                              {"xmax", "Xmax", step.xmax}}};
     for (auto &c : criteria) {
-        if (thresholds.contains(c.key))
-            c.threshold = thresholds[c.key].toDouble();
+        if (const auto t = thresholds.value(QString::fromLatin1(c.key)))
+            c.threshold = *t;
         c.measured = c.key[0] == 'g' || step.step > 0;
     }
     return criteria;
@@ -75,9 +75,8 @@ QVector<ResultTransition> resultTransitions(const ResultExcitation &state) {
 }
 int resultHomoNumber(const ResultData &data, const QString &spin) {
     const bool beta = spin == "beta";
-    const auto electrons = data.properties.value("tddft").toObject();
-    if (const auto count = electrons[beta ? "beta_electrons" : "alpha_electrons"]; count.isDouble())
-        return count.toInt();
+    if (data.tddft)
+        return beta ? data.tddft->betaElectrons : data.tddft->alphaElectrons;
     // The analysis lists the orbitals around the frontier: the last occupied one before an empty one.
     int homo = 0, lumo = 0;
     for (const auto &o : data.orbitals) {

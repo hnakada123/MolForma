@@ -11,6 +11,8 @@
 // Internal to src/nwchem: how the supervisor of a remote run and the probe of a destination talk to
 // that computer through the ssh and scp of this one.
 namespace mf::execution_detail {
+// Maximum bytes buffered from stdout or stderr of one remote ssh/scp invocation.
+inline constexpr qint64 maxRemoteReplyBytes = 16 * 1024 * 1024;
 // The folder of the jobs as the shell of that computer reads it: "~" is its home.
 QString remoteRoot(const QString &directory);
 // The markers around what a script prints (scriptStart, scriptEnd) and what stands between them
@@ -19,6 +21,10 @@ QString newNonce();
 std::optional<QByteArray> answer(const QByteArray &out, const QString &nonce);
 QString scriptStart(const QString &nonce);
 QString scriptEnd(const QString &nonce);
+// Prefix inserted at the start of every remote bash script so scheduler messages stay POSIX/English.
+inline QString localePreamble() {
+    return "export LC_ALL=C\n";
+}
 struct Reply {
     int code = -1;
     QByteArray out, err;
@@ -39,27 +45,25 @@ struct Reply {
     }
 };
 // Runs a program with its input and waits for its end, a time limit (milliseconds; 0: none) or
-// cancelled().
+// cancelled(). Caps buffered stdout/stderr at maxRemoteReplyBytes.
 Reply execute(const QString &program, const QStringList &arguments, const QByteArray &input, qint64 timeout,
               const std::function<bool()> &cancelled);
 QStringList sshOptions();
-// The arguments of ssh for a script that comes on its standard input.
+// The arguments of ssh for a script that comes on its standard input (always ends with "bash -l -s").
 QStringList sshArguments(const RemoteHost &host);
+// The arguments of scp for copying sources to target.
+QStringList scpArguments(const RemoteHost &host, const QStringList &sources, const QString &target);
 // The connection to a destination, through the ssh and scp of this computer.
 struct Connection {
     RemoteHost host;
     QString ssh = remoteProgram("ssh"), scp = remoteProgram("scp");
-    Reply run(const QString &script, qint64 timeout = 180000) const {
-        return execute(ssh, sshArguments(host), script.toUtf8(), timeout, {});
+    Reply run(const QString &script, qint64 timeout = 180000,
+              const std::function<bool()> &cancelled = {}) const {
+        return execute(ssh, sshArguments(host), (localePreamble() + script).toUtf8(), timeout, cancelled);
     }
     Reply copy(const QStringList &sources, const QString &target,
                const std::function<bool()> &cancelled) const {
-        auto arguments = sshOptions();
-        // Without -q, which would hide why ssh failed; scp shows no progress without a terminal.
-        arguments << "-r" << "-p";
-        if (host.port)
-            arguments << "-P" << QString::number(host.port);
-        return execute(scp, arguments << "--" << sources << target, {}, 0, cancelled);
+        return execute(scp, scpArguments(host, sources, target), {}, 0, cancelled);
     }
     QString remote(const QString &path) const {
         return host.host + ':' + path;

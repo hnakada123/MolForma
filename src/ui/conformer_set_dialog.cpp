@@ -3,6 +3,7 @@
 #include "editing/coordinates.h"
 #include "foundation/files.h"
 #include "foundation/i18n.h"
+#include "nwchem/history.h"
 #include "ui/editor_context.h"
 #include "ui/figure_export.h"
 #include "ui/result_charts.h"
@@ -157,17 +158,7 @@ ConformerOptions ConformerSetDialog::options() const {
             frequencies->isChecked(),
             {frequencyScale->value(), entropyModel->currentData().toString(), entropyCutoff->value()}};
 }
-void ConformerSetDialog::setConformers(const Document &base, const QVector<Conformer> &conformers) {
-    const QSignalBlocker block(model);
-    model.setConformers(base, conformers);
-    setSpecification(model.specification());
-}
-QJsonObject ConformerSetDialog::specification() const {
-    return model.specification();
-}
-void ConformerSetDialog::setSpecification(const QJsonObject &p) {
-    const QSignalBlocker block(model);
-    model.setSpecification(p);
+void ConformerSetDialog::syncOptionControls() {
     const auto &o = model.options();
     const QSignalBlocker bm(metric), bt(temperature), br(tolerance), bs(frequencyScale), be(entropyModel),
         bc(entropyCutoff), bf(frequencies);
@@ -178,6 +169,20 @@ void ConformerSetDialog::setSpecification(const QJsonObject &p) {
     frequencyScale->setValue(o.thermal.scale);
     entropyModel->setCurrentIndex(entropyModel->findData(o.thermal.model));
     entropyCutoff->setValue(o.thermal.cutoff);
+}
+void ConformerSetDialog::setConformers(const Document &base, const QVector<Conformer> &conformers) {
+    const QSignalBlocker block(model);
+    model.setConformers(base, conformers);
+    syncOptionControls();
+    refresh();
+}
+QJsonObject ConformerSetDialog::specification() const {
+    return model.specification();
+}
+void ConformerSetDialog::setSpecification(const QJsonObject &p) {
+    const QSignalBlocker block(model);
+    model.setSpecification(p);
+    syncOptionControls();
     refresh();
 }
 void ConformerSetDialog::checkMolecule() const {
@@ -214,15 +219,17 @@ void ConformerSetDialog::refresh() {
     const auto &entries = model.entries();
     table->setRowCount(entries.size());
     for (int i = 0; i < entries.size(); ++i) {
-        const auto row = entries[i].toObject();
-        const auto result = row["result"].toObject();
+        const auto &row = entries[i];
+        const auto &result = row.result;
+        const QString statusText = !row.error.isEmpty() ? row.error
+                                   : row.state          ? historyStatus(*row.state)
+                                   : row.job.isEmpty()  ? tr("未登録")
+                                                        : tr("登録済み");
         const QStringList cells{
             "",
-            row["name"].toString(),
-            row.contains("force_field_kcal") ? QString::number(row["force_field_kcal"].toDouble(), 'g', 8)
-                                             : "—",
-            row["error"].toString(
-                row["state"].toString(row["job"].toString().isEmpty() ? tr("未登録") : tr("登録済み"))),
+            row.name,
+            row.forceFieldKcal ? QString::number(*row.forceFieldKcal, 'g', 8) : "—",
+            statusText,
             result.isEmpty() ? "—" : QString::number(result["energy_hartree"].toDouble(), 'g', 14),
             result["imaginary"].isDouble() ? QString::number(result["imaginary"].toInt()) : "—",
             "—",
@@ -230,14 +237,14 @@ void ConformerSetDialog::refresh() {
             "—"};
         for (int column = 0; column < cells.size(); ++column) {
             auto *item = new QTableWidgetItem(cells[column]);
-            item->setToolTip(column == 2   ? row["force_field"].toString()
-                             : column == 3 ? row["job"].toString() + '\n' + cells[column]
+            item->setToolTip(column == 2   ? row.forceField
+                             : column == 3 ? row.job + '\n' + cells[column]
                                            : cells[column]);
             if (column != 1)
                 item->setFlags(item->flags() & ~Qt::ItemIsEditable);
             if (column == 0) {
                 item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
-                item->setCheckState(row["selected"].toBool() ? Qt::Checked : Qt::Unchecked);
+                item->setCheckState(row.selected ? Qt::Checked : Qt::Unchecked);
             }
             table->setItem(i, column, item);
         }

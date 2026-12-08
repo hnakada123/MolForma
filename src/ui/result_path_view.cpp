@@ -83,7 +83,7 @@ void ResultPathView::setResult(const ResultData &data) {
     const auto &points = shownPath.points;
     const auto kind = shownPath.kind;
     const bool plane = shownPath.plane;
-    const auto neb = data.properties.value("neb").toObject(); // The state of the NEB, for the note.
+    const auto &neb = data.neb; // The state of the NEB, for the note.
     QString xLabel, yLabel;
     if (kind == ResultPathKind::Scan) {
         const auto axis = [](const QString &coordinate) {
@@ -148,17 +148,16 @@ void ResultPathView::setResult(const ResultData &data) {
                                                           : tr("IRC（遷移状態基準）"),
                             xLabel, "ΔE / kcal mol⁻¹", {{tr("エネルギー"), curve, ChartTone::Accent}});
     QString note;
-    if (!neb.isEmpty()) {
-        const auto steps = neb["steps"].toArray();
-        const auto last = steps.isEmpty() ? QJsonObject() : steps.last().toObject();
-        const auto thresholds = neb["thresholds"].toObject();
-        note = tr("ステップ %1 の経路").arg(neb["iteration"].toInt());
-        if (neb.contains("converged"))
-            note += neb["converged"].toBool() ? tr("（収束）") : tr("（未収束）");
-        if (!last.isEmpty() && thresholds.contains("gmax"))
+    if (neb) {
+        note = tr("ステップ %1 の経路").arg(neb->iteration);
+        if (neb->converged)
+            note += *neb->converged ? tr("（収束）") : tr("（未収束）");
+        if (!neb->steps.isEmpty() && neb->thresholds.gmax) {
+            const auto &last = neb->steps.last();
             note += tr("。最後のステップのGmax %1（閾値 %2）、Grms %3（閾値 %4）")
-                        .arg(shownReal(last["gmax"].toDouble()), shownReal(thresholds["gmax"].toDouble()),
-                             shownReal(last["grms"].toDouble()), shownReal(thresholds["grms"].toDouble()));
+                        .arg(shownReal(last.gmax), shownReal(*neb->thresholds.gmax), shownReal(last.grms),
+                             shownReal(neb->thresholds.grms.value_or(0)));
+        }
         note += tr("。最高点の構造から遷移状態探索へ進めます。");
     }
     pathNote->setText(note);

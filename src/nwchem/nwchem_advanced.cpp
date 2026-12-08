@@ -2,7 +2,8 @@
 #include "nwchem/nwchem_advanced.h"
 #include "foundation/i18n.h"
 #include "model/numbers.h"
-#include "nwchem/input_builder.h"
+#include "nwchem/nwchem_config.h"
+#include "nwchem/nwchem_deck.h"
 #include "nwchem/nwchem_output.h"
 #include <QHash>
 #include <QJsonDocument>
@@ -352,17 +353,18 @@ QVector<NwchemChoice> nwchemAdvancedGroups() {
         {"files", tr("軌道・ファイル")},     {"visualization", tr("可視化ファイル出力（CUBE / MOLDEN）")}};
 }
 QJsonObject nwchemAdvanced(const Document &d) {
-    return d.data()["nwchem"].toObject()["advanced"].toObject();
+    return nwchemConfig(d).advanced.rawOverrides;
 }
 bool nwchemAdvancedApplies(const AdvancedOption &o, const Document &d) {
-    return nwchemScopeApplies(o.scope, nwchemSettings(d), &d) &&
-           (!o.condition || o.condition(nwchemAdvanced(d)));
+    const auto &cfg = nwchemConfig(d);
+    return nwchemScopeApplies(o.scope, cfg, &d) && (!o.condition || o.condition(cfg.advanced.rawOverrides));
 }
 QString nwchemAdvancedScope(const AdvancedOption &o) {
     return o.scopeText.isEmpty() ? nwchemScopeText(o.scope) : o.scopeText;
 }
 QString nwchemAdvancedDefault(const AdvancedOption &o, const Document &d) {
-    const auto s = nwchemSettings(d);
+    const auto &cfg = nwchemConfig(d);
+    const auto &s = cfg.raw;
     const auto label = [](const QString &key, const QString &value) {
         for (const auto &c : nwchemChoices(key))
             if (c.value == value)
@@ -373,10 +375,10 @@ QString nwchemAdvancedDefault(const AdvancedOption &o, const Document &d) {
         const auto threshold = nwchemScfThreshold(s);
         return tr("%1（SCF収束: %2）")
             .arg(threshold.isEmpty() ? tr("NWChem既定") : threshold,
-                 label("scf_convergence", s["scf_convergence"].toString()));
+                 label("scf_convergence", cfg.scfConvergence));
     }
     if (o.key == "corr_freeze")
-        return s["freeze_core"].toBool() ? tr("atomic（内殻凍結）") : tr("0（凍結なし）");
+        return cfg.freezeCore ? tr("atomic（内殻凍結）") : tr("0（凍結なし）");
     // NWChem's DRIVER criteria for the keyword MolForma writes (default, tight, loose).
     static const QHash<QString, std::array<const char *, 4>> criteria{
         {"default", {"0.00045", "0.0003", "0.0018", "0.0012"}},
@@ -384,12 +386,12 @@ QString nwchemAdvancedDefault(const AdvancedOption &o, const Document &d) {
         {"loose", {"0.0045", "0.003", "0.018", "0.012"}}};
     static const QStringList driver{"driver_gmax", "driver_grms", "driver_xmax", "driver_xrms"};
     if (const int index = driver.indexOf(o.key); index >= 0) {
-        const auto convergence = s["opt_convergence"].toString();
+        const auto &convergence = cfg.optConvergence;
         if (criteria.contains(convergence))
             return tr("%1（最適化収束: %2）")
                 .arg(QString(criteria[convergence][index]), label("opt_convergence", convergence));
     }
-    const bool dft = NwchemCalculation(s).dft();
+    const bool dft = cfg.calculation().dft();
     if (o.key == "driver_eprec")
         return dft ? tr("5e-6（DFT）") : "1e-7";
     if (o.key == "freq_fd_delta")
@@ -400,7 +402,7 @@ QString nwchemAdvancedDefault(const AdvancedOption &o, const Document &d) {
     return number && o.group != "visualization" ? tr("%1（NWChem既定）").arg(o.defaultText) : o.defaultText;
 }
 QString nwchemAdvancedBlock(const AdvancedOption &o, const Document &d) {
-    const NwchemCalculation calculation(nwchemSettings(d));
+    const auto calculation = nwchemConfig(d).calculation();
     if (o.key.startsWith("vectors_"))
         return calculation.dft() ? "dft" : "scf";
     if (o.key == "driver_cartesian")
@@ -580,11 +582,12 @@ QString nwchemAdvancedNumber(const Document &d, const QString &key, const QStrin
     const auto a = nwchemAdvanced(d);
     return a.contains(key) ? number(a[key].toDouble()) : fallback;
 }
-NwchemGeneratedInput nwchemAdvancedLines(const Document &d, const QString &group) {
-    const auto a = nwchemAdvanced(d), s = nwchemSettings(d);
-    NwchemInputBuilder output;
+QVector<DeckLine> nwchemAdvancedDeckLines(const Document &d, const QString &group) {
+    const auto &cfg = nwchemConfig(d);
+    const auto &a = cfg.advanced.rawOverrides;
+    QVector<DeckLine> lines;
     for (const auto &o : nwchemAdvancedOptions()) {
-        if (o.group == "visualization" || o.group != group || !a.contains(o.key) ||
+        if (o.group == "visualization" || o.group == "files" || o.group != group || !a.contains(o.key) ||
             !nwchemAdvancedApplies(o, d))
             continue;
         if (!nwchemAdvancedError(o, a[o.key]).isEmpty())
@@ -594,20 +597,16 @@ NwchemGeneratedInput nwchemAdvancedLines(const Document &d, const QString &group
         QString text;
         if (o.kind == AdvancedKind::Flag) {
             if (a[o.key].toBool())
-                text += "  " + o.keyword + '\n';
+                text = "  " + o.keyword;
         } else if (o.kind == AdvancedKind::Temperatures)
-            text += "  temp " + QString::number(a[o.key].toArray().size()) + ' ' +
-                    nwchemAdvancedText(a[o.key]) + '\n';
-        else if (o.kind == AdvancedKind::Path)
-            text += "  " + o.keyword + ' ' + a[o.key].toString() + '\n'; // Startup directories only.
+            text =
+                "  temp " + QString::number(a[o.key].toArray().size()) + ' ' + nwchemAdvancedText(a[o.key]);
         else if (o.key == "scf_solver")
-            text += "  diis\n";
+            text = "  diis";
         else
-            text += "  " + o.keyword + ' ' + nwchemAdvancedText(a[o.key]) + '\n';
-        if (group == "files")
-            output.advancedBlock(o.keyword, text, {o.key}, group);
-        else
-            output.sourced(text, {o.key}, true);
+            text = "  " + o.keyword + ' ' + nwchemAdvancedText(a[o.key]);
+        if (!text.isEmpty())
+            lines << DeckLine{text, true, false, {o.key}};
     }
     if (group == "vectors") {
         const auto guess = a["vectors_guess"].toString();
@@ -617,14 +616,40 @@ NwchemGeneratedInput nwchemAdvancedLines(const Document &d, const QString &group
         if (a.contains("vectors_output"))
             line += " output \"" + a["vectors_output"].toString() + "\"";
         if (!line.isEmpty())
-            output.sourced("  vectors" + line + '\n', {"vectors_guess", "vectors_input", "vectors_output"},
-                           true);
+            lines << DeckLine{
+                "  vectors" + line, true, false, {"vectors_guess", "vectors_input", "vectors_output"}};
     }
-    if (group == "frequency" && a["freq_animate"].toBool())
-        output.sourced("  animate\n  filename " + s["start"].toString() + "_vib\n", {"freq_animate"}, true);
-    if (group == "driver" && a["driver_xyz"].toBool())
-        output.sourced("  xyz " + s["start"].toString() + "_opt\n", {"driver_xyz"}, true);
-    return output.result;
+    if (group == "frequency" && cfg.advanced.frequency.animate) {
+        lines << DeckLine{"  animate", true, false, {"freq_animate"}}
+              << DeckLine{"  filename " + cfg.start + "_vib", true, false, {"freq_animate"}};
+    }
+    if (group == "driver" && cfg.advanced.driver.xyz)
+        lines << DeckLine{"  xyz " + cfg.start + "_opt", true, false, {"driver_xyz"}};
+    return lines;
+}
+QVector<DeckBlock> nwchemAdvancedFileBlocks(const Document &d) {
+    const auto &a = nwchemConfig(d).advanced.rawOverrides;
+    QVector<DeckBlock> blocks;
+    for (const auto &o : nwchemAdvancedOptions()) {
+        if (o.group != "files" || !a.contains(o.key) || !nwchemAdvancedApplies(o, d))
+            continue;
+        if (!nwchemAdvancedError(o, a[o.key]).isEmpty())
+            fail(tr("不正なNWChem詳細設定: %1").arg(o.key));
+        if (!o.written)
+            continue;
+        QString text;
+        if (o.kind == AdvancedKind::Flag) {
+            if (a[o.key].toBool())
+                text = "  " + o.keyword;
+        } else if (o.kind == AdvancedKind::Path)
+            text = "  " + o.keyword + ' ' + a[o.key].toString();
+        else
+            text = "  " + o.keyword + ' ' + nwchemAdvancedText(a[o.key]);
+        if (!text.isEmpty())
+            blocks << DeckBlock{
+                .keyword = o.keyword, .group = "files", .lines = {DeckLine{text, true, false, {o.key}}}};
+    }
+    return blocks;
 }
 QJsonObject nwchemAdvancedPreset(const QJsonObject &settings) {
     QJsonObject result;

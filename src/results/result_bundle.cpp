@@ -47,11 +47,7 @@ QByteArray unchangedFile(const QString &path, const QString &stamp) {
 }
 } // namespace
 std::optional<NmrDisplay> resultNmrDisplay(const ResultData &result) {
-    if (!result.properties.contains("nmr_display"))
-        return std::nullopt;
-    const auto display = result.properties["nmr_display"].toObject();
-    return NmrDisplay{display["references"].toObject(), display["parameters"].toObject(),
-                      display["reference_name"].toString(), display["automatic_width"].toBool(true)};
+    return result.nmrDisplay;
 }
 QJsonObject resultSpectrumParameters(const ResultData &result, const QJsonObject &overrides) {
     const auto display = resultNmrDisplay(result);
@@ -76,7 +72,7 @@ ResultData readResultBundle(const QByteArray &bytes, const QString &source) {
     const auto bundle = envelope(bytes);
     auto result = readEntry(bundle["result"].toObject());
     result.source = source;
-    result.properties["result_bundle"] = QJsonObject{{"name", entryName(bundle["result"].toObject())}};
+    result.bundleName = entryName(bundle["result"].toObject());
     if (bundle.contains("nmr")) {
         if (!bundle["nmr"].isObject())
             fail(tr("結果ファイルのNMR表示条件が不正です。"));
@@ -93,9 +89,8 @@ ResultData readResultBundle(const QByteArray &bytes, const QString &source) {
             values = reference["shieldings"].toObject();
             name = tr("手入力の基準値");
         }
-        for (const auto &value : result.properties["shielding"].toArray()) {
-            const auto element = value.toObject()["element"].toString();
-            const auto key = element == "H" ? "1H" : element == "C" ? "13C" : "";
+        for (const auto &s : result.shielding) {
+            const auto key = s.element == "H" ? "1H" : s.element == "C" ? "13C" : "";
             if (*key && (!values[key].isDouble() || !std::isfinite(values[key].toDouble())))
                 fail(tr("NMR結果の保存には、含まれる¹H・¹³Cそれぞれの基準値が必要です。TMSログを読み込んでく"
                         "ださい。"));
@@ -111,17 +106,11 @@ ResultData readResultBundle(const QByteArray &bytes, const QString &source) {
             fail(tr("測定周波数は10〜2000 MHzにしてください。"));
         if (!parameters.contains("width"))
             parameters["width"] = .05;
-        result.properties["nmr_display"] =
-            QJsonObject{{"references", values},
-                        {"reference_name", name},
-                        {"parameters", parameters},
-                        {"automatic_width", nmr["automatic_width"].toBool(true)}};
+        result.nmrDisplay = NmrDisplay{values, parameters, name, nmr["automatic_width"].toBool(true)};
         parameters = resultSpectrumParameters(result);
         calculateSpectrum(result,
                           parameters); // Reject invalid presets rather than silently drawing another chart.
-        auto display = result.properties["nmr_display"].toObject();
-        display["parameters"] = parameters;
-        result.properties["nmr_display"] = display;
+        result.nmrDisplay->parameters = parameters;
     }
     return result;
 }
@@ -133,13 +122,13 @@ void saveResultBundle(const QString &path, const ResultData &result, const Resul
          QFileInfo(path).absoluteFilePath() == QFileInfo(request.referencePath).absoluteFilePath()))
         fail(tr("元のログとは別のファイル名で保存してください。"));
     const auto bytes = unchangedFile(result.source, request.sourceStamp);
-    auto bundle = result.properties.contains("result_bundle")
+    auto bundle = result.bundleName
                       ? envelope(bytes)
                       : QJsonObject{{"format", "molforma-result"},
                                     {"version", 1},
                                     {"result", QJsonObject{{"name", QFileInfo(result.source).fileName()},
                                                            {"text", QString::fromUtf8(bytes)}}}};
-    if (result.properties.contains("shielding")) {
+    if (!result.shielding.isEmpty()) {
         QJsonObject reference;
         if (!request.referencePath.isEmpty()) {
             const auto text = unchangedFile(request.referencePath, request.referenceStamp);

@@ -7,6 +7,7 @@
 #include "nwchem/execution_settings.h"
 #include "nwchem/job_script.h"
 #include "nwchem/nwchem_advanced.h"
+#include "nwchem/nwchem_config.h"
 #include "nwchem/nwchem_output.h"
 #include "nwchem/nwchem_restart.h"
 #include "nwchem/remote_host.h"
@@ -99,7 +100,7 @@ ExecutionPlan executionPlan(const Document &d, const QString &base, const QStrin
         if (local && (QFileInfo::exists(target) || QFileInfo(target).isSymLink()))
             fail(tr("可視化ファイルは既に存在します。別の計算名・出力名を指定してください: %1").arg(target));
         if (advanced["vectors_guess"] == "file" &&
-            target == resolved.data()["nwchem"].toObject()["advanced"].toObject()["vectors_input"].toString())
+            target == nwchemConfig(resolved).advanced.files.vectorsInput.value_or(QString()))
             fail(tr("可視化ファイルと入力movecsには別の保存先を指定してください。"));
     }
     const auto generated = generateNwchemInput(resolved);
@@ -120,6 +121,9 @@ ExecutionPlan executionPlan(const Document &d, const QString &base, const QStrin
         {"project_directory", QFileInfo(base).absoluteFilePath()},
         {"calculation", nwchemSettings(d)},
         {"formula", d.formula()},
+        {"charge", d.charge()},
+        {"multiplicity", d.multiplicity()},
+        {"signature", calculationSignature(d).toJson()},
         {"timeout_seconds", p.timeoutSeconds},
         {"input_sha256",
          QString::fromLatin1(

@@ -378,7 +378,7 @@ void SpectroscopyView::setResult(const ResultData &r) {
     {
         const QSignalBlocker block(nuclei);
         nuclei->setRowCount(0);
-        if (r.properties.contains("epr_gshift_ppt")) {
+        if (r.epr.gshiftPpt) {
             try {
                 const auto rows = eprNuclei(r);
                 nuclei->setRowCount(rows.size());
@@ -404,23 +404,23 @@ void SpectroscopyView::setResult(const ResultData &r) {
             }
         }
     }
-    if (r.properties.contains("shielding"))
+    if (!r.shielding.isEmpty())
         kind->setCurrentIndex(kind->findData("nmr"));
-    else if (r.properties.contains("raman"))
+    else if (!r.raman.isEmpty())
         kind->setCurrentIndex(kind->findData("raman"));
-    else if (!r.properties.contains("shielding") && r.properties.contains("epr_gshift_ppt"))
+    else if (r.epr.gshiftPpt)
         kind->setCurrentIndex(kind->findData("epr"));
-    else if (!r.properties.contains("shielding") && r.properties.contains("ecd"))
+    else if (!r.ecd.isEmpty())
         kind->setCurrentIndex(kind->findData("ecd"));
-    else if (!r.properties.contains("shielding") && r.properties.contains("ord"))
+    else if (!r.ord.isEmpty())
         kind->setCurrentIndex(kind->findData("ord"));
     stamp = resultSourceStamp(r.source);
-    if (changed && r.properties.contains("shielding")) {
+    if (changed && !r.shielding.isEmpty()) {
         bool hydrogen = false;
-        for (const auto &value : r.properties["shielding"].toArray())
-            hydrogen |= value.toObject()["element"] == "H";
+        for (const auto &s : r.shielding)
+            hydrogen |= s.element == "H";
         nucleus->setCurrentIndex(hydrogen ? 0 : 1);
-        coupling->setChecked(!r.properties["spinspin"].toArray().isEmpty());
+        coupling->setChecked(!r.spinspin.isEmpty());
         if (const auto display = resultNmrDisplay(r)) {
             setParameters(display->parameters);
             references = display->references;
@@ -461,7 +461,7 @@ void SpectroscopyView::refresh() {
         width->setValue(
             nmrDisplayWidth(nucleus->currentData().toString(), coupling->isChecked(), spectrometer->value()));
     }
-    const bool couplings = nmr && result.properties.contains("spinspin");
+    const bool couplings = nmr && !result.spinspin.isEmpty();
     form->setRowVisible(coupling, couplings);
     form->setRowVisible(spectrometer, couplings);
     spectrometer->setEnabled(coupling->isChecked());

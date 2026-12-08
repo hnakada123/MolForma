@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "nwchem/nwchem_plan.h"
-#include "foundation/error.h"
 #include "foundation/i18n.h"
-#include "nwchem/nwchem_advanced.h"
-#include "nwchem/nwchem_output.h"
-#include <utility>
+#include "nwchem/nwchem_config.h"
+#include "nwchem/nwchem_deck.h"
+#include "nwchem/nwchem_syntax.h"
 
 namespace mf {
 namespace nwchem_detail {
@@ -44,25 +43,7 @@ Document followupDocument(const Document &d) {
     return next;
 }
 } // namespace nwchem_detail
-using namespace nwchem_detail;
-namespace {
-// The tasks that write CUBE and MOLDEN files, as nwchemOutputLines takes them.
-QStringList outputTasks(const Document &d) {
-    const auto s = nwchemSettings(d), a = nwchemAdvanced(d);
-    QStringList tasks;
-    if (!a["cube_output"].toBool() && !a["molden_output"].toBool())
-        return tasks;
-    const NwchemCalculation calc(s);
-    const auto theory = calc.dft() ? QString("dft") : QString("scf");
-    if (calc.frequencies())
-        tasks << "task " + theory + " energy";
-    if (a["molden_output"].toBool())
-        tasks << "task " + theory + " property";
-    if (a["cube_output"].toBool())
-        tasks << "task dplot";
-    return tasks;
-}
-} // namespace
+
 QStringList NwchemTaskPlan::commands() const {
     QStringList all;
     for (const auto &step : steps)
@@ -76,105 +57,19 @@ QStringList NwchemTaskPlan::commands(NwchemTaskPhase phase) const {
             all << step.command;
     return all;
 }
-NwchemTaskCursor::NwchemTaskCursor(NwchemTaskPlan plan) : plan(std::move(plan)) {
-    advance();
-}
-void NwchemTaskCursor::advance() {
-    while (next < plan.steps.size() && !plan.steps[next].generated())
-        ++next;
-}
-bool NwchemTaskCursor::at(NwchemTaskPhase phase) const {
-    return next < plan.steps.size() && plan.steps[next].phase == phase;
-}
-const NwchemTaskStep &NwchemTaskCursor::take(NwchemTaskPhase phase) {
-    if (!at(phase))
-        fail("The NWChem input writer expects a task that the task plan does not have next.");
-    const auto &step = plan.steps[next++];
-    advance();
-    return step;
-}
-void NwchemTaskCursor::finish() const {
-    if (next < plan.steps.size())
-        fail("The NWChem input writer left out a task of the task plan: " + plan.steps[next].command);
-}
 NwchemTaskPlan nwchemTaskPlan(const Document &d) {
-    const auto s = nwchemSettings(d);
-    const NwchemCalculation calc(s);
-    const auto theory = theoryOf(s["method"].toString());
-    const auto restart = nwchemRestart(s);
-    using Phase = NwchemTaskPhase;
-    NwchemTaskPlan p;
-    const auto add = [&](Phase phase, const QString &command) { p.steps << NwchemTaskStep{phase, command}; };
-    for (const auto &line : nwchemTaskLines(s["extra_input"].toString())) // User text, never generated input.
-        add(Phase::Before, line);
-    if (!restart.active())
-        for (int i = 0; i < s["fragment_guess"].toArray().size(); ++i)
-            add(Phase::Fragments, QString("task %1 energy").arg(calc.dft() ? "dft" : "scf"));
-    if (calc.task == NwchemTask::Scan) {
-        const int count =
-            s["scan_steps"].toInt() * (s["scan2_atoms"].toArray().isEmpty() ? 1 : s["scan2_steps"].toInt());
-        for (int i = 0; i < count; ++i)
-            add(Phase::Main, "task " + theory + (calc.relaxedScan ? " optimize" : " energy"));
-    } else if (calc.task == NwchemTask::Irc)
-        add(Phase::Main, "task " + theory + " mepgs");
-    else if (calc.task == NwchemTask::Neb)
-        add(Phase::Main, "task " + theory + " neb");
-    else {
-        if (calc.optimization())
-            add(Phase::Main, "task " + (calc.dft() && s["tddft"].toBool() ? QString("tddft") : theory) +
-                                 (calc.saddle() ? " saddle" : " optimize"));
-        if (calc.frequencies()) {
-            p.frequency = int(p.commands(Phase::Main).size());
-            add(Phase::Main,
-                "task " + theory + " frequencies" +
-                    (nwchemNumericalFrequencies(d) && restart.mode != "reuse" ? " numerical" : ""));
-        } else if (calc.dft() && s["tddft"].toBool() && !calc.optimization())
-            add(Phase::Main, nwchemCubeGradient(d) ? "task tddft gradient" : "task tddft energy");
-        else if (!calc.optimization())
-            add(Phase::Main, "task " + theory + ' ' + s["task"].toString());
-    }
-    const auto last = s["followup"].toBool() ? followupDocument(d) : d;
-    const auto finalTheory = theoryOf(nwchemSettings(last)["method"].toString());
-    if (s["followup"].toBool())
-        add(Phase::Followup, "task " + finalTheory + " energy");
-    if (s["prop_mulliken"].toBool() || s["prop_nmr"].toBool() || s["prop_polarizability"].toBool() ||
-        s["prop_epr"].toBool())
-        add(Phase::Properties, "task " + finalTheory + " property");
-    if (s["prop_esp"].toBool())
-        add(Phase::Esp, "task esp");
-    for (const auto *key : {"prop_esp_grid", "prop_efield_grid"})
-        if (s[key].toBool())
-            add(Phase::Grids, "task " + finalTheory + " property");
-    for (const auto &task : outputTasks(last))
-        add(Phase::Output, task);
-    if (s["prop_raman"].toBool())
-        add(Phase::Raman, "task dft raman");
-    if (s["prop_ord"].toBool())
-        for (int i = 0; i < s["ord_points"].toInt(); ++i)
-            add(Phase::Ord, "task " + theory + " property");
-    if (s["prop_spinspin"].toBool())
-        add(Phase::SpinSpin, "task dft property");
-    for (const auto &line : nwchemTaskLines(s["extra_tasks"].toString()))
-        add(Phase::After, line);
-    if (restart.mode == "continue") {
-        // The tasks the other job finished begin with those of its additional input, which are not
-        // generated; the generated ones among them are those the input leaves out.
-        const auto done = restart.done.size() - p.commands(Phase::Before).size();
-        for (auto &step : p.steps)
-            if (step.generated() && p.finished < done) {
-                step.skipped = true;
-                ++p.finished;
-            }
-    }
-    return p;
+    const auto &cfg = nwchemConfig(d);
+    const auto resolved = resolveCalculation(d, cfg);
+    return projectTaskPlan(buildNwchemDeck(d, cfg, resolved, /*planOnly=*/true));
 }
 int nwchemInputDriverSteps(const QString &input) {
-    bool driver = false;
-    for (const auto &line : input.split('\n')) {
-        if (!line.isEmpty() && !line[0].isSpace())
-            driver = line == "driver";
-        else if (driver && line.trimmed().startsWith("maxiter "))
-            return line.trimmed().section(' ', 1, 1).toInt();
+    const auto parsed = parseNwchemInput(input);
+    for (const auto &node : parsed.nodes) {
+        if (!node.isBlock || node.block.keyword != "driver")
+            continue;
+        for (const auto &stmt : node.block.body)
+            if (stmt.keyword() == "maxiter" && stmt.tokens.size() >= 2)
+                return stmt.tokens[1].text.toInt();
     }
     return 0;
 }
@@ -198,12 +93,13 @@ QStringList nwchemInputStages(const QString &input) {
         return text ? tr(text) : operation;
     };
     QStringList result;
-    for (const auto &line : input.split('\n')) {
-        if (!line.startsWith("task "))
+    const auto parsed = parseNwchemInput(input);
+    for (const auto &node : parsed.nodes) {
+        if (node.isBlock || node.statement.keyword() != "task" || node.statement.tokens.size() < 2)
             continue;
-        const auto words = line.split(' ', Qt::SkipEmptyParts);
+        const auto words = node.statement.lowerWords();
         // "task dft optimize", "task esp", "task dplot", "task tddft energy".
-        const auto theory = words.value(1).toLower(), operation = words.value(2).toLower();
+        const auto theory = words.value(1), operation = words.value(2);
         if (theory == "tddft" && operation == "optimize")
             result << tr("励起状態の構造最適化（TDDFT）");
         else if (theory == "tddft")

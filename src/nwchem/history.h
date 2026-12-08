@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "model/document.h"
+#include "nwchem/nwchem_config.h"
 #include "nwchem/run_state.h"
 #include <QDateTime>
 #include <QDirIterator>
@@ -22,8 +23,10 @@ struct HistoryEntry {
     QDateTime created;
     QJsonObject manifest;
     QStringList warnings;
-    QString energyMethod;
+    QString energyMethod, energySource;
     std::optional<double> energy;
+    std::optional<int> charge, multiplicity;
+    std::optional<CalculationSignature> signature;
     qint64 seconds = -1;
     bool valid = false;
     bool orphaned = false; // Recorded as starting/running/stopping, but its process has ended.
@@ -32,9 +35,9 @@ QString historyRoot(const Document &document, const QString &baseDirectory);
 HistoryEntry readHistoryEntry(const QString &directory);
 // The state in words for details: "終了（コード0）", or whether an active record still runs.
 QString historyStatus(RunState status, bool owned = false, bool orphaned = false);
-// An energy method as shown: run.json keeps the mark of a counterpoise-corrected energy in Japanese
-// (see nwchemLogSummary).
-QString historyEnergyMethod(const QString &method);
+// An energy method as shown: v2 records store energy_source ("bsse_corrected") separately, while v1
+// records kept "・BSSE補正" on energy_method.
+QString historyEnergyMethod(const QString &method, const QString &source = {});
 // Energy of a whole NWChem log, read once when a run ends (run.json "summary"): that of the last
 // task with one, the reference structure's for a frequency task, the corrected one for BSSE.
 // {"energy", "energy_method", "energy_source": final|frequency_reference|bsse_corrected,
@@ -87,9 +90,12 @@ QString historyStateGroup(const HistoryEntry &entry, bool owned);
 // Whether a job can be the reference of ΔE: one that has ended, with an energy.
 bool historyReference(const HistoryEntry &entry);
 // What keeps the energy of a job from being compared with that of a reference job as ΔE: the first of
-// another composition (or an unknown one), method, basis or kind of energy.
-enum class HistoryDifference { None, Formula, Method, Basis, EnergyKind };
+// another composition, charge/multiplicity, method, basis, physical conditions or kind of energy.
+enum class HistoryDifference { None, Formula, ChargeMultiplicity, Method, Basis, Conditions, EnergyKind };
 HistoryDifference historyDifference(const HistoryEntry &entry, const HistoryEntry &reference);
+// The first differing physical condition between two signatures (entry's value, reference's value).
+QPair<QString, QString> historyConditionDifference(const CalculationSignature &entry,
+                                                   const CalculationSignature &reference);
 // That difference in words ("組成が基準と異なる", …); empty when they compare.
 QString historyIncomparable(const HistoryEntry &entry, const HistoryEntry &reference);
 // Why a job has no ΔE against the reference: it has not ended, it has no energy, or historyIncomparable.

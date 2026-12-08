@@ -12,67 +12,66 @@
 namespace mf {
 using namespace result_detail;
 namespace {
-QString solvationText(const QJsonObject &s) {
+QString solvationText(const std::optional<ResultSolvation> &s) {
+    if (!s)
+        return {};
     QStringList lines;
-    if (s.contains("smd_dg"))
+    if (s->smdDg)
         lines << tr("SMD溶媒和自由エネルギー（1 M基準）: %1 kcal/mol、溶液中の全自由エネルギー %2 Eh")
-                     .arg(fixed(s["smd_dg"].toDouble() * HartreeToKcal, 2), real(s["smd_total"].toDouble()));
-    else if (s.contains("gas") && s.contains("solution"))
+                     .arg(fixed(*s->smdDg * HartreeToKcal, 2), real(s->smdTotal.value_or(0)));
+    else if (s->gas && s->solution)
         lines << tr("COSMO溶媒和エネルギー（静電項、溶液 − 気相）: %1 kcal/mol")
-                     .arg(fixed((s["solution"].toDouble() - s["gas"].toDouble()) * HartreeToKcal, 2));
+                     .arg(fixed((*s->solution - *s->gas) * HartreeToKcal, 2));
     return lines.join('\n');
 }
 } // namespace
 QString resultPropertyLines(const ResultData &data) {
     QString text;
-    if (data.properties.contains("bsse")) {
-        const auto b = data.properties.value("bsse").toObject();
+    if (data.bsse) {
+        const auto &b = *data.bsse;
         text += tr("BSSE（counterpoise）補正: %1 kcal/mol、補正後 %2 Eh（補正前 %3 Eh）\n")
-                    .arg(fixed(b["error"].toDouble() * HartreeToKcal, 3), real(b["corrected"].toDouble()),
-                         real(b["supermolecular"].toDouble()));
-        if (b.contains("interaction"))
+                    .arg(fixed(b.error * HartreeToKcal, 3), real(b.corrected), real(b.supermolecular));
+        if (b.interaction)
             text += tr("相互作用エネルギー（単量体の和との差）: 補正後 %1 kcal/mol（補正前 %2 kcal/mol）\n")
-                        .arg(fixed(b["interaction"].toDouble() * HartreeToKcal, 3),
-                             fixed(b["interaction_uncorrected"].toDouble() * HartreeToKcal, 3));
+                        .arg(fixed(*b.interaction * HartreeToKcal, 3),
+                             fixed(b.interactionUncorrected.value_or(0) * HartreeToKcal, 3));
     }
-    if (const auto s = solvationText(data.properties.value("solvation").toObject()); !s.isEmpty())
+    if (const auto s = solvationText(data.solvation); !s.isEmpty())
         text += s + '\n';
-    if (data.properties.contains("polarizability")) {
-        const auto p = data.properties.value("polarizability").toObject();
+    if (data.polarizability) {
+        const auto &p = *data.polarizability;
         constexpr double BohrCubed = 0.1481847; // Å³ per a.u. of polarizability volume.
         text += tr("静的分極率: 等方 %1 a.u.（%2 Å³）、異方性 %3 a.u.\n")
-                    .arg(fixed(p["isotropic"].toDouble(), 4), fixed(p["isotropic"].toDouble() * BohrCubed, 4),
-                         fixed(p["anisotropy"].toDouble(), 4));
+                    .arg(fixed(p.isotropic, 4), fixed(p.isotropic * BohrCubed, 4),
+                         fixed(p.anisotropy.value_or(0), 4));
     }
-    if (data.properties.contains("scan"))
-        text += tr("座標スキャン: %n点（「経路・スキャン」に表示）\n", nullptr,
-                   int(data.properties.value("scan").toArray().size()));
-    if (data.properties.contains("neb")) {
-        const auto neb = data.properties.value("neb").toObject();
+    if (!data.scan.isEmpty())
+        text += tr("座標スキャン: %n点（「経路・スキャン」に表示）\n", nullptr, int(data.scan.size()));
+    if (data.neb) {
+        const auto &neb = *data.neb;
         const auto path = resultPath(data, ResultPathKind::Neb);
         text +=
             tr("NEB: 像 %n個、ステップ %1%2（「経路・スキャン」に表示）\n", nullptr, int(path.points.size()))
-                .arg(neb["iteration"].toInt())
-                .arg(!neb.contains("converged")  ? QString()
-                     : neb["converged"].toBool() ? tr("、収束")
-                                                 : tr("、未収束"));
+                .arg(neb.iteration)
+                .arg(!neb.converged   ? QString()
+                     : *neb.converged ? tr("、収束")
+                                      : tr("、未収束"));
         // The ends are fixed structures: the highest of the images between them.
         if (const int highest = path.highest(PathEnds::Excluded); highest >= 0)
             text += tr("NEBの最高点: 像 %1（始点から %2 kcal/mol）\n")
                         .arg(highest + 1)
                         .arg(fixed(path.relative(highest) * HartreeToKcal, 2));
     }
-    if (data.properties.contains("irc")) {
-        const auto irc = data.properties.value("irc").toObject();
-        const auto directions = irc["directions"].toArray();
-        const bool both = directions.size() != 1;
-        const bool forward = !both && directions[0] == "forward";
-        text += tr("IRC: %n点%1（「経路・スキャン」に表示）\n", nullptr, int(irc["points"].toArray().size()))
-                    .arg(irc["complete"].toBool() ? (both      ? tr("、両方向とも収束")
-                                                     : forward ? tr("、前進方向で収束")
-                                                               : tr("、後退方向で収束"))
-                                                  : (both ? tr("、収束メッセージは両方向にありません")
-                                                          : tr("、収束メッセージがありません")));
+    if (data.irc) {
+        const auto &irc = *data.irc;
+        const bool both = irc.directions.size() != 1;
+        const bool forward = !both && irc.directions[0] == "forward";
+        text += tr("IRC: %n点%1（「経路・スキャン」に表示）\n", nullptr, int(irc.points.size()))
+                    .arg(irc.complete ? (both      ? tr("、両方向とも収束")
+                                         : forward ? tr("、前進方向で収束")
+                                                   : tr("、後退方向で収束"))
+                                      : (both ? tr("、収束メッセージは両方向にありません")
+                                              : tr("、収束メッセージがありません")));
     }
     return text;
 }
@@ -152,7 +151,7 @@ ResultPropertiesView::ResultPropertiesView(QWidget *parent) : QWidget(parent) {
     });
 }
 void ResultPropertiesView::showBondIndices() {
-    const auto list = data.properties.value("bond_indices").toArray();
+    const auto &list = data.population.bondIndices;
     const Document *molecule = data.frames.isEmpty() ? nullptr : &data.frames.last().molecule;
     struct Pair {
         int a, b; // From 0.
@@ -160,9 +159,8 @@ void ResultPropertiesView::showBondIndices() {
     };
     QVector<Pair> pairs;
     int notable = 0;
-    for (const auto &value : list) {
-        const auto o = value.toObject();
-        const Pair pair{o["a"].toInt() - 1, o["b"].toInt() - 1, o["value"].toDouble()};
+    for (const auto &entry : list) {
+        const Pair pair{entry.a - 1, entry.b - 1, entry.value};
         if (pair.a < 0 || pair.b <= pair.a)
             continue;
         const bool bond = std::abs(pair.value) >= NotableBondIndex;
@@ -191,7 +189,7 @@ void ResultPropertiesView::showBondIndices() {
     bondIndices->clearSelection();
     bondIndices->setCurrentCell(-1, -1);
     bondBlock->setVisible(!list.isEmpty());
-    const int omitted = data.properties.value("bond_indices_omitted").toInt();
+    const qint64 omitted = data.population.bondIndicesOmitted;
     bondTitle->setText(
         omitted > 0 ? tr("結合指数（絶対値0.05以上: %1対。原子対が多いため、それ未満の %2対は省いています）")
                           .arg(notable)
@@ -201,49 +199,48 @@ void ResultPropertiesView::showBondIndices() {
 }
 void ResultPropertiesView::setResult(const ResultData &result) {
     data = result;
-    const auto mulliken = data.properties.value("mulliken").toArray(),
-               esp = data.properties.value("esp").toArray(), resp = data.properties.value("resp").toArray(),
-               shielding = data.properties.value("shielding").toArray();
-    QMap<int, QJsonObject> shieldingByAtom;
-    for (const auto &value : shielding) {
-        const auto s = value.toObject();
-        if (s["atom"].toInt() > 0 && s["atom"].toInt() <= 100000)
-            shieldingByAtom[s["atom"].toInt() - 1] = s;
-    }
-    const auto valency = data.properties.value("valency").toArray();
+    const auto &mulliken = data.population.mulliken;
+    const auto &esp = data.population.esp;
+    const auto &resp = data.population.resp;
+    const auto &valency = data.population.valency;
+    const auto &shielding = data.shielding;
+    QMap<int, const ResultShielding *> shieldingByAtom;
+    for (const auto &s : shielding)
+        if (s.atom > 0 && s.atom <= 100000)
+            shieldingByAtom[s.atom - 1] = &s;
     const int count = std::max({int(mulliken.size()), int(valency.size()), int(esp.size()), int(resp.size()),
                                 shieldingByAtom.isEmpty() ? 0 : shieldingByAtom.lastKey() + 1});
     const Document *molecule = data.frames.isEmpty() ? nullptr : &data.frames.last().molecule;
     atomProperties->setRowCount(count);
     for (int i = 0; i < count; ++i) {
-        const auto nmr = shieldingByAtom.value(i);
-        const QString symbol =
-            molecule && i < molecule->atomCount() ? molecule->atomAt(i).element : nmr["element"].toString();
-        const auto charge = [&](const QJsonArray &list) {
-            return i < list.size() ? fixed(list[i].toDouble(), 4) : QString("—");
+        const auto *nmr = shieldingByAtom.value(i, nullptr);
+        const QString symbol = molecule && i < molecule->atomCount() ? molecule->atomAt(i).element
+                               : nmr                                 ? nmr->element
+                                                                     : QString();
+        const auto charge = [&](const QVector<double> &list) {
+            return i < list.size() ? fixed(list[i], 4) : QString("—");
         };
         row(atomProperties, i,
             {QString::number(i + 1), symbol, charge(mulliken), charge(valency), charge(esp), charge(resp),
-             nmr.contains("isotropic") ? fixed(nmr["isotropic"].toDouble(), 3) : "—",
-             nmr.contains("anisotropy") ? fixed(nmr["anisotropy"].toDouble(), 3) : "—"});
+             nmr ? fixed(nmr->isotropic, 3) : QString("—"),
+             nmr && nmr->anisotropy ? fixed(*nmr->anisotropy, 3) : QString("—")});
     }
     atomProperties->setColumnHidden(3, valency.isEmpty()); // Only of a Mulliken analysis.
     showBondIndices();
     {
-        const auto list = data.properties.value("spinspin").toArray();
+        const auto &list = data.spinspin;
         const QSignalBlocker guard(couplings);
         couplings->setRowCount(list.size());
         for (int i = 0; i < list.size(); ++i) {
-            const auto c = list[i].toObject();
-            const int a = c["a"].toInt() - 1, b = c["b"].toInt() - 1;
+            const auto &c = list[i];
+            const int a = c.a - 1, b = c.b - 1;
             const bool known =
                 molecule && a >= 0 && b >= 0 && a < molecule->atomCount() && b < molecule->atomCount();
             const auto label = [&](int atom) {
                 return (known ? molecule->atomAt(atom).element : QString()) + QString::number(atom + 1);
             };
             row(couplings, i,
-                {label(a) + "–" + label(b), c["isotope_a"].toString() + " / " + c["isotope_b"].toString(),
-                 fixed(c["hz"].toDouble(), 2),
+                {label(a) + "–" + label(b), c.isotopeA + " / " + c.isotopeB, fixed(c.hz, 2),
                  known ? fixed((molecule->atomAt(a).position - molecule->atomAt(b).position).norm(), 4)
                        : QString("—")});
             couplings->item(i, 0)->setData(Qt::UserRole, known ? QPoint(a, b) : QPoint(-1, -1));
@@ -255,13 +252,12 @@ void ResultPropertiesView::setResult(const ResultData &result) {
     if (const auto d = resultDipole(data))
         text += tr("双極子モーメント: %1 D（x %2 / y %3 / z %4 a.u.）\n")
                     .arg(fixed(d->debye, 4), real(d->au.x()), real(d->au.y()), real(d->au.z()));
-    if (data.properties.contains("polarizability")) {
-        const auto t = data.properties.value("polarizability").toObject()["tensor"].toArray();
+    if (data.polarizability) {
+        const auto &t = data.polarizability->tensor;
         QStringList rows;
         for (int r = 0; r < 3; ++r)
             rows << QString("%1 %2 %3")
-                        .arg(fixed(t[3 * r].toDouble(), 4), fixed(t[3 * r + 1].toDouble(), 4),
-                             fixed(t[3 * r + 2].toDouble(), 4));
+                        .arg(fixed(t[3 * r], 4), fixed(t[3 * r + 1], 4), fixed(t[3 * r + 2], 4));
         text += tr("分極率テンソル / a.u.: [%1]\n").arg(rows.join(" / "));
     }
     if (!shielding.isEmpty())
