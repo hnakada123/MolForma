@@ -18,6 +18,7 @@ struct MmcifAtom {
 struct MmcifEntry {
     QVector<MmcifAtom> atoms;             // The _atom_site table, in file order.
     QHash<QString, QString> descriptions; // The entities' names (_entity.pdbx_description) by ID.
+    QVector<SecondaryStructureSpan> secondaryStructures; // _struct_conf and _struct_sheet_range spans.
 };
 // The first data block.
 MmcifEntry readMmcif(const QByteArray &text);

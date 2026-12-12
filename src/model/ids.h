@@ -40,6 +40,7 @@ enum class BondKind : uint8_t { Single, Double, Triple, Aromatic, Dative };
 enum class BondSource : uint8_t { Explicit, Template, Distance, Import, Perceived };
 enum class TerminalState : uint8_t { Neutral, Charged, Internal, Ace, Nme };
 enum class TemplateCategory : uint8_t { Skeleton, Substituent, Ligand, Cap, Amino };
+enum class SecondaryStructure : uint8_t { Unknown, Coil, Helix, Sheet };
 
 QString bondKindName(BondKind kind);
 std::optional<BondKind> parseBondKind(QStringView text);
@@ -53,4 +54,7 @@ std::optional<TerminalState> parseTerminalState(QStringView text);
 
 QString templateCategoryName(TemplateCategory category);
 std::optional<TemplateCategory> parseTemplateCategory(QStringView text);
+
+QString secondaryStructureName(SecondaryStructure structure);
+SecondaryStructure parseSecondaryStructure(QStringView text);
 } // namespace mf

@@ -27,6 +27,7 @@ class VtkMoleculeRenderer : public QVTKOpenGLNativeWidget {
     QImage image(int scale, int background); // 0: as shown, 1: white, 2: transparent.
     // Diagnostics also allow regression tests to detect accidental mesh reconstruction.
     quint64 surfaceBuildCount() const;
+    quint64 cartoonBuildCount() const;
     bool depthPeelingUsed() const;
     QPointF screenPosition(const Vec &position) const;
 

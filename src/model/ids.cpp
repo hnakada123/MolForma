@@ -135,4 +135,28 @@ std::optional<TemplateCategory> parseTemplateCategory(QStringView text) {
         return TemplateCategory::Amino;
     return std::nullopt;
 }
+
+QString secondaryStructureName(SecondaryStructure structure) {
+    switch (structure) {
+    case SecondaryStructure::Unknown:
+        return QString();
+    case SecondaryStructure::Coil:
+        return QStringLiteral("coil");
+    case SecondaryStructure::Helix:
+        return QStringLiteral("helix");
+    case SecondaryStructure::Sheet:
+        return QStringLiteral("sheet");
+    }
+    return QString();
+}
+
+SecondaryStructure parseSecondaryStructure(QStringView text) {
+    if (text == u"coil")
+        return SecondaryStructure::Coil;
+    if (text == u"helix")
+        return SecondaryStructure::Helix;
+    if (text == u"sheet")
+        return SecondaryStructure::Sheet;
+    return SecondaryStructure::Unknown;
+}
 } // namespace mf

@@ -119,12 +119,14 @@ EditPage::EditPage(EditorContext &editorServices, UiServices &uiServices, QWidge
                [this] { emit replaceElementsRequested(requireSelection(), value(elementBox)); }),
         1);
     // In a card like the rest of the page: how the 3D view colors the atoms.
-    auto *color = choices(f, tr("3D画面の色分け"), {tr("元素"), tr("残基"), tr("鎖"), tr("単色")},
-                          {"element", "residue", "chain", "uniform"});
+    auto *color =
+        choices(f, tr("3D画面の色分け"), {tr("元素"), tr("残基"), tr("鎖"), tr("二次構造"), tr("単色")},
+                {"element", "residue", "chain", "secondary", "uniform"});
     color->setObjectName("moleculeColorMode");
     color->setToolTip(
         tr("残基: 残基ごとに色を変えます。鎖: たんぱく質・核酸の残基を鎖ごとの色にし、配位子・イオン・水は"
-           "元素の色のままにします。単色: すべての原子を下の「色」で選んだ色にします。"));
+           "元素の色のままにします。二次構造: αヘリックス・βシート・ループ・核酸ごとに色分けします。"
+           "単色: すべての原子を下の「色」で選んだ色にします。"));
     // The color of "単色": one of a few, or any from the color dialog.
     static constexpr std::pair<const char *, const char *> palette[] = {
         {QT_TR_NOOP("赤"), "#c8323c"}, {QT_TR_NOOP("橙"), "#e8822a"},   {QT_TR_NOOP("黄"), "#e3c13b"},

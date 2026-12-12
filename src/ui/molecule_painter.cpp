@@ -116,7 +116,7 @@ class LabelPlacer {
 
         const auto metrics = p.fontMetrics();
         QHash<QString, QRectF> extents; // Most labels repeat ("C", "H"); measure each text once.
-        p.setPen(QColor("#20364b"));
+        p.setPen(scene.darkBackground() ? QColor("#e8eef4") : QColor("#20364b"));
         for (const auto &label : labels) {
             auto extent = extents.constFind(label.text);
             if (extent == extents.cend())
@@ -158,18 +158,26 @@ class LabelPlacer {
 bool drawEmptyBackground(QPainter &p, const QRect &rect, const MoleculeScene &scene,
                          const SceneOverlayState &state, bool overlayOnly) {
     const bool empty = scene.isEmpty();
-    const bool dark = empty && darkPalette(state.palette);
-    if (dark)
-        p.fillRect(rect, state.palette.color(QPalette::Base));
-    else if (!overlayOnly && (!state.figure || state.figureBackground == ImageBackground::Screen)) {
-        QLinearGradient bg(0, 0, 0, rect.height());
-        bg.setColorAt(0, viewBackground(true));
-        bg.setColorAt(1, viewBackground(false));
-        p.fillRect(rect, bg);
+    const bool darkScene = scene.darkBackground();
+    const bool darkEmpty = empty && (darkScene || darkPalette(state.palette));
+    if (darkEmpty) {
+        if (!overlayOnly)
+            p.fillRect(rect, darkScene ? viewBackground(true, true) : state.palette.color(QPalette::Base));
+    } else if (!overlayOnly && (!state.figure || state.figureBackground == ImageBackground::Screen)) {
+        if (darkScene) {
+            p.fillRect(rect, viewBackground(true, true));
+        } else {
+            QLinearGradient bg(0, 0, 0, rect.height());
+            bg.setColorAt(0, viewBackground(true));
+            bg.setColorAt(1, viewBackground(false));
+            p.fillRect(rect, bg);
+        }
     }
     if (!empty)
         return false;
-    p.setPen(dark ? state.palette.color(QPalette::PlaceholderText) : QColor("#617487"));
+    p.setPen(darkScene   ? QColor("#b8c7d8")
+             : darkEmpty ? state.palette.color(QPalette::PlaceholderText)
+                         : QColor("#617487"));
     QFont f = state.font;
     f.setPointSize(16);
     p.setFont(f);
@@ -411,7 +419,7 @@ void paintSoftwareScene(QPainter &p, const QRect &rect, const MoleculeScene &sce
 
     struct Item {
         double z;
-        int kind; // 0: bond, 1: atom, 2: isosurface triangle, 3: backbone trace segment.
+        int kind; // 0: bond, 1: atom, 2: isosurface triangle, 3: backbone trace segment, 4: cartoon triangle.
         int index;
     };
     QVector<Item> items;
@@ -421,7 +429,9 @@ void paintSoftwareScene(QPainter &p, const QRect &rect, const MoleculeScene &sce
     for (int i = 0; i < doc.atomCount(); ++i) {
         const Vec pos = scene.atomPosition(i);
         screen[i] = proj(pos);
-        const double margin = scene.style() == "spacefill" ? scene.atomRadius(i, camera.scale) : 0.0;
+        const double margin = (scene.style() == "spacefill" || scene.style() == "cartoon")
+                                  ? scene.atomRadius(i, camera.scale)
+                                  : 0.0;
         if (reach.adjusted(-margin, -margin, margin, margin).contains(screen[i]) &&
             scene.shown(doc.atomAt(i))) {
             items << Item{(r * (pos - camera.center)).z(), 1, i};
@@ -450,6 +460,33 @@ void paintSoftwareScene(QPainter &p, const QRect &rect, const MoleculeScene &sce
             items << Item{(r * (mid - camera.center)).z(), 3, i};
         }
     }
+    const auto &cartoon = scene.cartoonMesh();
+    const auto &cartoonColors = scene.cartoonVertexColors();
+    QVector<QPointF> cartoonScreen;
+    if (scene.style() == "cartoon" && !cartoon.triangles.isEmpty()) {
+        cartoonScreen.resize(cartoon.vertices.size());
+        for (int i = 0; i < cartoon.vertices.size(); ++i)
+            cartoonScreen[i] = proj(cartoon.vertices[i].position);
+        items.reserve(items.size() + cartoon.triangles.size() / 2);
+        for (int i = 0; i < cartoon.triangles.size(); ++i) {
+            const auto &tri = cartoon.triangles[i];
+            const auto &va = cartoon.vertices[tri.a];
+            const auto &vb = cartoon.vertices[tri.b];
+            const auto &vc = cartoon.vertices[tri.c];
+            const Vec face = (vb.position - va.position).cross(vc.position - va.position);
+            if ((r * face).z() <= -1e-6)
+                continue;
+            const QPointF &sa = cartoonScreen[tri.a], &sb = cartoonScreen[tri.b], &sc = cartoonScreen[tri.c];
+            const double minX = std::min({sa.x(), sb.x(), sc.x()});
+            const double maxX = std::max({sa.x(), sb.x(), sc.x()});
+            const double minY = std::min({sa.y(), sb.y(), sc.y()});
+            const double maxY = std::max({sa.y(), sb.y(), sc.y()});
+            if (maxX < reach.left() || minX > reach.right() || maxY < reach.top() || minY > reach.bottom())
+                continue;
+            const Vec centroid = (va.position + vb.position + vc.position) / 3.0;
+            items << Item{(r * (centroid - camera.center)).z(), 4, i};
+        }
+    }
     const auto &surface = scene.surfaceTriangles();
     const auto &surfaceColors = scene.surfaceTriangleColors();
     const int stride = int(std::max<qsizetype>(1, (surface.size() + 149999) / 150000));
@@ -472,8 +509,35 @@ void paintSoftwareScene(QPainter &p, const QRect &rect, const MoleculeScene &sce
         centers.insert(c.atom);
 
     const auto &atomColors = scene.colors();
+    const Vec keyLight = Vec(-0.22, 0.30, 0.93).normalized();
+    const Vec halfVec = (keyLight + Vec::UnitZ()).normalized();
     for (const auto &item : items) {
-        if (item.kind == 3) {
+        if (item.kind == 4) {
+            const auto &tri = cartoon.triangles[item.index];
+            const auto &va = cartoon.vertices[tri.a];
+            const auto &vb = cartoon.vertices[tri.b];
+            const auto &vc = cartoon.vertices[tri.c];
+            Vec avgNorm = va.normal + vb.normal + vc.normal;
+            if (avgNorm.squaredNorm() <= 1e-12)
+                avgNorm = (vb.position - va.position).cross(vc.position - va.position);
+            const Vec nCam = (r * avgNorm).normalized();
+            const double ndotl = std::max(0.0, nCam.dot(keyLight));
+            const double spec = std::pow(std::max(0.0, nCam.dot(halfVec)), 24.0);
+            const QColor ca = cartoonColors.value(tri.a, QColor("#2ec73d"));
+            const QColor cb = cartoonColors.value(tri.b, QColor("#2ec73d"));
+            const QColor cc = cartoonColors.value(tri.c, QColor("#2ec73d"));
+            const double diff = 0.28 + 0.72 * ndotl;
+            const double shine = 255.0 * 0.25 * spec;
+            const auto shade = [&](int a, int b, int c) {
+                return std::clamp(qRound(((a + b + c) / 3.0) * diff + shine), 0, 255);
+            };
+            const QColor shaded(shade(ca.red(), cb.red(), cc.red()),
+                                shade(ca.green(), cb.green(), cc.green()),
+                                shade(ca.blue(), cb.blue(), cc.blue()));
+            p.setPen(QPen(shaded, 0.6));
+            p.setBrush(shaded);
+            p.drawPolygon(QPolygonF{cartoonScreen[tri.a], cartoonScreen[tri.b], cartoonScreen[tri.c]});
+        } else if (item.kind == 3) {
             const auto [ai, bi] = trace[item.index];
             const QPointF middle = (screen[ai] + screen[bi]) * 0.5;
             const double width = traceWidth(camera.scale);

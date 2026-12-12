@@ -1,9 +1,73 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "io/macromolecule.h"
+#include "editing/peptide.h"
 #include "foundation/error.h"
 #include "foundation/i18n.h"
 
 namespace mf {
+void applySecondaryStructure(Document &document, const QVector<SecondaryStructureSpan> &spans) {
+    if (spans.isEmpty() || document.residues().isEmpty())
+        return;
+    QHash<QString, QVector<ResidueId>> byChain;
+    for (const auto &chain : document.chains()) {
+        for (ResidueId rid : chain.residues) {
+            const auto *r = document.findResidue(rid);
+            if (!r || !aminoResidue(*r))
+                continue;
+            byChain[r->metadata["pdb_chain"].toString()] << rid;
+        }
+    }
+    if (byChain.isEmpty())
+        return;
+    QHash<ResidueId, SecondaryStructure> assigned;
+    for (auto it = byChain.cbegin(); it != byChain.cend(); ++it)
+        for (ResidueId rid : it.value())
+            assigned.insert(rid, SecondaryStructure::Coil);
+
+    const auto keyLess = [](int numA, const QString &insA, int numB, const QString &insB) {
+        return numA != numB ? numA < numB : insA < insB;
+    };
+    for (const auto &span : spans) {
+        if (span.kind != SecondaryStructure::Helix && span.kind != SecondaryStructure::Sheet)
+            continue;
+        const auto chainIt = byChain.constFind(span.chain);
+        if (chainIt == byChain.cend())
+            continue;
+        const auto &ids = chainIt.value();
+        int startIdx = -1, endIdx = -1;
+        for (int i = 0; i < ids.size(); ++i) {
+            const auto *r = document.findResidue(ids[i]);
+            if (!r)
+                continue;
+            if (startIdx < 0 && r->number == span.beginNumber && r->insertionCode == span.beginInsertion)
+                startIdx = i;
+            if (r->number == span.endNumber && r->insertionCode == span.endInsertion)
+                endIdx = i;
+        }
+        if (startIdx >= 0 && endIdx >= startIdx) {
+            for (int i = startIdx; i <= endIdx; ++i)
+                assigned[ids[i]] = span.kind;
+            continue;
+        }
+        for (ResidueId rid : ids) {
+            const auto *r = document.findResidue(rid);
+            if (!r)
+                continue;
+            if (!keyLess(r->number, r->insertionCode, span.beginNumber, span.beginInsertion) &&
+                !keyLess(span.endNumber, span.endInsertion, r->number, r->insertionCode))
+                assigned[rid] = span.kind;
+        }
+    }
+    for (int i = 0; i < document.residues().size(); ++i) {
+        const auto &r = document.residues()[i];
+        const auto it = assigned.constFind(r.id);
+        if (it == assigned.cend() || r.secondaryStructure == it.value())
+            continue;
+        Residue updated = r;
+        updated.secondaryStructure = it.value();
+        document.updateResidue(updated);
+    }
+}
 void checkMacromoleculeAtoms(qsizetype atoms) {
     if (atoms > MacromoleculeAtomLimit)
         fail(tr("選んだ範囲には%1個の原子があります。MolFormaで開けるのは%2原子までです。読み込む鎖や成分を"

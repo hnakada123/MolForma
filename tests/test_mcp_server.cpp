@@ -456,7 +456,7 @@ class McpServerTest : public QObject {
     void chartKindsAndCorrectedProfile() {
         // The IR and absorption charts of the result viewer are spectrum kinds too.
         ResultData r;
-        r.modes.append({1600., 50., {}});
+        r.modes.append(ResultMode{1600., 50., {}});
         r.excitations.append({1, "singlet", "a", 5., .1});
         auto peaks = resultsJson(
             r, {{"section", "spectrum_peaks"}, {"parameters", QJsonObject{{"kind", "ir"}, {"width", 20.}}}},

@@ -137,4 +137,31 @@ QString preparePdb(const QString &text, const MacromoleculeSelection &selection)
     checkMacromoleculeAtoms(atoms);
     return out;
 }
+QVector<SecondaryStructureSpan> pdbSecondaryStructures(const QString &text) {
+    QVector<SecondaryStructureSpan> spans;
+    for (const auto &line : text.split('\n')) {
+        if (line.startsWith("HELIX ") && line.size() >= 37) {
+            const QString begChain = line.mid(19, 1).trimmed();
+            const QString endChain = line.mid(31, 1).trimmed();
+            bool okBeg = false, okEnd = false;
+            const int begNum = line.mid(21, 4).trimmed().toInt(&okBeg);
+            const int endNum = line.mid(33, 4).trimmed().toInt(&okEnd);
+            if (okBeg && okEnd && begChain == endChain)
+                spans << SecondaryStructureSpan{
+                    SecondaryStructure::Helix, begChain, begNum,
+                    line.mid(25, 1).trimmed(), endNum,   line.mid(37, 1).trimmed()};
+        } else if (line.startsWith("SHEET ") && line.size() >= 37) {
+            const QString begChain = line.mid(21, 1).trimmed();
+            const QString endChain = line.mid(32, 1).trimmed();
+            bool okBeg = false, okEnd = false;
+            const int begNum = line.mid(22, 4).trimmed().toInt(&okBeg);
+            const int endNum = line.mid(33, 4).trimmed().toInt(&okEnd);
+            if (okBeg && okEnd && begChain == endChain)
+                spans << SecondaryStructureSpan{
+                    SecondaryStructure::Sheet, begChain, begNum,
+                    line.mid(26, 1).trimmed(), endNum,   line.mid(37, 1).trimmed()};
+        }
+    }
+    return spans;
+}
 } // namespace mf

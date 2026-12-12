@@ -51,6 +51,7 @@ target_link_libraries(molforma_model PUBLIC molforma_project molforma_foundation
 
 add_library(molforma_editing STATIC
     src/editing/atom_properties.cpp
+    src/editing/cartoon.cpp
     src/editing/chemistry.cpp
     src/editing/chemistry_job.cpp
     src/editing/editor_session.cpp

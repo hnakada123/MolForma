@@ -58,6 +58,7 @@ struct Residue {
     QString insertionCode, chirality = "L", state = "default";
     TerminalState nTerminal = TerminalState::Neutral;
     TerminalState cTerminal = TerminalState::Neutral;
+    SecondaryStructure secondaryStructure = SecondaryStructure::Unknown;
     bool matched = true, modified = false;
     QJsonObject metadata, extra; // extra: fields MolForma does not know, kept on round trips.
     bool operator==(const Residue &) const = default;

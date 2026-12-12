@@ -265,15 +265,44 @@ struct Entity {
         : id(values.value("_entity.id")), type(values.value("_entity.type")),
           description(values.value("_entity.pdbx_description")) {}
 };
-// The _atom_site and _entity tables of an entry; the other tables are passed over without their values.
+std::optional<SecondaryStructureSpan> secondarySpan(const QHash<QByteArray, QString> &values,
+                                                    const QByteArray &prefix, SecondaryStructure kind) {
+    const auto either = [&](const char *author, const char *label) {
+        const auto v = values.value(prefix + author);
+        return v.isEmpty() ? values.value(prefix + label) : v;
+    };
+    if (kind == SecondaryStructure::Helix) {
+        const auto type = values.value(prefix + "conf_type_id");
+        if (!type.startsWith(QLatin1StringView("HELX"), Qt::CaseInsensitive))
+            return std::nullopt;
+    }
+    const QString begChain = either("beg_auth_asym_id", "beg_label_asym_id");
+    const QString endChain = either("end_auth_asym_id", "end_label_asym_id");
+    if (begChain != endChain)
+        return std::nullopt;
+    bool okBeg = false, okEnd = false;
+    const int begNum = either("beg_auth_seq_id", "beg_label_seq_id").toInt(&okBeg);
+    const int endNum = either("end_auth_seq_id", "end_label_seq_id").toInt(&okEnd);
+    if (!okBeg || !okEnd)
+        return std::nullopt;
+    return SecondaryStructureSpan{kind,   begChain,
+                                  begNum, values.value(prefix + "pdbx_beg_pdb_ins_code"),
+                                  endNum, values.value(prefix + "pdbx_end_pdb_ins_code")};
+}
+// The _atom_site, _entity, _struct_conf and _struct_sheet_range tables of an entry; the other tables are
+// passed over without their values.
 struct MmcifReader {
+    enum class TableKind { None, AtomSite, Entity, StructConf, StructSheetRange };
     QVector<MmcifAtom> atoms;
     QList<QByteArray> itemTags; // _atom_site items outside a loop: a table of one atom.
     QVector<QByteArrayView> itemValues;
     int itemLine = 0;
     QVector<Entity> entities;
     QHash<QByteArray, QString> entityItems; // _entity items outside a loop: a table of one entity.
-    std::optional<Columns> columns;         // Of the table being read, when it is _atom_site.
+    QVector<SecondaryStructureSpan> secondaryStructures;
+    QHash<QByteArray, QString> confItems, sheetItems;
+    std::optional<Columns> columns; // Of the table being read, when it is _atom_site.
+    TableKind tableKind = TableKind::None;
     QList<QByteArray> tags;
     Texts texts;
     void block(QByteArrayView) {}
@@ -282,26 +311,45 @@ struct MmcifReader {
             itemLine = itemLine ? itemLine : line;
             itemTags << tag;
             itemValues << value;
-        }
-        if (tag.startsWith("_entity."))
+        } else if (tag.startsWith("_entity."))
             entityItems[tag] = QString::fromUtf8(value);
+        else if (tag.startsWith("_struct_conf."))
+            confItems[tag] = QString::fromUtf8(value);
+        else if (tag.startsWith("_struct_sheet_range."))
+            sheetItems[tag] = QString::fromUtf8(value);
     }
     bool table(const QList<QByteArray> &names) {
         columns.reset();
         tags = names;
-        if (names.first().startsWith("_atom_site."))
+        tableKind = TableKind::None;
+        if (names.first().startsWith("_atom_site.")) {
             columns.emplace(names);
-        return columns || names.first().startsWith("_entity.");
+            tableKind = TableKind::AtomSite;
+        } else if (names.first().startsWith("_entity."))
+            tableKind = TableKind::Entity;
+        else if (names.first().startsWith("_struct_conf."))
+            tableKind = TableKind::StructConf;
+        else if (names.first().startsWith("_struct_sheet_range."))
+            tableKind = TableKind::StructSheetRange;
+        return tableKind != TableKind::None;
     }
     void row(const QVector<QByteArrayView> &values, int line) {
-        if (columns) {
+        if (tableKind == TableKind::AtomSite && columns) {
             atoms << atom(*columns, values, line, texts);
             return;
         }
         QHash<QByteArray, QString> named;
         for (int i = 0; i < tags.size(); ++i)
             named[tags[i]] = QString::fromUtf8(values[i]);
-        entities << Entity(named);
+        if (tableKind == TableKind::Entity)
+            entities << Entity(named);
+        else if (tableKind == TableKind::StructConf) {
+            if (auto span = secondarySpan(named, "_struct_conf.", SecondaryStructure::Helix))
+                secondaryStructures << *span;
+        } else if (tableKind == TableKind::StructSheetRange) {
+            if (auto span = secondarySpan(named, "_struct_sheet_range.", SecondaryStructure::Sheet))
+                secondaryStructures << *span;
+        }
     }
 };
 } // namespace
@@ -315,6 +363,12 @@ MmcifEntry readMmcif(const QByteArray &text) {
         fail(tr("mmCIFに原子の表（_atom_site）がありません。"));
     if (!reader.entityItems.isEmpty())
         reader.entities << Entity(reader.entityItems);
+    if (!reader.confItems.isEmpty())
+        if (auto span = secondarySpan(reader.confItems, "_struct_conf.", SecondaryStructure::Helix))
+            reader.secondaryStructures << *span;
+    if (!reader.sheetItems.isEmpty())
+        if (auto span = secondarySpan(reader.sheetItems, "_struct_sheet_range.", SecondaryStructure::Sheet))
+            reader.secondaryStructures << *span;
     MmcifEntry entry;
     QHash<QString, QString> types;
     for (const auto &e : std::as_const(reader.entities)) {
@@ -331,6 +385,7 @@ MmcifEntry readMmcif(const QByteArray &text) {
             a.kind = ResidueKind::Ligand;
     }
     entry.atoms = std::move(atoms);
+    entry.secondaryStructures = std::move(reader.secondaryStructures);
     return entry;
 }
 QStringList CifBlock::column(const QByteArray &tag) const {

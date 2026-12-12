@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "editing/atom_properties.h"
+#include "editing/cartoon.h"
 #include "editing/chemistry.h"
 #include "editing/coordinates.h"
 #include "editing/coordination.h"
@@ -17,6 +18,7 @@
 #include "io/babel_io.h"
 #include "io/document_storage.h"
 #include "io/mmcif.h"
+#include "io/pdb.h"
 #include "io/structure_io.h"
 #include "model/geometry.h"
 #include "model/topology.h"
@@ -3404,6 +3406,178 @@ class CoreTest : public QObject {
             const Vec oxt = oxtPosition(f0.ca, f0.c, f0.o);
             QVERIFY(std::abs((oxt - f0.c).norm() - 1.33) < 1e-6);
         }
+    }
+    void secondaryStructureAndCartoon() {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+
+        // 1. mmCIF _struct_conf (helix, filtering out TURN_P) and _struct_sheet_range parsing + round-trip.
+        QString cif =
+            "data_CARTOON\n"
+            "loop_\n"
+            "_entity.id\n_entity.type\n_entity.pdbx_description\n"
+            "1 polymer Protein\n"
+            "2 polymer DNA\n"
+            "3 non-polymer MN\n"
+            "4 water water\n"
+            "loop_\n"
+            "_struct_conf.conf_type_id\n_struct_conf.beg_auth_asym_id\n_struct_conf.beg_auth_seq_id\n"
+            "_struct_conf.end_auth_asym_id\n_struct_conf.end_auth_seq_id\n"
+            "HELX_P A 1 A 4\n"
+            "TURN_P A 5 A 5\n"
+            "loop_\n"
+            "_struct_sheet_range.beg_auth_asym_id\n_struct_sheet_range.beg_auth_seq_id\n"
+            "_struct_sheet_range.end_auth_asym_id\n_struct_sheet_range.end_auth_seq_id\n"
+            "A 6 A 7\n"
+            "loop_\n"
+            "_atom_site.group_PDB\n_atom_site.type_symbol\n_atom_site.auth_atom_id\n"
+            "_atom_site.auth_comp_id\n_atom_site.auth_asym_id\n_atom_site.auth_seq_id\n"
+            "_atom_site.label_entity_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n";
+        // 8-residue protein chain A (4 helix + 1 coil + 2 sheet + 1 coil) with realistic ~3.8 Å Cα spacing.
+        double curX = 0.0;
+        for (int r = 1; r <= 8; ++r) {
+            if (r > 1)
+                curX += (r <= 4) ? 1.5 : 3.4;
+            const double x = curX;
+            const double y = (r <= 4) ? std::sin(r * 1.7) * 2.2 : (r % 2 ? 0.4 : -0.4);
+            const double z = (r <= 4) ? std::cos(r * 1.7) * 2.2 : 0.0;
+            cif += QString("ATOM N N ALA A %1 1 %2 %3 %4\n")
+                       .arg(r)
+                       .arg(x - 1.1, 0, 'f', 3)
+                       .arg(y, 0, 'f', 3)
+                       .arg(z, 0, 'f', 3);
+            cif += QString("ATOM C CA ALA A %1 1 %2 %3 %4\n")
+                       .arg(r)
+                       .arg(x, 0, 'f', 3)
+                       .arg(y, 0, 'f', 3)
+                       .arg(z, 0, 'f', 3);
+            cif += QString("ATOM C C ALA A %1 1 %2 %3 %4\n")
+                       .arg(r)
+                       .arg(x + 1.1, 0, 'f', 3)
+                       .arg(y, 0, 'f', 3)
+                       .arg(z, 0, 'f', 3);
+            cif += QString("ATOM O O ALA A %1 1 %2 %3 %4\n")
+                       .arg(r)
+                       .arg(x + 1.1, 0, 'f', 3)
+                       .arg(y + (r >= 6 ? (r % 2 ? 1.2 : -1.2) : 0.2), 0, 'f', 3)
+                       .arg(z + (r <= 4 ? 1.2 : 0.0), 0, 'f', 3);
+        }
+        // 2-nucleotide DNA strand B: 5' DA (O5' without P) + 3' DT (P + O3'), plus MN ion + HOH water.
+        cif += "ATOM O \"O5'\" DA B 1 2 0.0 15.0 0.0\n"
+               "ATOM C \"C4'\" DA B 1 2 1.8 15.0 0.2\n"
+               "ATOM C \"C3'\" DA B 1 2 2.5 14.5 0.5\n"
+               "ATOM C \"C1'\" DA B 1 2 2.2 13.0 0.0\n"
+               "ATOM N N9 DA B 1 2 2.2 11.6 0.0\n"
+               "ATOM N N1 DA B 1 2 2.2 8.2 0.0\n"
+               "ATOM P P DT B 2 2 5.4 15.0 0.0\n"
+               "ATOM C \"C4'\" DT B 2 2 6.8 14.8 0.2\n"
+               "ATOM C \"C3'\" DT B 2 2 7.5 14.5 0.4\n"
+               "ATOM O \"O3'\" DT B 2 2 10.6 15.0 0.0\n"
+               "ATOM C \"C1'\" DT B 2 2 7.2 13.0 0.0\n"
+               "ATOM N N1 DT B 2 2 7.2 11.6 0.0\n"
+               "ATOM N N3 DT B 2 2 7.2 9.0 0.0\n"
+               "HETATM MN MN MN B 100 3 15.0 20.0 0.0\n"
+               "HETATM O O HOH B 200 4 20.0 20.0 0.0\n";
+
+        const QString cifPath = temp.filePath("complex.cif");
+        writeFile(cifPath, cif.toUtf8());
+        const Document doc = importStructure(cifPath);
+        QCOMPARE(doc.residues().size(), 12);
+        QCOMPARE(doc.residues()[0].secondaryStructure, SecondaryStructure::Helix);
+        QCOMPARE(doc.residues()[3].secondaryStructure, SecondaryStructure::Helix);
+        QCOMPARE(doc.residues()[4].secondaryStructure, SecondaryStructure::Coil);
+        QCOMPARE(doc.residues()[5].secondaryStructure, SecondaryStructure::Sheet);
+        QCOMPARE(doc.residues()[6].secondaryStructure, SecondaryStructure::Sheet);
+        QCOMPARE(doc.residues()[7].secondaryStructure, SecondaryStructure::Coil);
+        QCOMPARE(doc.residues()[8].secondaryStructure, SecondaryStructure::Unknown); // DNA
+
+        // Project JSON round-trip preserves secondaryStructure and omits it for Unknown.
+        const QJsonObject json = doc.toJson();
+        const auto resArr = json["residues"].toArray();
+        QCOMPARE(resArr[0].toObject()["secondary_structure"].toString(), QString("helix"));
+        QCOMPARE(resArr[5].toObject()["secondary_structure"].toString(), QString("sheet"));
+        QVERIFY(!resArr[8].toObject().contains("secondary_structure"));
+        const Document reloaded = Document::fromJson(json);
+        QCOMPARE(reloaded.residues()[0].secondaryStructure, SecondaryStructure::Helix);
+        QCOMPARE(reloaded.residues()[5].secondaryStructure, SecondaryStructure::Sheet);
+        QCOMPARE(reloaded.residues()[8].secondaryStructure, SecondaryStructure::Unknown);
+
+        // 2. Cartoon mesh builds protein (helix, sheet, coil), nucleic acid (backbone + rungs), hides water,
+        // keeps Mn2+ ion uncovered, and emits finite unit normals.
+        const CartoonMesh mesh = buildCartoon(doc);
+        QVERIFY(mesh.hasPolymer);
+        QVERIFY(!mesh.vertices.isEmpty());
+        QVERIFY(!mesh.triangles.isEmpty());
+        bool hasHelixV = false, hasSheetV = false, hasCoilV = false, hasNucleicV = false;
+        for (const auto &v : mesh.vertices) {
+            QVERIFY(v.position.allFinite());
+            QVERIFY(v.normal.allFinite());
+            QVERIFY(std::abs(v.normal.norm() - 1.0) < 1e-3);
+            if (v.nucleic)
+                hasNucleicV = true;
+            else if (v.secondary == SecondaryStructure::Helix)
+                hasHelixV = true;
+            else if (v.secondary == SecondaryStructure::Sheet)
+                hasSheetV = true;
+            else
+                hasCoilV = true;
+        }
+        QVERIFY(hasHelixV && hasSheetV && hasCoilV && hasNucleicV);
+        const AtomId mnId = doc.residues()[10].atoms.value("MN");
+        const AtomId waterId = doc.residues()[11].atoms.value("O");
+        QVERIFY(!mesh.covered.contains(mnId));
+        QVERIFY(mesh.covered.contains(waterId));
+        QVERIFY(mesh.nodes[doc.indexOf(doc.residues()[0].atoms.value("CA"))]);
+        QVERIFY(mesh.nodes[doc.indexOf(doc.residues()[8].atoms.value("O5'"))]);
+        QVERIFY(mesh.nodes[doc.indexOf(doc.residues()[9].atoms.value("P"))]);
+
+        // Hiding all CA atoms of chain A omits the protein ribbon while retaining the DNA cartoon.
+        QSet<AtomId> hideA;
+        for (int i = 0; i < 8; ++i)
+            hideA.insert(doc.residues()[i].atoms.value("CA"));
+        const CartoonMesh dnaOnly = buildCartoon(doc, hideA);
+        QVERIFY(dnaOnly.hasPolymer);
+        QVERIFY(std::all_of(dnaOnly.vertices.begin(), dnaOnly.vertices.end(),
+                            [](const CartoonVertex &v) { return v.nucleic; }));
+
+        // 3. PDB HELIX and SHEET parsing.
+        const QString pdbSs = "HELIX    1   1 ALA A    1  ALA A    4  1                                   4\n"
+                              "SHEET    1   A 2 ALA A   6  ALA A   7  0\n";
+        const auto spans = pdbSecondaryStructures(pdbSs);
+        QCOMPARE(spans.size(), 2);
+        QCOMPARE(spans[0].kind, SecondaryStructure::Helix);
+        QCOMPARE(spans[0].beginNumber, 1);
+        QCOMPARE(spans[0].endNumber, 4);
+        QCOMPARE(spans[1].kind, SecondaryStructure::Sheet);
+        QCOMPARE(spans[1].beginNumber, 6);
+        QCOMPARE(spans[1].endNumber, 7);
+
+        // 4. Geometry-based Kabsch–Sander DSSP fallback detects an unannotated ideal α-helix.
+        Document helixDoc;
+        buildPeptide(helixDoc, {"ALA", "ALA", "ALA", "ALA", "ALA", "ALA", "ALA", "ALA"}, "neutral",
+                     "neutral");
+        for (int i = 0; i < helixDoc.residues().size(); ++i) {
+            const ResidueId rid = helixDoc.residues()[i].id;
+            if (i > 0)
+                setResidueTorsion(helixDoc, rid, "phi", -57.0);
+            if (i + 1 < helixDoc.residues().size())
+                setResidueTorsion(helixDoc, rid, "psi", -47.0);
+        }
+        const auto detected = resolveSecondaryStructure(helixDoc);
+        int helixCount = 0;
+        for (const auto &r : helixDoc.residues())
+            if (detected.value(r.id) == SecondaryStructure::Helix)
+                ++helixCount;
+        QVERIFY2(helixCount >= 4,
+                 qPrintable(QString("Expected >=4 helical residues, got %1").arg(helixCount)));
+
+        // Single isolated amino acid produces no cartoon and stays uncovered.
+        Document singleAa;
+        buildPeptide(singleAa, {"ALA"}, "neutral", "neutral");
+        const CartoonMesh singleMesh = buildCartoon(singleAa);
+        QVERIFY(!singleMesh.hasPolymer);
+        QVERIFY(singleMesh.triangles.isEmpty());
+        QVERIFY(singleMesh.covered.isEmpty());
     }
 };
 QTEST_APPLESS_MAIN(CoreTest)

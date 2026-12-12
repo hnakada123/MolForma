@@ -577,6 +577,7 @@ class ServicesTest : public QObject {
             {Preference::viewRenderer, "view/renderer"},
             {Preference::viewLabels, "view/labels"},
             {Preference::viewStyle, "view/style"},
+            {Preference::viewDarkBackground, "view/dark_background"},
             {Preference::viewHydrogenBonds, "view/hydrogen_bonds"},
             {Preference::nwchemPresets, "nwchem/presets"},
             {Preference::inputPreviewPaths, "inputPreview/showPaths"},

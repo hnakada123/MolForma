@@ -136,7 +136,7 @@ MoldenData moldenData(ResultData &r, const QStringList &lines) {
     for (const auto &line : blocks["FREQ"]) {
         if (r.modes.size() >= 6000)
             fail(tr("振動モード数が大きすぎます。"));
-        r.modes.append({number(line.trimmed()), std::numeric_limits<double>::quiet_NaN(), {}});
+        r.modes.append(ResultMode{number(line.trimmed()), std::numeric_limits<double>::quiet_NaN(), {}});
     }
     const auto norm = blocks["FR-NORM-COORD"];
     QSet<int> seen;

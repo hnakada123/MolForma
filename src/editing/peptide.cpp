@@ -40,6 +40,10 @@ bool aminoResidue(const Residue &r) {
     return r.atoms.contains("N") && r.atoms.contains("CA") && r.atoms.contains("C");
 }
 
+bool nucleicResidue(const Residue &r) {
+    return !aminoResidue(r) && r.atoms.contains("C1'");
+}
+
 bool polymerResidue(const Residue &r) {
     return aminoResidue(r) || r.atoms.contains("C1'");
 }

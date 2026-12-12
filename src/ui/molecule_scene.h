@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include "editing/cartoon.h"
 #include "model/document.h"
 #include "results/results.h"
 #include "ui/molecule_style.h"
@@ -37,6 +38,18 @@ class MoleculeScene {
     }
     bool hydrogensShown() const {
         return showHydrogens;
+    }
+    bool darkBackground() const {
+        return darkBg;
+    }
+    const CartoonMesh &cartoonMesh() const {
+        return cartoon;
+    }
+    const QVector<QColor> &cartoonVertexColors() const {
+        return cartoonColors;
+    }
+    quint64 cartoonBuildCount() const {
+        return cartoonBuilds;
     }
     const QSet<AtomId> &hiddenAtoms() const {
         return hidden;
@@ -112,6 +125,9 @@ class MoleculeScene {
     SceneChange setDocument(const Document &d, AtomIds &selected, QSet<AtomId> &selectedIds,
                             QVector<AtomIds> &monitors);
     void setStyle(const QString &style);
+    void setDarkBackground(bool on) {
+        darkBg = on;
+    }
     void setHidden(const QSet<AtomId> &ids, AtomIds &selected, QSet<AtomId> &selectedIds);
     void setShowHydrogens(bool value);
     void setHydrogenBonds(bool on);
@@ -136,13 +152,17 @@ class MoleculeScene {
     QColor uniformColor = Qt::gray;
     bool showHydrogens = true;
     bool showHydrogenBonds = false;
+    bool darkBg = false;
     QSet<AtomId> hidden;
     QSet<AtomId> traced;
     QVector<std::pair<int, int>> trace;
     QVector<bool> traceNodes;
+    CartoonMesh cartoon;
+    QVector<QColor> cartoonColors;
     QVector<QColor> atomColors;
     QVector<std::pair<int, int>> bondEnds;
     QVector<bool> bondedAtoms;
+    QVector<bool> visibleBondedAtoms;
     QVector<double> vdwRadii;
     QVector<std::pair<AtomId, AtomId>> hbonds;
     QVector<int> visibleAtoms;
@@ -158,11 +178,13 @@ class MoleculeScene {
     bool dragPreviewActive = false;
     mutable std::optional<Document> previewDoc;
     quint64 topologyBuilds = 0;
+    quint64 cartoonBuilds = 0;
 
     void indexAtoms();
     void indexTrace();
     void findHydrogenBonds();
     void refreshColors();
+    void refreshCartoonColors();
     void rebuildRenderIndex();
 };
 } // namespace mf

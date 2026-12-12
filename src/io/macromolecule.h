@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include "model/document.h"
 #include <QHash>
 #include <QMap>
 #include <QSet>
@@ -14,6 +15,18 @@ namespace mf {
 // The residues of an entry: polymer chains (proteins and nucleic acids, with their modified residues), the
 // other hetero groups (ligands, ions, sugars) and water.
 enum class ResidueKind { Polymer, Ligand, Water };
+// A secondary-structure span read from PDB (HELIX/SHEET) or mmCIF (_struct_conf/_struct_sheet_range).
+struct SecondaryStructureSpan {
+    SecondaryStructure kind = SecondaryStructure::Coil;
+    QString chain;
+    int beginNumber = 0;
+    QString beginInsertion;
+    int endNumber = 0;
+    QString endInsertion;
+};
+// Applies secondary-structure annotations to the amino-acid residues of a document. Empty spans leave
+// residues as Unknown so downstream views can fall back to geometry-based detection.
+void applySecondaryStructure(Document &document, const QVector<SecondaryStructureSpan> &spans);
 // The most atoms read of an entry. MolForma edits a structure and cuts the part of it that NWChem calculates;
 // its views and panels follow every edit of the whole document, which a virus capsid of millions of atoms
 // would keep busy for minutes.

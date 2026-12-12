@@ -45,6 +45,7 @@ inline constexpr const char *solvationCount = "solvation/count";
 inline constexpr const char *viewRenderer = "view/renderer"; // "painter": QPainter instead of VTK.
 inline constexpr const char *viewLabels = "view/labels";
 inline constexpr const char *viewStyle = "view/style";
+inline constexpr const char *viewDarkBackground = "view/dark_background";
 inline constexpr const char *viewHydrogenBonds = "view/hydrogen_bonds";
 // "2 計算条件" and "4 入力プレビュー".
 inline constexpr const char *nwchemPresets = "nwchem/presets"; // The user's presets (compact JSON).

@@ -172,7 +172,15 @@ class RenderingTest : public QObject {
         QCOMPARE(atomRadius("ball_and_stick", AtomSize::Heavy, 600, 1.7), 20.); // Between two limits.
         QCOMPARE(atomRadius("stick", AtomSize::Hydrogen, 65, 1.1), 6.5);
         QCOMPARE(atomRadius("backbone", AtomSize::TraceNode, 65, 1.7), 6.5);
+        QCOMPARE(atomRadius("cartoon", AtomSize::TraceNode, 65, 1.7), 0.);
+        QCOMPARE(atomRadius("cartoon", AtomSize::Unbonded, 10, 2.0), 18.);
         QCOMPARE(atomRadius("spacefill", AtomSize::Heavy, 10, 1.7), 17.);
+        QVERIFY(halfBonds("cartoon"));
+        QCOMPARE(viewBackground(true, true), QColor("#000000"));
+        QCOMPARE(cartoonElementColor("C", QColor("#3a3f47")), QColor("#2ee03b"));
+        QCOMPARE(cartoonElementColor("Mn", QColor("#9c7ac7")), QColor("#9c7ac7"));
+        QVERIFY(secondaryStructureColor(SecondaryStructure::Helix, false) !=
+                secondaryStructureColor(SecondaryStructure::Sheet, false));
         // A wireframe shows its atoms by their bonds; an atom without one (an ion) is a small sphere.
         QCOMPARE(atomRadius("wireframe", AtomSize::Heavy, 65, 1.7), 0.);
         QCOMPARE(atomRadius("wireframe", AtomSize::Unbonded, 65, 1.7), 7.8);
@@ -666,6 +674,85 @@ class RenderingTest : public QObject {
         map.setMap("2D Scan", "x", "y", "kcal/mol",
                    {{0.0, 0.0, 0.0, 10}, {1.0, 0.0, 1.5, 11}, {0.0, 1.0, 2.0, 12}, {1.0, 1.0, 3.0, 13}});
         QVERIFY(!map.grab().isNull());
+    }
+    void cartoonRenderingAndDarkBackground() {
+        // Build a protein chain (helix + sheet + coil) + a metal ion + a water residue.
+        Document d;
+        buildPeptide(d, {"ALA", "ALA", "ALA", "ALA", "GLY", "VAL", "VAL", "GLY"}, "neutral", "neutral");
+        for (int i = 0; i < d.residues().size(); ++i) {
+            Residue r = d.residues()[i];
+            r.secondaryStructure = i < 4                ? SecondaryStructure::Helix
+                                   : (i == 5 || i == 6) ? SecondaryStructure::Sheet
+                                                        : SecondaryStructure::Coil;
+            d.updateResidue(r);
+        }
+        const ChainId ionChain = d.createChain();
+        const AtomId mn = d.addAtom(Atom{.element = "Mn", .name = "MN", .position = Vec(0, 12, 0)});
+        Residue mnRes;
+        mnRes.code = "MN";
+        mnRes.chain = ionChain;
+        mnRes.number = 1;
+        mnRes.atoms["MN"] = mn;
+        d.appendResidueInChain(ionChain, d.addResidue(mnRes));
+        const AtomId waterO = d.addAtom(Atom{.element = "O", .name = "O", .position = Vec(0, -12, 0)});
+        Residue waterRes;
+        waterRes.code = "HOH";
+        waterRes.chain = ionChain;
+        waterRes.number = 2;
+        waterRes.atoms["O"] = waterO;
+        d.appendResidueInChain(ionChain, d.addResidue(waterRes));
+
+        MoleculeView view;
+        view.resize(420, 320);
+        view.setLabelMode("none");
+        view.setDocument(d);
+        view.setStyle("cartoon");
+        view.setDarkBackground(true);
+        view.show();
+        view.fit();
+        settle();
+        QCOMPARE(view.style(), QString("cartoon"));
+        QVERIFY(view.darkBackground());
+        QVERIFY(view.cartoonTriangleCount() > 0);
+        const quint64 buildsBefore = view.sceneCartoonBuilds();
+#ifdef MOLFORMA_HAS_VTK
+        auto *vtk =
+            static_cast<VtkMoleculeRenderer *>(view.findChild<QVTKOpenGLNativeWidget *>("vtkMoleculeRenderer"));
+        const quint64 vtkBefore = vtk ? vtk->cartoonBuildCount() : 0;
+#endif
+        view.setAngles(35, 20, 10);
+        wheel(view, 120);
+        view.renderNow();
+        QCOMPARE(view.sceneCartoonBuilds(), buildsBefore);
+#ifdef MOLFORMA_HAS_VTK
+        if (vtk)
+            QCOMPARE(vtk->cartoonBuildCount(), vtkBefore);
+#endif
+        const QImage darkImg = view.renderImage(1, ImageBackground::Screen);
+        QVERIFY(!darkImg.isNull());
+        QCOMPARE(darkImg.pixelColor(2, 2), QColor("#000000"));
+        const QImage whiteImg = view.renderImage(1, ImageBackground::White);
+        QVERIFY(!whiteImg.isNull());
+        QCOMPARE(whiteImg.pixelColor(2, 2), QColor("#ffffff"));
+        const QImage transparentImg = view.renderImage(1, ImageBackground::Transparent);
+        QVERIFY(!transparentImg.isNull());
+        QCOMPARE(transparentImg.pixelColor(2, 2).alpha(), 0);
+
+        // Secondary-structure coloring assigns distinct colors to helix vs sheet vs coil.
+        view.setColorMode("secondary");
+        const QColor helixColor = view.atomColor(d.residues()[0].atoms.value("CA"));
+        const QColor sheetColor = view.atomColor(d.residues()[5].atoms.value("CA"));
+        const QColor coilColor = view.atomColor(d.residues()[4].atoms.value("CA"));
+        QVERIFY(helixColor != sheetColor && sheetColor != coilColor && helixColor != coilColor);
+        QCOMPARE(view.atomColor(mn), toColor(element("Mn").color));
+        view.renderNow();
+        QVERIFY(!view.grab().isNull());
+
+        // Switching back to light background restores light corner pixels.
+        view.setDarkBackground(false);
+        view.renderNow();
+        const QImage lightImg = view.renderImage(1, ImageBackground::Screen);
+        QVERIFY(lightImg.pixelColor(2, 2).lightness() > 200);
     }
 };
 int main(int argc, char **argv) {

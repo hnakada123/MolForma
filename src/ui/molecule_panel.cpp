@@ -821,7 +821,8 @@ void MoleculePanel::addViewActions(QMenu *viewMenu) {
           {tr("スティック"), "stick", "viewStyleStick"},
           {tr("空間充填（CPK）"), "spacefill", "viewStyleSpacefill"},
           {tr("ワイヤーフレーム"), "wireframe", "viewStyleWireframe"},
-          {tr("主鎖（Cαトレース）"), "backbone", "viewStyleBackbone"}}) {
+          {tr("主鎖（Cαトレース）"), "backbone", "viewStyleBackbone"},
+          {tr("カートゥーン"), "cartoon", "viewStyleCartoon"}}) {
         auto *a = styles->addAction(label);
         a->setObjectName(name);
         a->setCheckable(true);
@@ -833,6 +834,16 @@ void MoleculePanel::addViewActions(QMenu *viewMenu) {
         });
     }
     view->setStyle(chosenStyle);
+    auto *darkBgAction = viewMenu->addAction(tr("暗い背景"));
+    darkBgAction->setObjectName("viewDarkBackground");
+    darkBgAction->setCheckable(true);
+    darkBgAction->setChecked(uiContext.preference(Preference::viewDarkBackground, false).toBool());
+    darkBgAction->setToolTip(tr("3D画面の背景を黒にします（カートゥーン表示などを見やすくします）。"));
+    view->setDarkBackground(darkBgAction->isChecked());
+    connect(darkBgAction, &QAction::toggled, this, [this](bool on) {
+        view->setDarkBackground(on);
+        uiContext.setPreference(Preference::viewDarkBackground, on);
+    });
     auto *hideAction =
         action(viewMenu, tr("選択した原子を隠す"), QKeySequence("Ctrl+Shift+H"), "eyeOff", [this] {
             auto hidden = view->hiddenAtoms();

@@ -707,6 +707,18 @@ class EditorTest : public QObject {
         hbonds->setChecked(false);
         w.findChild<QAction *>("viewStyleBackbone")->trigger();
         QCOMPARE(view->style(), QString("backbone"));
+        w.findChild<QAction *>("viewStyleCartoon")->trigger();
+        QCOMPARE(view->style(), QString("cartoon"));
+        auto *darkBg = w.findChild<QAction *>("viewDarkBackground");
+        QVERIFY(darkBg && !darkBg->isChecked());
+        darkBg->setChecked(true);
+        QVERIFY(view->darkBackground());
+        darkBg->setChecked(false);
+        QVERIFY(!view->darkBackground());
+        auto *colorMode = w.findChild<QComboBox *>("moleculeColorMode");
+        QVERIFY(colorMode && colorMode->findData("secondary") >= 0);
+        colorMode->setCurrentIndex(colorMode->findData("secondary"));
+        colorMode->setCurrentIndex(colorMode->findData("element"));
         w.findChild<QAction *>("viewStyleBallAndStick")->trigger();
         // A monitor whose atoms became coincident or collinear still paints (as "—").
         auto line = Document::fromXyz("4\nline\nC 0 0 0\nC 1.5 0 0\nC 3 0 0\nC 4.5 0 0\n");
@@ -1442,7 +1454,7 @@ class EditorTest : public QObject {
             QVERIFY(!b->text().contains("拘束に追加"));
         }
         auto *color = w.findChild<QComboBox *>("moleculeColorMode");
-        QCOMPARE(color->count(), 4);
+        QCOMPARE(color->count(), 5);
         // "単色": its color from a few, or any from the color dialog.
         auto *uniform = w.findChild<QComboBox *>("moleculeUniformColor");
         QVERIFY(!uniform->isEnabled());

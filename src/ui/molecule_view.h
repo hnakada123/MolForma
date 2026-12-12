@@ -48,11 +48,21 @@ class MoleculeView : public QWidget {
     // editing (selection, candidate changes, empty coordination sites, terminus handles), on the chosen
     // background. VTK renders it in tiles of the view's size.
     QImage renderImage(int scale, ImageBackground background);
-    // "ball_and_stick" (default), "stick", "spacefill", "wireframe" or "backbone": the polymer residues
-    // as a line through their Cα atoms (P of nucleotides), the other atoms as balls and sticks.
+    // "ball_and_stick" (default), "stick", "spacefill", "wireframe", "backbone" or "cartoon":
+    // polymer residues as 3D ribbons/arrows/tubes and nucleic acid rungs, ions as spheres, ligands as sticks.
     void setStyle(const QString &style);
     QString style() const {
         return scene.style();
+    }
+    void setDarkBackground(bool dark);
+    bool darkBackground() const {
+        return scene.darkBackground();
+    }
+    qsizetype cartoonTriangleCount() const {
+        return scene.cartoonMesh().triangles.size();
+    }
+    quint64 sceneCartoonBuilds() const {
+        return scene.cartoonBuildCount();
     }
     // Atoms left out of the picture (view only; they stay in the molecule and calculations).
     void setHidden(const QSet<AtomId> &ids);
@@ -131,7 +141,7 @@ class MoleculeView : public QWidget {
         scheduleOverlay();
     }
     // "element" (default), "residue" (a hue for each residue), "chain" (the polymer residues in a color of
-    // their chain, other atoms by element) or "uniform" (every atom in uniformColor).
+    // their chain, other atoms by element), "secondary" (helix/sheet/coil/nucleic) or "uniform".
     void setColorMode(const QString &mode) {
         scene.setColorMode(mode);
         moleculeDirty = true;

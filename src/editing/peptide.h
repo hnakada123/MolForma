@@ -6,6 +6,8 @@ QStringList parseSequence(const QString &text);
 Residue residue(const Document &d, ResidueId id);
 // An amino acid residue: one with the backbone atoms N, CA and C.
 bool aminoResidue(const Residue &r);
+// A nucleic acid residue: one with a ribose/deoxyribose C1' atom (and not an amino acid).
+bool nucleicResidue(const Residue &r);
 // A residue of a polymer chain: an amino acid or a nucleotide (C1').
 bool polymerResidue(const Residue &r);
 // The trace of a backbone display: each chain's polymer residues through their Cα (P of nucleotides,

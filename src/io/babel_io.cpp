@@ -83,6 +83,7 @@ Document importMmcif(const MmcifEntry &entry, const QString &path, const Macromo
                      QStringList *notes) {
     QStringList left;
     auto d = mmcifStructure(selectMmcif(entry.atoms, selection), left);
+    applySecondaryStructure(d, entry.secondaryStructures);
     if (notes)
         *notes << left;
     macromoleculeSource(d, path, "mmcif", selection);
@@ -105,8 +106,12 @@ Document importBabelStructure(const QString &path, const MacromoleculeSelection 
     auto bytes = maxBytes > 0 ? readStructureFile(path, maxBytes) : readStructureFile(path);
     if (ext == "mmcif")
         return importMmcif(readMmcif(bytes), path, selection, notes);
-    if (ext == "pdb")
-        bytes = preparePdb(QString::fromUtf8(bytes), selection).toUtf8();
+    QVector<SecondaryStructureSpan> pdbSecondary;
+    if (ext == "pdb") {
+        const auto pdbText = QString::fromUtf8(bytes);
+        pdbSecondary = pdbSecondaryStructures(pdbText);
+        bytes = preparePdb(pdbText, selection).toUtf8();
+    }
     OBConversion conversion;
     if (!conversion.SetInFormat(ext.toLatin1().constData()))
         fail(tr("対応していない形式です: %1").arg(ext));
@@ -141,6 +146,7 @@ Document importBabelStructure(const QString &path, const MacromoleculeSelection 
     }
     auto d = fromOB(mol, ext == "pdb");
     if (ext == "pdb") {
+        applySecondaryStructure(d, pdbSecondary);
         macromoleculeSource(d, path, ext, selection);
     } else {
         auto meta = d.data()["metadata"].toObject();

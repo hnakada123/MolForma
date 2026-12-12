@@ -9,8 +9,8 @@
 
 namespace mf {
 double MoleculeScene::sphereRadius(int atom, double scale) const {
-    const auto size =
-        atomSize(displayStyle, doc.atomAt(atom), bondedAtoms.value(atom), traceNodes.value(atom));
+    const bool bonded = displayStyle == "cartoon" ? visibleBondedAtoms.value(atom) : bondedAtoms.value(atom);
+    const auto size = atomSize(displayStyle, doc.atomAt(atom), bonded, traceNodes.value(atom));
     return mf::atomRadius(displayStyle, size, scale, vdwRadii.value(atom, 1.7));
 }
 
@@ -57,11 +57,29 @@ void MoleculeScene::indexAtoms() {
 }
 
 void MoleculeScene::indexTrace() {
-    auto line = displayStyle == "backbone" ? backboneTrace(doc) : BackboneTrace();
-    traced = line.covered;
-    trace = line.segments;
-    traceNodes = line.nodes;
-    traceNodes.resize(doc.atomCount());
+    if (displayStyle == "backbone") {
+        auto line = backboneTrace(doc);
+        traced = std::move(line.covered);
+        trace = std::move(line.segments);
+        traceNodes = std::move(line.nodes);
+        traceNodes.resize(doc.atomCount());
+        cartoon = {};
+        cartoonColors.clear();
+    } else if (displayStyle == "cartoon") {
+        cartoon = buildCartoon(displayedDocument(), hidden);
+        traced = cartoon.covered;
+        trace.clear();
+        traceNodes = cartoon.nodes;
+        traceNodes.resize(doc.atomCount());
+        ++cartoonBuilds;
+        refreshCartoonColors();
+    } else {
+        traced.clear();
+        trace.clear();
+        traceNodes.fill(false, doc.atomCount());
+        cartoon = {};
+        cartoonColors.clear();
+    }
 }
 
 void MoleculeScene::findHydrogenBonds() {
@@ -74,6 +92,9 @@ void MoleculeScene::refreshColors() {
         QColor("#edc948"), QColor("#b07aa1"), QColor("#ff9da7"), QColor("#9c755f"), QColor("#bab0ac")};
     QHash<AtomId, QColor> colors;
     QHash<ChainId, int> chains;
+    QHash<ResidueId, SecondaryStructure> secondary;
+    if (colorMode == "secondary")
+        secondary = resolveSecondaryStructure(doc);
     for (const auto &r : doc.residues()) {
         QColor color;
         if (colorMode == "residue")
@@ -81,6 +102,9 @@ void MoleculeScene::refreshColors() {
         else if (colorMode == "chain" && polymerResidue(r)) {
             const int chain = *chains.insert(r.chain, chains.value(r.chain, int(chains.size())));
             color = chainColors[chain % std::size(chainColors)];
+        } else if (colorMode == "secondary" && polymerResidue(r)) {
+            color =
+                secondaryStructureColor(secondary.value(r.id, SecondaryStructure::Coil), nucleicResidue(r));
         } else
             continue;
         for (AtomId id : r.atoms)
@@ -91,9 +115,51 @@ void MoleculeScene::refreshColors() {
     for (const auto &atom : doc.atoms())
         atomColors << (colorMode == "uniform" ? uniformColor
                                               : colors.value(atom.id, toColor(element(atom.element).color)));
+    refreshCartoonColors();
+}
+
+void MoleculeScene::refreshCartoonColors() {
+    cartoonColors.clear();
+    if (cartoon.vertices.isEmpty())
+        return;
+    cartoonColors.reserve(cartoon.vertices.size());
+    for (const auto &v : cartoon.vertices) {
+        if (colorMode == "uniform") {
+            cartoonColors << uniformColor;
+        } else if (colorMode == "secondary") {
+            if (v.nucleic && v.atomIndex >= 0 && v.atomIndex < doc.atomCount() &&
+                doc.atomAt(v.atomIndex).element == "N")
+                cartoonColors << toColor(element("N").color);
+            else
+                cartoonColors << secondaryStructureColor(v.secondary, v.nucleic);
+        } else if (colorMode == "element") {
+            if (v.atomIndex >= 0 && v.atomIndex < doc.atomCount()) {
+                const auto &atom = doc.atomAt(v.atomIndex);
+                cartoonColors << cartoonElementColor(atom.element, atomColors.value(v.atomIndex));
+            } else {
+                cartoonColors << QColor("#2ec73d");
+            }
+        } else {
+            cartoonColors << atomColors.value(v.atomIndex, Qt::gray);
+        }
+    }
 }
 
 void MoleculeScene::rebuildRenderIndex() {
+    drawnBonds.clear();
+    drawnBonds.reserve(doc.bonds().size());
+    visibleBondedAtoms.fill(false, doc.atomCount());
+    for (int i = 0; i < doc.bonds().size(); ++i) {
+        const auto [ai, bi] = bondEnds.value(i, {-1, -1});
+        if (ai < 0 || bi < 0)
+            continue;
+        const auto &a = doc.atomAt(ai), &b = doc.atomAt(bi);
+        if (!bondShown(a, b, showHydrogens) || !shown(a) || !shown(b))
+            continue;
+        drawnBonds.append({ai, bi, &bondStyle(doc.bonds()[i].kind)});
+        visibleBondedAtoms[ai] = true;
+        visibleBondedAtoms[bi] = true;
+    }
     visibleAtoms.clear();
     atomSizes.clear();
     visibleAtoms.reserve(doc.atomCount());
@@ -103,19 +169,12 @@ void MoleculeScene::rebuildRenderIndex() {
         // Ghosts and hidden-hydrogen handles retain their established 2D overlay notation.
         if (!atomSphere(atom, showHydrogens) || !shown(atom))
             continue;
+        const bool bonded = displayStyle == "cartoon" ? visibleBondedAtoms.value(i) : bondedAtoms.value(i);
+        const auto size = atomSize(displayStyle, atom, bonded, traceNodes.value(i));
+        if (displayStyle == "cartoon" && size == AtomSize::TraceNode)
+            continue;
         visibleAtoms << i;
-        atomSizes << atomSize(displayStyle, atom, bondedAtoms.value(i), traceNodes.value(i));
-    }
-    drawnBonds.clear();
-    drawnBonds.reserve(doc.bonds().size());
-    for (int i = 0; i < doc.bonds().size(); ++i) {
-        const auto [ai, bi] = bondEnds.value(i, {-1, -1});
-        if (ai < 0 || bi < 0)
-            continue;
-        const auto &a = doc.atomAt(ai), &b = doc.atomAt(bi);
-        if (!bondShown(a, b, showHydrogens) || !shown(a) || !shown(b))
-            continue;
-        drawnBonds.append({ai, bi, &bondStyle(doc.bonds()[i].kind)});
+        atomSizes << size;
     }
     ++topologyBuilds;
 }
@@ -186,13 +245,17 @@ SceneChange MoleculeScene::setDocument(const Document &d, AtomIds &selected, QSe
                 findHydrogenBonds();
                 return SceneChange::TopologyChanged;
             }
+        } else if (displayStyle == "cartoon") {
+            indexTrace();
+            rebuildRenderIndex();
+            findHydrogenBonds();
+            return SceneChange::TopologyChanged;
         }
         findHydrogenBonds();
         return SceneChange::PositionsOnly;
     }
 
     indexAtoms();
-    indexTrace();
     const auto absent = [&](AtomId id) { return !doc.contains(id); };
     selected.removeIf(absent);
     selectedIds = QSet<AtomId>(selected.begin(), selected.end());
@@ -200,13 +263,15 @@ SceneChange MoleculeScene::setDocument(const Document &d, AtomIds &selected, QSe
     monitors.removeIf([&](const AtomIds &ids) { return std::any_of(ids.begin(), ids.end(), absent); });
     findHydrogenBonds();
     refreshColors();
+    indexTrace();
     rebuildRenderIndex();
     return SceneChange::TopologyChanged;
 }
 
 void MoleculeScene::setStyle(const QString &style) {
     displayStyle =
-        QStringList{"ball_and_stick", "stick", "spacefill", "wireframe", "backbone"}.contains(style)
+        QStringList{"ball_and_stick", "stick", "spacefill", "wireframe", "backbone", "cartoon"}.contains(
+            style)
             ? style
             : QString("ball_and_stick");
     indexTrace();
@@ -217,6 +282,8 @@ void MoleculeScene::setHidden(const QSet<AtomId> &ids, AtomIds &selected, QSet<A
     hidden = ids;
     selected.removeIf([&](AtomId id) { return hidden.contains(id); });
     selectedIds = QSet<AtomId>(selected.begin(), selected.end());
+    if (displayStyle == "cartoon")
+        indexTrace();
     rebuildRenderIndex();
 }
 
@@ -278,12 +345,16 @@ void MoleculeScene::setDragPreview(const QVector<int> &moving, const Vec &delta)
     dragDelta = delta;
     dragPreviewActive = !moving.isEmpty();
     previewDoc.reset();
+    if (dragPreviewActive && displayStyle == "cartoon")
+        indexTrace();
 }
 
 void MoleculeScene::updateDragDelta(const Vec &delta) {
     if (dragPreviewActive) {
         dragDelta = delta;
         previewDoc.reset();
+        if (displayStyle == "cartoon")
+            indexTrace();
     }
 }
 
@@ -293,6 +364,8 @@ bool MoleculeScene::clearDragPreview() {
     dragDelta = Vec::Zero();
     dragMask.clear();
     previewDoc.reset();
+    if (wasActive && displayStyle == "cartoon")
+        indexTrace();
     return wasActive;
 }
 } // namespace mf

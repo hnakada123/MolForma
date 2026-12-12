@@ -58,6 +58,7 @@ struct VtkMoleculeRenderer::State {
     std::array<Mesh, 2> surfaces;
     Mesh plain, bonds, arrows; // Bonds that look the same from every side, and camera-facing ones.
     Mesh trace;                // The line of the backbone style.
+    Mesh cartoon;              // Smooth 3D ribbons, arrows, tubes and nucleic acid rungs of cartoon style.
     bool bondsDirty = true, plainDirty = true, plainPositionsOnly = false;
     double atomScale = -1;
     Mat bondRotation = Mat::Zero();
@@ -66,6 +67,14 @@ struct VtkMoleculeRenderer::State {
     Vec surfaceLow = Vec::Zero(), surfaceHigh = Vec::Zero();
     bool hasSurface = false;
     quint64 surfaceBuilds = 0;
+    quint64 cartoonUploads = 0;
+
+    void applyBackground(bool dark) {
+        const QColor top = viewBackground(true, dark), bottom = viewBackground(false, dark);
+        renderer->SetBackground(bottom.redF(), bottom.greenF(), bottom.blueF());
+        renderer->SetBackground2(top.redF(), top.greenF(), top.blueF());
+        renderer->SetGradientBackground(!dark);
+    }
 
     void updateBounds(const MoleculeScene &scene) {
         bool have = hasSurface;
@@ -80,6 +89,15 @@ struct VtkMoleculeRenderer::State {
             } else {
                 low = low.cwiseMin(pos);
                 high = high.cwiseMax(pos);
+            }
+        }
+        for (const auto &v : scene.cartoonMesh().vertices) {
+            if (!have) {
+                low = high = v.position;
+                have = true;
+            } else {
+                low = low.cwiseMin(v.position);
+                high = high.cwiseMax(v.position);
             }
         }
     }
@@ -99,10 +117,7 @@ VtkMoleculeRenderer::VtkMoleculeRenderer(QWidget *parent)
     s.window->SetAlphaBitPlanes(1);
     s.window->AddRenderer(s.renderer);
     setRenderWindow(s.window);
-    const QColor top = viewBackground(true), bottom = viewBackground(false);
-    s.renderer->SetBackground(bottom.redF(), bottom.greenF(), bottom.blueF());
-    s.renderer->SetBackground2(top.redF(), top.greenF(), top.blueF());
-    s.renderer->GradientBackgroundOn();
+    s.applyBackground(false);
     s.renderer->SetUseDepthPeeling(true);
     s.renderer->SetMaximumNumberOfPeels(16);
     s.renderer->SetOcclusionRatio(0.);
@@ -143,6 +158,16 @@ VtkMoleculeRenderer::VtkMoleculeRenderer(QWidget *parent)
     s.plain.actor->GetProperty()->RenderLinesAsTubesOn();
     s.bonds.actor->GetProperty()->RenderLinesAsTubesOn();
     s.trace.actor->GetProperty()->RenderLinesAsTubesOn();
+    s.cartoon.mapper->SetScalarModeToUsePointData();
+    s.cartoon.mapper->SetColorModeToDirectScalars();
+    auto *cartoonProp = s.cartoon.actor->GetProperty();
+    cartoonProp->LightingOn();
+    cartoonProp->SetInterpolationToPhong();
+    cartoonProp->SetAmbient(.22);
+    cartoonProp->SetDiffuse(.82);
+    cartoonProp->SetSpecular(.35);
+    cartoonProp->SetSpecularPower(32);
+    s.renderer->AddActor(s.cartoon.actor);
 }
 
 VtkMoleculeRenderer::~VtkMoleculeRenderer() {
@@ -152,11 +177,14 @@ VtkMoleculeRenderer::~VtkMoleculeRenderer() {
 
 void VtkMoleculeRenderer::setScene(const MoleculeScene &scene) {
     auto &s = *state;
+    s.applyBackground(scene.darkBackground());
     const QString &style = scene.style();
+    const auto &cartoon = scene.cartoonMesh();
     s.plain.actor->SetVisibility(style != "spacefill");
     s.bonds.actor->SetVisibility(style != "spacefill");
     s.arrows.actor->SetVisibility(style == "ball_and_stick" || style == "backbone");
     s.trace.actor->SetVisibility(style == "backbone");
+    s.cartoon.actor->SetVisibility(style == "cartoon" && !cartoon.triangles.isEmpty());
 
     const auto &visible = scene.visibleSphereAtoms();
     const auto &colors = scene.colors();
@@ -178,6 +206,44 @@ void VtkMoleculeRenderer::setScene(const MoleculeScene &scene) {
     }
     s.atoms->SetPoints(points);
     s.atoms->GetPointData()->SetScalars(rgb);
+
+    if (style == "cartoon" && !cartoon.triangles.isEmpty()) {
+        const auto &cVerts = cartoon.vertices;
+        const auto &cColors = scene.cartoonVertexColors();
+        vtkNew<vtkPoints> cPoints;
+        cPoints->SetDataTypeToDouble();
+        cPoints->SetNumberOfPoints(cVerts.size());
+        vtkNew<vtkFloatArray> cNormals;
+        cNormals->SetNumberOfComponents(3);
+        cNormals->SetNumberOfTuples(cVerts.size());
+        vtkNew<vtkUnsignedCharArray> cRgb;
+        cRgb->SetNumberOfComponents(3);
+        cRgb->SetNumberOfTuples(cVerts.size());
+        for (int i = 0; i < cVerts.size(); ++i) {
+            const auto &v = cVerts[i];
+            cPoints->SetPoint(i, v.position.data());
+            cNormals->SetTuple3(i, v.normal.x(), v.normal.y(), v.normal.z());
+            const QColor &col = cColors.value(i, QColor("#2ec73d"));
+            const unsigned char tuple[] = {static_cast<unsigned char>(col.red()),
+                                           static_cast<unsigned char>(col.green()),
+                                           static_cast<unsigned char>(col.blue())};
+            cRgb->SetTypedTuple(i, tuple);
+        }
+        vtkNew<vtkCellArray> cCells;
+        cCells->AllocateEstimate(cartoon.triangles.size(), 3);
+        for (const auto &tri : cartoon.triangles) {
+            const vtkIdType ids[3] = {tri.a, tri.b, tri.c};
+            cCells->InsertNextCell(3, ids);
+        }
+        s.cartoon.data->SetPoints(cPoints);
+        s.cartoon.data->SetPolys(cCells);
+        s.cartoon.data->GetPointData()->SetNormals(cNormals);
+        s.cartoon.data->GetPointData()->SetScalars(cRgb);
+        ++s.cartoonUploads;
+    } else if (s.cartoon.data->GetNumberOfPoints() > 0) {
+        s.cartoon.data->Initialize();
+    }
+
     s.atomScale = -1;
     s.bondsDirty = s.plainDirty = true;
     s.plainPositionsOnly = false;
@@ -185,6 +251,10 @@ void VtkMoleculeRenderer::setScene(const MoleculeScene &scene) {
 }
 
 void VtkMoleculeRenderer::setPositions(const MoleculeScene &scene) {
+    if (scene.style() == "cartoon") {
+        setScene(scene);
+        return;
+    }
     auto &s = *state;
     const auto &visible = scene.visibleSphereAtoms();
     auto *points = s.atoms->GetPoints();
@@ -565,6 +635,10 @@ QImage VtkMoleculeRenderer::image(int scale, int background) {
 
 quint64 VtkMoleculeRenderer::surfaceBuildCount() const {
     return state->surfaceBuilds;
+}
+
+quint64 VtkMoleculeRenderer::cartoonBuildCount() const {
+    return state->cartoonUploads;
 }
 
 bool VtkMoleculeRenderer::depthPeelingUsed() const {

@@ -184,6 +184,14 @@ void MoleculeView::setStyle(const QString &style) {
     scheduleRender();
 }
 
+void MoleculeView::setDarkBackground(bool dark) {
+    if (scene.darkBackground() == dark)
+        return;
+    scene.setDarkBackground(dark);
+    moleculeDirty = true;
+    scheduleRender();
+}
+
 void MoleculeView::setHidden(const QSet<AtomId> &ids) {
     scene.setHidden(ids, selected, selectedIds);
     moleculeDirty = true;

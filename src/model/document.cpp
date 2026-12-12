@@ -1352,6 +1352,8 @@ QJsonObject Document::toJson() const {
         ro["state"] = r.state;
         ro["n_terminal"] = terminalStateName(r.nTerminal);
         ro["c_terminal"] = terminalStateName(r.cTerminal);
+        if (r.secondaryStructure != SecondaryStructure::Unknown)
+            ro["secondary_structure"] = secondaryStructureName(r.secondaryStructure);
         ro["matched"] = r.matched;
         ro["modified"] = r.modified;
         ro["metadata"] = r.metadata;
@@ -1509,11 +1511,13 @@ Document Document::fromJson(const QJsonObject &o, int schemaVersion) {
             parseTerminalState(ro["n_terminal"].toString("neutral")).value_or(TerminalState::Neutral);
         r.cTerminal =
             parseTerminalState(ro["c_terminal"].toString("neutral")).value_or(TerminalState::Neutral);
+        r.secondaryStructure = parseSecondaryStructure(ro["secondary_structure"].toString());
         r.matched = ro["matched"].toBool(r.matched);
         r.modified = ro["modified"].toBool();
         r.metadata = ro["metadata"].toObject();
         r.extra = unknownFields(ro, {"id", "code", "atoms", "chain", "number", "insertion_code", "chirality",
-                                     "state", "n_terminal", "c_terminal", "matched", "modified", "metadata"});
+                                     "state", "n_terminal", "c_terminal", "secondary_structure", "matched",
+                                     "modified", "metadata"});
         d.addResidue(std::move(r), extId);
     }
 
